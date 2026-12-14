@@ -1,5 +1,13 @@
 # undertext
 
+[![Latest release](https://img.shields.io/github/v/release/SvenGustav/undertext)](https://github.com/SvenGustav/undertext/releases/latest)
+[![Tests](https://github.com/SvenGustav/undertext/actions/workflows/tests.yml/badge.svg)](https://github.com/SvenGustav/undertext/actions/workflows/tests.yml)
+[![Downloads](https://img.shields.io/github/downloads/SvenGustav/undertext/total)](https://github.com/SvenGustav/undertext/releases)
+[![Licence: MIT](https://img.shields.io/github/license/SvenGustav/undertext)](LICENSE)
+![Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Runs locally](https://img.shields.io/badge/translation-100%25%20local-success)
+
 **English subtitles for Swedish TV.** Watch SVT Play in any browser at home with English subtitles on every
 programme, made on your own computer.
 
