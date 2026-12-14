@@ -10,8 +10,8 @@
 #   3. .env from .env.example (Whisper on the CPU when there is no NVIDIA card)
 #   4. the models: opus-mt, Hy-MT3 (NVIDIA only) and Whisper (tools\setup_models.py)
 #   5. a task that starts the server in the background when you sign in (scripts\install-autostart.ps1)
-#   6. a firewall rule so the TV and phones can reach it (Windows asks for admin rights)
-#   7. starts it and shows the address to open on the TV
+#   6. a firewall rule so other devices on the home network can reach it (Windows asks for admin rights)
+#   7. starts it and shows the address to open
 #
 # Options: -Dir <folder>  where to install from the web    -Port <n>     another port than 8000
 #          -Update        get the newest version first      -Unattended   take the defaults, ask nothing
@@ -219,8 +219,8 @@ function Install-Undertext($root) {
     if (-not $NoFirewall -and -not $Unattended) {
         Step 'Home network'
         $rule = Get-NetFirewallRule -DisplayName 'undertext' -ErrorAction SilentlyContinue
-        if ($rule) { Say 'The firewall already lets the TV in.' }
-        elseif (Ask "Let the TV and phones on your home network reach port $port? (Windows asks for admin rights)") {
+        if ($rule) { Say 'The firewall already lets the home network in.' }
+        elseif (Ask "Let other devices on your home network reach port $port? (Windows asks for admin rights)") {
             $cmd = "New-NetFirewallRule -DisplayName 'undertext' -Direction Inbound -Protocol TCP -LocalPort $port -Action Allow -Profile Private"
             try {
                 Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile', '-Command', $cmd
@@ -243,7 +243,7 @@ function Install-Undertext($root) {
         }
         if ($info) {
             Say ''
-            Say "undertext is running. Open this on the TV or phone:  $($info.lan_url)" 'Green'
+            Say "undertext is running. Open this in any browser on your home network:  $($info.lan_url)" 'Green'
             if (-not $Unattended) { Start-Process "http://localhost:$port/" }
         } else {
             Say "The server didn't answer yet; see $root\data\server.log" 'Yellow'

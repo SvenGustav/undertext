@@ -179,7 +179,7 @@ if [ "$START" = 1 ] && [ "$SERVICE" = 1 ]; then
   done
   if [ -n "$INFO" ]; then
     URL="$(printf '%s' "$INFO" | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["lan_url"])')"
-    printf '\n\033[32mundertext is running. Open this on the TV or phone:  %s\033[0m\n' "$URL"
+    printf '\n\033[32mundertext is running. Open this in any browser on your home network:  %s\033[0m\n' "$URL"
   else warn "The server didn't answer yet; see $HERE/data/server.log"; fi
 else
   printf '\n\033[32mReady. Start it with:  %s/scripts/start.sh\033[0m\n' "$HERE"

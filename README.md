@@ -1,7 +1,7 @@
 # undertext
 
-**English subtitles for Swedish TV.** Watch SVT Play on your TV, computer or phone with English subtitles on
-every programme, made on your own computer.
+**English subtitles for Swedish TV.** Watch SVT Play in any browser at home with English subtitles on every
+programme, made on your own computer.
 
 I made this so my girlfriend can watch more Swedish TV with me. SVT Play has Swedish subtitles for almost
 everything and English for almost nothing, so undertext adds an English track to all of it.
@@ -28,8 +28,7 @@ Nothing is sent to a translation service, and the English is usually there befor
 - SVT Play in a Netflix-like app: a big banner, rows to scroll, series with seasons, categories, A–Ö,
   search as you type, My list and Continue watching. Its menus are in Swedish, like SVT Play's.
 - Live SVT channels, with English as they are broadcast.
-- Works in any browser on the home network: TVs, computers, phones and tablets, plus a remote-control app
-  for older LG TVs (webOS 3).
+- Works in any browser on your home network, plus an app for older LG TVs (webOS 3).
 - Plays IPTV lists too (M3U or Xtream), if you have one.
 
 <p>
@@ -39,7 +38,7 @@ Nothing is sent to a translation service, and the English is usually there befor
 
 ## Install
 
-You need a computer on the home network that is on while you watch; the TV only opens a page on it.
+You need a computer on the home network that is on while you watch; everything else just opens a page on it.
 An NVIDIA graphics card (4 GB or more) makes Whisper fast. Without one everything still works, but
 Whisper is slow, so programmes without subtitles take longer to get English.
 
@@ -60,19 +59,16 @@ curl -fsSL https://raw.githubusercontent.com/SvenGustav/undertext/main/install.s
 ```
 
 The installer sets up everything else (Python and ffmpeg too on Windows), asks before the bigger
-downloads, can start undertext with your computer, and ends with the address to open on the TV, like
-`http://192.168.1.20:8000/`. Run it again to update; your settings and downloads are kept.
+downloads, can start undertext with your computer, and ends with the address to open in any browser
+on your home network, like `http://192.168.1.20:8000/`. Run it again to update; your settings and downloads are kept.
 
 **Optional, all free:** keys for the subtitle sites (`scripts\setup-subtitles.ps1`,
 `scripts\setup-subsource.ps1`) find real subtitles more often, and a TMDB key (`scripts\setup-tmdb.ps1`)
 adds ratings and themed rows. On Linux and macOS, put them in `.env` (see `.env.example`).
 
-### On the TV
-
-- **Older LG TV (webOS 3):** install `undertext-lg-tv.ipk` from the
-  [latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
-  (Developer Mode). It asks for the address once.
-- **Any other TV or device:** open the address in its browser and bookmark it.
+For an older LG TV (webOS 3), install `undertext-lg-tv.ipk` from the
+[latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
+(Developer Mode). It asks for the address once.
 
 ## More
 

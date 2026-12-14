@@ -834,7 +834,7 @@ def on_startup() -> None:
     threading.Thread(target=check_opensubs, daemon=True).start()
     if sys.platform == "win32":
         threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()
-    log.info("Open this on the TV or phone: %s", lan_url())
+    log.info("Open this in any browser on the home network: %s", lan_url())
 
 
 @asynccontextmanager

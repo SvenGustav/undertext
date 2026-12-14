@@ -1,4 +1,4 @@
-# Starts the undertext server in this window, so the TV and phones can reach it on the home network.
+# Starts the undertext server in this window, so any browser on the home network can reach it.
 # (install.ps1 does the full setup; this only creates the Python environment if it is missing.)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)  # the project folder
