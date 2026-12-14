@@ -2,7 +2,7 @@
 # The key isn't shown while you paste it. Get one (free) at https://www.themoviedb.org/settings/api.
 # Either kind works: the short "API Key" or the long "API Read Access Token".
 $ErrorActionPreference = 'Stop'
-$envFile = Join-Path $PSScriptRoot '.env'
+$envFile = Join-Path (Split-Path $PSScriptRoot) '.env'
 
 Write-Host ''
 Write-Host 'Paste your TMDB key and press Enter (nothing shows while you paste):' -ForegroundColor Cyan

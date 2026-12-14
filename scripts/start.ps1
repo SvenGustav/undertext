@@ -1,7 +1,7 @@
 # Starts the undertext server in this window, so the TV, Xbox and phones can reach it on the home network.
 # (install.ps1 does the full setup; this only creates the Python environment if it is missing.)
 $ErrorActionPreference = 'Stop'
-Set-Location $PSScriptRoot
+Set-Location (Split-Path $PSScriptRoot)  # the project folder
 
 if (-not (Test-Path .venv)) {
     Write-Host 'Setting up Python environment (first run only)...'

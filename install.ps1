@@ -9,7 +9,7 @@
 #   2. the Python packages, in .venv (the CUDA libraries too when there is an NVIDIA card)
 #   3. .env from .env.example (Whisper on the CPU when there is no NVIDIA card)
 #   4. the models: opus-mt, Hy-MT3 (NVIDIA only) and Whisper (tools\setup_models.py)
-#   5. a task that starts the server in the background when you sign in (install-autostart.ps1)
+#   5. a task that starts the server in the background when you sign in (scripts\install-autostart.ps1)
 #   6. a firewall rule so the TV and phones can reach it (Windows asks for admin rights)
 #   7. starts it and shows the address to open on the TV
 #
@@ -126,6 +126,12 @@ function Install-Undertext($root) {
     $ErrorActionPreference = 'Stop'
     Set-Location $root
     Say "undertext in $root" 'White'
+    # Files that moved to scripts\ (or went) in 1.0.1: remove the copies an update left in the folder
+    foreach ($f in 'start.ps1', 'start.sh', 'install-autostart.ps1', 'setup-subtitles.ps1', 'setup-subsource.ps1',
+                   'setup-tmdb.ps1', 'get-hymt.ps1', 'get-translation-model.ps1') {
+        $old = Join-Path $root $f
+        if ((Test-Path $old) -and (Test-Path (Join-Path $root 'scripts'))) { Remove-Item $old -Force }
+    }
 
     Step 'Python'
     $python = Find-Python
@@ -205,7 +211,7 @@ function Install-Undertext($root) {
     if (-not $NoAutostart) {
         Step 'Start with Windows'
         if (Ask 'Start the server in the background whenever you sign in?') {
-            & (Join-Path $root 'install-autostart.ps1')
+            & (Join-Path $root 'scripts\install-autostart.ps1')
             $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         }
     }
@@ -244,12 +250,12 @@ function Install-Undertext($root) {
         }
     } elseif (-not $NoStart) {
         Say ''
-        Say "Ready. Start it with:  cd `"$root`"; .\start.ps1" 'Green'
+        Say "Ready. Start it with:  cd `"$root`"; .\scripts\start.ps1" 'Green'
     }
 
     Say ''
-    Say 'Optional, all free: subtitle sites (.\setup-subtitles.ps1, .\setup-subsource.ps1) and ratings (.\setup-tmdb.ps1).'
-    Say 'Update later with:  .\install.ps1 -Update     Remove: .\install-autostart.ps1 -Remove, then delete the folder.'
+    Say 'Optional, all free: subtitle sites (.\scripts\setup-subtitles.ps1, .\scripts\setup-subsource.ps1) and ratings (.\scripts\setup-tmdb.ps1).'
+    Say 'Update later with:  .\install.ps1 -Update     Remove: .\scripts\install-autostart.ps1 -Remove, then delete the folder.'
 }
 
 # --- where to install --------------------------------------------------------------------------------

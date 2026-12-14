@@ -1,7 +1,7 @@
 # Saves your SubSource key in .env (a third source of English subtitles) and checks that SubSource accepts it.
 # The key isn't shown while you paste it. Get one (free) on subsource.net: your account's API page.
 $ErrorActionPreference = 'Stop'
-$envFile = Join-Path $PSScriptRoot '.env'
+$envFile = Join-Path (Split-Path $PSScriptRoot) '.env'
 
 Write-Host ''
 Write-Host 'Paste your SubSource key and press Enter (nothing shows while you paste):' -ForegroundColor Cyan

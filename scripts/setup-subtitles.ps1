@@ -1,8 +1,8 @@
 # Put your subtitle-site keys into .env, restart the server, and show whether they work.
-#   .\setup-subtitles.ps1
+#   .\scripts\setup-subtitles.ps1
 # Press Enter on a question to keep what is already there. The password is typed hidden.
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
+$root = Split-Path $PSScriptRoot  # the project folder
 $envFile = Join-Path $root '.env'
 if (-not (Test-Path $envFile)) { Copy-Item (Join-Path $root '.env.example') $envFile }
 $lines = [System.Collections.Generic.List[string]]([IO.File]::ReadAllLines($envFile))
@@ -52,7 +52,7 @@ if ($task) {
     for ($i = 0; $i -lt 30 -and (Get-ScheduledTask -TaskName $task.TaskName).State -eq 'Running'; $i++) { Start-Sleep 1 }
     Start-ScheduledTask -TaskName $task.TaskName
 } else {
-    Write-Host 'No startup task found: stop and start .\start.ps1 yourself.'
+    Write-Host 'No startup task found: stop and start .\scripts\start.ps1 yourself.'
 }
 
 $port = Get-EnvValue 'PORT'; if (-not $port) { $port = 8000 }

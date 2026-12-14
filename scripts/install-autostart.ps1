@@ -1,5 +1,5 @@
 # Starts the subtitle server in the background every time you sign in to Windows
-# (no window; log in data\server.log). Run once. To undo: .\install-autostart.ps1 -Remove
+# (no window; log in data\server.log). Run once. To undo: .\scripts\install-autostart.ps1 -Remove
 #
 # Why "at sign-in" and not "at boot": the server runs as you (your files, your GPU), and a Microsoft Store
 # Python can't run before a user has signed in anyway. If you want it up right after power-on, let Windows
@@ -15,9 +15,9 @@ if ($Remove) {
     return
 }
 
-$root = $PSScriptRoot
+$root = Split-Path $PSScriptRoot  # the project folder
 $pyw = Join-Path $root '.venv\Scripts\pythonw.exe'
-if (-not (Test-Path $pyw)) { throw 'Run .\start.ps1 once first, to set up Python.' }
+if (-not (Test-Path $pyw)) { throw 'Run .\install.ps1 first, to set up Python.' }
 if (-not (Test-Path (Join-Path $root '.env'))) { Copy-Item (Join-Path $root '.env.example') (Join-Path $root '.env') }
 
 foreach ($n in $oldNames) {

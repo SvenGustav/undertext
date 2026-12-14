@@ -74,6 +74,10 @@ if [ -z "$HERE" ] || [ "$UPDATE" = 1 ]; then
 fi
 cd "$HERE"
 OS="$(uname -s)"
+# Files that moved to scripts/ (or went) in 1.0.1: remove the copies an update left in the folder
+if [ -d scripts ]; then
+  rm -f start.ps1 start.sh install-autostart.ps1 setup-subtitles.ps1 setup-subsource.ps1 setup-tmdb.ps1 get-hymt.ps1 get-translation-model.ps1
+fi
 say "undertext in $HERE"
 
 step "Python and ffmpeg"
@@ -178,7 +182,7 @@ if [ "$START" = 1 ] && [ "$SERVICE" = 1 ]; then
     printf '\n\033[32mundertext is running. Open this on the TV, Xbox or phone:  %s\033[0m\n' "$URL"
   else warn "The server didn't answer yet; see $HERE/data/server.log"; fi
 else
-  printf '\n\033[32mReady. Start it with:  %s/start.sh\033[0m\n' "$HERE"
+  printf '\n\033[32mReady. Start it with:  %s/scripts/start.sh\033[0m\n' "$HERE"
 fi
 say ""
 say "Optional, all free: subtitle-site keys and TMDB go in .env (see .env.example)."
