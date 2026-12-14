@@ -1,6 +1,6 @@
 # undertext
 
-**English subtitles for Swedish TV.** Watch SVT Play on your TV, Xbox or phone with English subtitles on
+**English subtitles for Swedish TV.** Watch SVT Play on your TV, computer or phone with English subtitles on
 every programme, made on your own computer.
 
 I made this so my girlfriend can watch more Swedish TV with me. SVT Play has Swedish subtitles for almost
@@ -28,8 +28,8 @@ Nothing is sent to a translation service, and the English is usually there befor
 - SVT Play in a Netflix-like app: a big banner, rows to scroll, series with seasons, categories, A–Ö,
   search as you type, My list and Continue watching. Its menus are in Swedish, like SVT Play's.
 - Live SVT channels, with English as they are broadcast.
-- Works in any browser on the home network: the TV, an Xbox (Edge), computers, phones and tablets, plus a
-  remote-control app for older LG TVs (webOS 3).
+- Works in any browser on the home network: TVs, computers, phones and tablets, plus a remote-control app
+  for older LG TVs (webOS 3).
 - Plays IPTV lists too (M3U or Xtream), if you have one.
 
 <p>
@@ -69,11 +69,10 @@ adds ratings and themed rows. On Linux and macOS, put them in `.env` (see `.env.
 
 ### On the TV
 
-- **Xbox:** open the address in Edge and pin it to Home.
 - **Older LG TV (webOS 3):** install `undertext-lg-tv.ipk` from the
   [latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
   (Developer Mode). It asks for the address once.
-- **Anything else:** open the address in its browser.
+- **Any other TV or device:** open the address in its browser and bookmark it.
 
 ## More
 

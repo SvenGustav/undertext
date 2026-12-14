@@ -834,7 +834,7 @@ def on_startup() -> None:
     threading.Thread(target=check_opensubs, daemon=True).start()
     if sys.platform == "win32":
         threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()
-    log.info("Open this on the Xbox: %s", lan_url())
+    log.info("Open this on the TV or phone: %s", lan_url())
 
 
 @asynccontextmanager
@@ -882,13 +882,13 @@ async def note_watching(request: Request, call_next):
     response = await call_next(request)
     if not request.url.path.startswith(("/api/", "/svtproxy/", "/iptv/")):
         # The app's own files: always ask whether they changed (a quick 304 if not), so an update
-        # reaches the Xbox at once instead of whenever its browser cache decides.
+        # reaches the TV at once instead of whenever its browser cache decides.
         response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
 
 def keep_awake_loop() -> None:
-    """Stop Windows from going to sleep in the middle of an episode (the Xbox can't wake the PC).
+    """Stop Windows from going to sleep in the middle of an episode (the TV can't wake the PC).
     Only while something was played in the last 10 minutes; the PC's own sleep settings apply otherwise."""
     import ctypes
 

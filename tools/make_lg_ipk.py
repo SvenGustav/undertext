@@ -99,7 +99,7 @@ input:focus { border-color: #fff; outline: none; }
     editing = true; clearTimeout(timer);
     $('edit').className = ''; $('btns').className = 'btns hidden';
     $('addr').value = server().replace(/^http:\/\//, '');
-    say('Datorns adress på hemnätverket (den står i serverns logg och på Xboxens sida), t.ex. 192.168.1.20:8000. Tryck OK när du är klar.');
+    say('Datorns adress på hemnätverket (installationen visar den, och den står i serverns logg), t.ex. 192.168.1.20:8000. Tryck OK när du är klar.');
     $('addr').focus();
   }
   function endEdit(save) {

@@ -5,8 +5,7 @@ Everything about how undertext works and how to set it up. For what it is and ho
 
 ## The app
 
-SVT Play for Edge on the Xbox Series X (and any browser on the home network), made for the **mouse and
-scrolling**, which is how Edge on the Xbox uses the controller. It looks like SVT Play's website crossed with
+SVT Play for any browser on the home network, made for the **mouse and scrolling** (and touch). It looks like SVT Play's website crossed with
 Netflix: a large rotating banner, rows of big pictures you scroll sideways, show pages with seasons and
 episodes, categories, A–Ö (every programme), search as you type, live channels (SVT1, SVT2, SVT24, SVT Barn,
 Kunskapskanalen) with what's on now, and "Fortsätt titta" (remembered in the browser). It adapts to the
@@ -14,7 +13,7 @@ screen: the TV and computers get the wide layout; phones and upright tablets get
 a two-row top bar and a smaller player bar, and work by touch.
 
 After changing `app.css` or `app.js`, raise the `?v=` number on their lines in `static/web/index.html` so
-browsers that kept the old file (the Xbox too) fetch the new one. An app left open notices the changed
+browsers that kept the old file fetch the new one. An app left open notices the changed
 `index.html` within ten minutes (or on the next page change after a minute) and reloads itself, but never
 while something is playing.
 
@@ -351,7 +350,7 @@ password is stored only there and never sent to the app.
   when the connection is back (or every 15 s). A request with no answer is given up after 20 s, and a
   read is tried twice more first.
 
-**Other devices.** Phones, tablets, computers and the Xbox use the same page. Safari (iPhone, iPad, Mac)
+**Other devices.** Phones, tablets, computers and TVs use the same page. Safari (iPhone, iPad, Mac)
 plays through hls.js where it can, otherwise its own player, which recovers the same way. The iPhone has
 no fullscreen for a page, so the button is hidden there (turning the phone fills the screen). Older TV
 browsers that lack `inset` or `aspect-ratio` get the same layout from plain CSS. The old LG TV gets the
@@ -410,8 +409,8 @@ programme with English, an IPTV channel (and zapping), an IPTV film, and the cha
 
 ## Controls
 
-On the Xbox, Edge turns the controller into a pointer: left stick moves it, **A** clicks, the right stick
-scrolls, **B** goes back (it also closes the player). Rows scroll sideways with the arrows at their ends.
+Mouse or touch: click, scroll, and Back closes the player. Rows scroll sideways with the arrows at their ends.
+On a games console's browser the controller works as a pointer the same way.
 In the player, moving the pointer shows the controls; with nothing moving they fade after 3 seconds.
 
 Keyboard: space (pause/play), ← → (10 s), F (full screen), C (next subtitle track), Esc (close), / (search).
@@ -457,7 +456,7 @@ docs/               this guide and the README's screenshots
 .github/workflows/  tests on every push (Windows and Linux); a release for every v* tag
 ```
 
-Video and images come straight from SVT to the Xbox. The server reads the catalogue for the app (cached
+Video and images come straight from SVT to the TV. The server reads the catalogue for the app (cached
 for a few minutes) and handles subtitles.
 
 To pick up a newer version of the LG app: copy its `app/` folder over `static/tv/` and put back the lines

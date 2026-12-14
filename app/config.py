@@ -30,7 +30,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 OPENSUBTITLES_API_KEY = os.environ.get("OPENSUBTITLES_API_KEY", "")
 OPENSUBTITLES_USERNAME = os.environ.get("OPENSUBTITLES_USERNAME", "")
 OPENSUBTITLES_PASSWORD = os.environ.get("OPENSUBTITLES_PASSWORD", "")
-OPENSUBTITLES_USER_AGENT = "svt-xbox-subtitles v0.1"
+OPENSUBTITLES_USER_AGENT = "undertext v1.0"
 # SubDL.com: a second source; a free key from the account panel on subdl.com.
 SUBDL_API_KEY = os.environ.get("SUBDL_API_KEY", "")
 

@@ -243,7 +243,7 @@ function Install-Undertext($root) {
         }
         if ($info) {
             Say ''
-            Say "undertext is running. Open this on the TV, Xbox or phone:  $($info.lan_url)" 'Green'
+            Say "undertext is running. Open this on the TV or phone:  $($info.lan_url)" 'Green'
             if (-not $Unattended) { Start-Process "http://localhost:$port/" }
         } else {
             Say "The server didn't answer yet; see $root\data\server.log" 'Yellow'
