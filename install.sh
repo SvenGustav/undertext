@@ -133,6 +133,11 @@ PORT="$(sed -nE 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' .e
 if [ -n "$GPU" ] && [ "$OS" = Linux ]; then say "NVIDIA card: $GPU (Whisper runs on it)"
 else warn "No NVIDIA card: Whisper runs on the processor, which is slow. Real subtitles and SVT's own still work as usual."; fi
 
+if [ "$YES" != 1 ] && [ -e /dev/tty ]; then
+  step "Subtitle sites and ratings"
+  .venv/bin/python tools/settings.py --install < /dev/tty || true
+fi
+
 if [ "$MODELS" = 1 ]; then
   step "Models"
   WANT=()
@@ -185,5 +190,5 @@ else
   printf '\n\033[32mReady. Start it with:  %s/scripts/start.sh\033[0m\n' "$HERE"
 fi
 say ""
-say "Optional, all free: subtitle-site keys and TMDB go in .env (see .env.example)."
+say "Change the subtitle-site keys later with: .venv/bin/python tools/settings.py"
 say "Update later with: bash install.sh --update"

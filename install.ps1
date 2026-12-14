@@ -128,7 +128,8 @@ function Install-Undertext($root) {
     Say "undertext in $root" 'White'
     # Files that moved to scripts\ (or went) in 1.0.1: remove the copies an update left in the folder
     foreach ($f in 'start.ps1', 'start.sh', 'install-autostart.ps1', 'setup-subtitles.ps1', 'setup-subsource.ps1',
-                   'setup-tmdb.ps1', 'get-hymt.ps1', 'get-translation-model.ps1') {
+                   'setup-tmdb.ps1', 'get-hymt.ps1', 'get-translation-model.ps1',
+                   'scripts\setup-subtitles.ps1', 'scripts\setup-subsource.ps1', 'scripts\setup-tmdb.ps1') {
         $old = Join-Path $root $f
         if ((Test-Path $old) -and (Test-Path (Join-Path $root 'scripts'))) { Remove-Item $old -Force }
     }
@@ -198,6 +199,11 @@ function Install-Undertext($root) {
     if ($gpu) { Say "NVIDIA card: $gpu (Whisper runs on it)" }
     else { Say 'No NVIDIA card found: Whisper runs on the processor, which is slow. Real subtitles and SVT''s own still work as usual.' 'Yellow' }
 
+    if (-not $Unattended) {
+        Step 'Subtitle sites and ratings'
+        & $venvPy (Join-Path $root 'tools\settings.py') --install
+    }
+
     if (-not $NoModels) {
         Step 'Models'
         $want = @()
@@ -254,7 +260,7 @@ function Install-Undertext($root) {
     }
 
     Say ''
-    Say 'Optional, all free: subtitle sites (.\scripts\setup-subtitles.ps1, .\scripts\setup-subsource.ps1) and ratings (.\scripts\setup-tmdb.ps1).'
+    Say 'Change the subtitle-site keys later with:  .\scripts\settings.ps1'
     Say 'Update later with:  .\install.ps1 -Update     Remove: .\scripts\install-autostart.ps1 -Remove, then delete the folder.'
 }
 

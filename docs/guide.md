@@ -24,20 +24,16 @@ up with the broadcast and used instead.
 
 ## Settings
 
-Settings live in `.env` in the undertext folder (the installer creates it from `.env.example`). Restart
-undertext after changing it.
+The installer asks for the free keys and checks each one with its site. To change them later, open
+**undertext settings** from the Start menu (or run `python tools/settings.py` in the undertext folder on
+Linux and macOS); it asks again, checks the keys and restarts undertext.
 
-| Setting | What it does |
-|---|---|
-| `OPENSUBTITLES_API_KEY`, `_USERNAME`, `_PASSWORD` | OpenSubtitles: a free key from opensubtitles.com/en/consumers; logging in gives 20 downloads a day instead of 5 |
-| `SUBDL_API_KEY` | SubDL: a free key from subdl.com/panel/api |
-| `SUBSOURCE_API_KEY` | SubSource: a free key from your account's API page on subsource.net |
-| `TMDB_API_KEY` | TMDB (themoviedb.org/settings/api): ratings, themed rows, better subtitle searches |
-| `WHISPER_MODEL`, `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE` | Whisper's model (`large-v3`) and where it runs (`cuda`, or `cpu` with `int8`) |
-| `PORT` | the port (8000) |
-
-On Windows these scripts ask for the keys, check them and restart undertext: `scripts\setup-subtitles.ps1`
-(OpenSubtitles and SubDL), `scripts\setup-subsource.ps1` and `scripts\setup-tmdb.ps1`.
+| Key | Where to get it (all free) | What it adds |
+|---|---|---|
+| OpenSubtitles | opensubtitles.com/en/consumers ("New consumer"); add your username and password for 20 downloads a day instead of 5 | real English subtitles |
+| SubDL | subdl.com/panel/api | real English subtitles |
+| SubSource | your account's API page on subsource.net | real English subtitles, many season packs |
+| TMDB | themoviedb.org/settings/api | ratings, themed rows, better subtitle searches |
 
 Without any subtitle key, everything uses SVT's subtitles or Whisper.
 
@@ -79,10 +75,12 @@ without reinstalling. To build one with the address built in:
 
 ## Running it
 
-- **In the background:** the installer can start undertext when you sign in (Windows: the "undertext
-  server" task, `scripts\install-autostart.ps1`, `-Remove` to undo; Linux: a systemd user service).
-- **By hand:** `scripts\start.ps1` (Windows) or `scripts/start.sh`. Stop the background one first: both
-  want the same port.
+- **Windows:** **undertext** in the Start menu starts it if it isn't running and opens it. Setup can also
+  start it in the background when you sign in (the "undertext server" task). It installs in
+  `%LOCALAPPDATA%\Programs\undertext`; uninstall it in Settings → Apps.
+- **Linux:** the installer can add a systemd user service; otherwise run `scripts/start.sh`.
+- **From source** (Windows): `install.ps1` sets up a `.venv` instead, and `scripts\start.ps1` runs the server
+  in a window. Stop the background one first: both want the same port.
 - **The log** is `data/server.log`.
 - **Sleep:** undertext keeps the computer awake while something plays; otherwise your sleep settings
   apply, and nothing can reach a sleeping computer.
@@ -90,7 +88,7 @@ without reinstalling. To build one with the address built in:
   in an administrator PowerShell:
   `New-NetFirewallRule -DisplayName "undertext" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private`
 - **Models** can be fetched later: `python tools/setup_models.py [opus] [hymt] [whisper]` with undertext's
-  own Python.
+  own Python (`python\python.exe` in the setup's folder).
 
 ## For developers
 
@@ -109,4 +107,5 @@ tools/              setup_models.py, make_lg_ipk.py, make_release.py
 
 - Tests: `python -m pytest -q` (no keys needed).
 - After changing `static/web/app.css` or `app.js`, raise their `?v=` number in `static/web/index.html`.
-- A release: push a tag such as `v1.0.1`. GitHub runs the tests and publishes the downloads.
+- A release: push a tag such as `v1.0.1`. GitHub runs the tests, builds the Windows setup
+  (`tools/make_setup.py`, Inno Setup) and the other downloads (`tools/make_release.py`), and publishes them.

@@ -7,6 +7,7 @@ Output goes to data/server.log (the previous run's log is kept as server.log.1).
 import os
 import shutil
 import sys
+from pathlib import Path
 
 from . import config
 
@@ -48,8 +49,11 @@ def main() -> None:
     log = open(log_path, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
 
-    # A task started at boot may not see the user's PATH: find ffmpeg anyway.
-    if not shutil.which("ffmpeg"):
+    # The Windows setup's own ffmpeg comes first; a task started at boot may not see the user's PATH.
+    own = Path(__file__).resolve().parent.parent / "ffmpeg" / "bin"
+    if (own / "ffmpeg.exe").exists():
+        os.environ["PATH"] = str(own) + os.pathsep + os.environ.get("PATH", "")
+    elif not shutil.which("ffmpeg"):
         for d in (r"C:\ffmpeg\bin", os.path.expandvars(r"%ProgramFiles%\ffmpeg\bin"),
                   os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links")):  # install.ps1's winget ffmpeg
             if os.path.exists(os.path.join(d, "ffmpeg.exe")):

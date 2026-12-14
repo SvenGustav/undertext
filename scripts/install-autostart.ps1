@@ -4,10 +4,10 @@
 # Why "at sign-in" and not "at boot": the server runs as you (your files, your GPU), and a Microsoft Store
 # Python can't run before a user has signed in anyway. If you want it up right after power-on, let Windows
 # sign you in automatically, or don't shut down (sleep is fine: the server pauses with the PC and continues).
-param([switch]$Remove)
+param([switch]$Remove, [switch]$NoMigrate)  # -NoMigrate: leave tasks with the old name alone
 $ErrorActionPreference = 'Stop'
 $name = 'undertext server'
-$oldNames = @('SVT Sven Gustav server')  # what the task was called before; replaced by this one
+$oldNames = if ($NoMigrate) { @() } else { @('SVT Sven Gustav server') }  # what the task was called before; replaced by this one
 
 if ($Remove) {
     foreach ($n in @($name) + $oldNames) { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }
@@ -16,8 +16,9 @@ if ($Remove) {
 }
 
 $root = Split-Path $PSScriptRoot  # the project folder
-$pyw = Join-Path $root '.venv\Scripts\pythonw.exe'
-if (-not (Test-Path $pyw)) { throw 'Run .\install.ps1 first, to set up Python.' }
+$pyw = @((Join-Path $root 'python\pythonw.exe'), (Join-Path $root '.venv\Scripts\pythonw.exe')) |
+    Where-Object { Test-Path $_ } | Select-Object -First 1  # the setup's own Python, or install.ps1's .venv
+if (-not $pyw) { throw 'Run .\install.ps1 first, to set up Python.' }
 if (-not (Test-Path (Join-Path $root '.env'))) { Copy-Item (Join-Path $root '.env.example') (Join-Path $root '.env') }
 
 foreach ($n in $oldNames) {

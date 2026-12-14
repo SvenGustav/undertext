@@ -13,8 +13,28 @@ jobs:
   tests:
     uses: ./.github/workflows/tests.yml
 
-  release:
+  setup:
     needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) { choco install innosetup -y --no-progress }
+      - run: python -m pip install -r requirements.txt
+      - run: python tools/make_setup.py --version ${{ github.ref_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: dist/undertext-setup.exe
+
+  release:
+    needs: [tests, setup]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,19 +42,23 @@ jobs:
         with:
           python-version: "3.13"
       - run: python tools/make_release.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup
+          path: dist/release
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'NOTES'
-          **Windows:** download `undertext-windows.zip`, unpack it, and double-click `install.cmd`.
-          Or in PowerShell: `irm https://raw.githubusercontent.com/SvenGustav/undertext/main/install.ps1 | iex`
+          **Windows 10 or 11:** download and run `undertext-setup.exe`. Windows may say the publisher is unknown
+          (the setup isn't signed): choose *More info*, then *Run anyway*.
 
           **Linux / macOS:** `curl -fsSL https://raw.githubusercontent.com/SvenGustav/undertext/main/install.sh | bash`
 
           **Old LG TV (webOS 3.x):** install `undertext-lg-tv.ipk` with webOS Dev Manager; it asks for the PC's address once.
 
-          Already installed? Run the installer again, or `.\install.ps1 -Update` / `bash install.sh --update`.
+          Already installed? Run the new setup (your keys and downloads are kept), or `bash install.sh --update`.
           NOTES
           gh release create "$GITHUB_REF_NAME" dist/release/undertext-* \
             --title "undertext $GITHUB_REF_NAME" --notes-file notes.md --generate-notes

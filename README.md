@@ -42,14 +42,9 @@ You need a computer on the home network that is on while you watch; everything e
 An NVIDIA graphics card (4 GB or more) makes Whisper fast. Without one everything still works, but
 Whisper is slow, so programmes without subtitles take longer to get English.
 
-**Windows 10 or 11:** paste this into PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/SvenGustav/undertext/main/install.ps1 | iex
-```
-
-or download `undertext-windows.zip` from the [latest release](https://github.com/SvenGustav/undertext/releases/latest),
-unpack it and double-click `install.cmd`.
+**Windows 10 or 11:** download and run **`undertext-setup.exe`** from the
+[latest release](https://github.com/SvenGustav/undertext/releases/latest). Windows may say the publisher is
+unknown (the setup isn't signed): choose *More info*, then *Run anyway*. Everything it needs is included.
 
 **Linux or macOS:** install Python 3.11+ and ffmpeg (`sudo apt install python3 python3-venv ffmpeg` or
 `brew install python@3.13 ffmpeg`), then:
@@ -58,13 +53,10 @@ unpack it and double-click `install.cmd`.
 curl -fsSL https://raw.githubusercontent.com/SvenGustav/undertext/main/install.sh | bash
 ```
 
-The installer sets up everything else (Python and ffmpeg too on Windows), asks before the bigger
-downloads, can start undertext with your computer, and ends with the address to open in any browser
-on your home network, like `http://192.168.1.20:8000/`. Run it again to update; your settings and downloads are kept.
-
-**Optional, all free:** keys for the subtitle sites (`scripts\setup-subtitles.ps1`,
-`scripts\setup-subsource.ps1`) find real subtitles more often, and a TMDB key (`scripts\setup-tmdb.ps1`)
-adds ratings and themed rows. On Linux and macOS, put them in `.env` (see `.env.example`).
+Setup asks for the free keys of the subtitle sites (optional, but they find real English subtitles for
+many films and series) and ends with the address to open in any browser on your home network, like
+`http://192.168.1.20:8000/`. Change the keys later with **undertext settings** in the Start menu (Linux and
+macOS: `.venv/bin/python tools/settings.py`). To update, run the newest setup (or the same command) again; your keys and downloads are kept.
 
 For an older LG TV (webOS 3), install `undertext-lg-tv.ipk` from the
 [latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
@@ -78,7 +70,8 @@ settings, IPTV, the LG TV remote, how the code fits together, and how releases a
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The bundled players in `static/tv/lib/` keep their own licences (hls.js and
-Shaka Player: Apache 2.0; core-js: MIT), and so do the models it downloads.
+Shaka Player: Apache 2.0; core-js: MIT), and so do the models it downloads and the Python and FFmpeg (GPL)
+in the Windows setup.
 
 undertext is an unofficial hobby project, not made by or connected to SVT. It plays only what you can
 already watch on SVT Play (most of it only from Sweden), never works around DRM, and is for personal use.
