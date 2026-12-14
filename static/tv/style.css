@@ -1,0 +1,189 @@
+/* SVT Sven Gustav – mörkt tema i blått och guld. Gjort för Chromium 38 på svag TV-processor:
+   inga skuggor, filter eller stora genomskinlighetsövergångar; all rullning och fokusförstoring med transform;
+   fasta mått överallt så att inget flyttar sig när bilder kommer in. */
+html, body {
+  margin: 0; padding: 0; width: 1920px; height: 1080px; overflow: hidden;
+  background: #0b0f18; color: #f1f4f9;
+  font-family: "LG Smart UI", "Museo Sans", Arial, sans-serif;
+}
+#app { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+.hidden { display: none !important; }
+
+/* Vänsterlist */
+#nav { position: absolute; left: 0; top: 0; width: 190px; height: 1080px; background: #080b12; z-index: 3; }
+#logo { display: block; width: 80px; height: 80px; margin: 30px 0 0 55px; border: 0; image-rendering: pixelated; }
+#brand { text-align: center; font-size: 19px; line-height: 23px; color: #9aa6b8; margin: 10px 0 34px; }
+#brand b { color: #ffcf4a; font-weight: bold; }
+.nv {
+  height: 62px; line-height: 62px; margin: 0 10px 10px; padding: 0 12px; font-size: 24px; color: #9aa6b8;
+  border-left: 6px solid transparent; white-space: nowrap; overflow: hidden;
+}
+.nv.at { color: #f1f4f9; border-left-color: #ffcf4a; }
+.nv.focus { background: #ffcf4a; color: #0b0f18; border-left-color: #ffcf4a; }
+
+#main { position: absolute; left: 190px; top: 0; width: 1730px; height: 1080px; overflow: hidden; }
+#startline { display: none; position: absolute; left: 40px; top: 6px; font-size: 22px; color: #ff9d8f; z-index: 2; white-space: nowrap; }
+#startline.bad { display: block; }
+
+/* Stora rutan */
+#hero { display: none; position: absolute; left: 0; top: 0; width: 1730px; height: 384px; overflow: hidden; background: #0b0f18; }
+.t-browse #hero, .t-show #hero { display: block; }
+#heroBox { position: absolute; right: 0; top: 0; width: 682px; height: 384px; background: #101726; overflow: hidden; }
+img.himg { display: block; width: 682px; height: 384px; border: 0; opacity: 0; }
+img.himg.ok { opacity: 1; }
+#heroShade { position: absolute; left: 0; top: 0; width: 240px; height: 384px;
+  background: -webkit-linear-gradient(left, #0b0f18, rgba(11,15,24,0)); background: linear-gradient(to right, #0b0f18, rgba(11,15,24,0)); }
+#heroTitle { position: absolute; left: 40px; top: 44px; width: 1010px; font-size: 62px; line-height: 72px; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#heroMeta { position: absolute; left: 40px; top: 124px; width: 1010px; font-size: 27px; line-height: 36px; color: #ffcf4a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#heroDesc { position: absolute; left: 40px; top: 172px; width: 980px; height: 140px; font-size: 28px; line-height: 35px; color: #c5cedb; overflow: hidden; }
+#heroHint { position: absolute; left: 40px; top: 326px; font-size: 23px; line-height: 30px; color: #7f8b9e; }
+
+/* Rubrikrad för rutnät/listor/sök/diagnostik */
+#headrow { display: none; position: absolute; left: 40px; top: 28px; width: 1670px; height: 76px; }
+.t-grid #headrow, .t-list #headrow, .t-search #headrow, .t-diag #headrow { display: block; }
+h2 { font-size: 46px; line-height: 70px; margin: 0; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 900px; }
+#count { position: absolute; right: 0; top: 26px; font-size: 24px; color: #7f8b9e; white-space: nowrap; }
+#note { display: none; position: absolute; left: 40px; top: 112px; width: 1640px; font-size: 26px; line-height: 34px; color: #c5cedb; white-space: pre-wrap; max-height: 408px; overflow: hidden; }
+.t-list #note, .t-grid #note, .t-search #note { display: block; }
+.n-none #note { display: none; }
+.n-big #note { font-size: 34px; line-height: 44px; max-height: 528px; }
+.n-err #note { color: #ff9d8f; }
+.t-search #note { left: 700px; width: 1000px; top: 112px; font-size: 22px; line-height: 28px; max-height: 84px; }
+
+/* Startsidans rader */
+#bView { display: none; position: absolute; left: 0; top: 384px; width: 1730px; height: 696px; overflow: hidden; }
+.t-browse #bView { display: block; }
+#bIn, #listIn, .shIn, #textIn { position: absolute; left: 0; top: 0; -webkit-transform: translate3d(0,0,0); transform: translate3d(0,0,0); }
+#bIn { left: 40px; }
+.shelf { position: absolute; left: 0; width: 1710px; height: 312px; }
+.shTitle { height: 44px; line-height: 44px; font-size: 28px; color: #9aa6b8; white-space: nowrap; overflow: hidden; }
+.shelf.cur .shTitle { color: #f1f4f9; }
+.shMsg { position: absolute; left: 0; top: 100px; font-size: 26px; color: #7f8b9e; }
+.shIn { top: 50px; left: 6px; }
+
+/* Bricka: fast storlek 300×169 + två textrader */
+.tile { position: absolute; width: 300px; height: 250px; -webkit-transform-origin: 50% 40%; transform-origin: 50% 40%; }
+.tile .ph { position: relative; width: 300px; height: 169px; background: #172033; overflow: hidden; border: 4px solid transparent; margin: -4px; }
+.tile .pt { position: absolute; left: 14px; top: 14px; width: 272px; height: 141px; overflow: hidden; font-size: 27px; line-height: 34px; color: #8f9db3; }
+img.timg { position: absolute; left: 0; top: 0; display: block; width: 300px; height: 169px; border: 0; opacity: 0; }
+img.timg.ok { opacity: 1; }
+.tile .lbl { display: block; height: 34px; margin-top: 10px; font-size: 25px; line-height: 34px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #dfe5ee; }
+.tile .sub { display: block; height: 27px; font-size: 20px; line-height: 27px; color: #7f8b9e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile.focus { z-index: 2; -webkit-transform: scale(1.06); transform: scale(1.06); }
+.tile.focus .ph { border-color: #ffcf4a; }
+.tile.focus .lbl { color: #ffffff; }
+.tile.focus .sub { color: #ffcf4a; }
+.tile.txt { height: 110px; }
+.tile.txt .ph { height: 102px; background: #1b2a4a; }
+.tile.txt .pt { top: 0; height: 102px; line-height: 102px; font-size: 34px; color: #f1f4f9; text-align: center; white-space: nowrap; text-overflow: ellipsis; }
+.tile.txt .lbl { display: none; }
+.tile.txt .sub { position: absolute; left: 0; top: 70px; width: 300px; text-align: center; color: #9aa6b8; }
+.shIn .tile.txt .ph { height: 169px; }
+.shIn .tile.txt .pt { height: 169px; line-height: 150px; }
+.shIn .tile.txt .sub { top: 104px; }
+.tile.txt.focus .ph { background: #24407a; }
+.pbar { position: absolute; left: 0; right: 0; bottom: 0; height: 8px; background: #05070c; }
+.pfill { height: 8px; background: #ffcf4a; }
+
+/* Rutnät, listor, avsnitt */
+#list { display: none; position: absolute; left: 40px; top: 120px; width: 1680px; height: 960px; overflow: hidden; }
+.t-grid #list, .t-list #list, .t-search #list, .t-show #list { display: block; }
+.t-grid #list { top: 124px; padding: 0; left: 34px; width: 1700px; height: 956px; }
+.t-grid #listIn { left: 12px; top: 8px; }
+.t-grid.t-grid #note { top: 130px; }
+/* Medan en lista hämtas: texten ”Hämtar…” överst och en platshållare under den, så att fokus alltid syns. */
+.t-grid.n-wait #listIn { top: 70px; }
+.t-show #list { top: 476px; height: 604px; width: 1500px; }
+.t-search #list { left: 700px; top: 210px; width: 1010px; height: 870px; }
+#listIn { width: 100%; }
+.erow {
+  position: absolute; left: 0; right: 0; height: 88px; box-sizing: border-box; padding: 6px 26px 0;
+  background: #121a2a; border: 4px solid transparent;
+}
+.erow .eph { display: none; }
+.erow .lbl { display: block; font-size: 32px; line-height: 40px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.erow .sub { display: block; font-size: 22px; line-height: 28px; color: #8f9db3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.erow.focus { border-color: #ffcf4a; background: #1b2a4a; }
+.erow.thumb { height: 116px; padding: 12px 26px 0 222px; }
+.erow.thumb .eph { display: block; position: absolute; left: 0; top: 0; width: 192px; height: 108px; background: #172033; overflow: hidden; }
+img.rimg { display: block; width: 192px; height: 108px; border: 0; opacity: 0; }
+img.rimg.ok { opacity: 1; }
+.erow.thumb .lbl { font-size: 30px; line-height: 44px; }
+.erow.thumb .sub { font-size: 23px; line-height: 32px; }
+
+/* Programsida: flikar för säsonger */
+#chips { display: none; position: absolute; left: 40px; top: 396px; width: 1680px; height: 70px; overflow: hidden; }
+.t-show #chips { display: block; }
+#chipsIn { white-space: nowrap; height: 70px; }
+.chip { display: inline-block; height: 54px; line-height: 54px; padding: 0 26px; margin: 4px 12px 0 0; font-size: 26px; color: #c5cedb; background: #121a2a; border: 4px solid transparent; }
+.chip.at { color: #0b0f18; background: #c5cedb; }
+.chip.play { color: #0b0f18; background: #ffcf4a; font-weight: bold; }
+.chip.ord { color: #9aa6b8; background: transparent; border-color: #2a3550; }
+.chip.focus { border-color: #ffffff; }
+.chip.at.focus, .chip.play.focus { border-color: #ffffff; }
+#epCount { position: absolute; right: 0; top: 22px; font-size: 22px; color: #7f8b9e; background: #0b0f18; padding-left: 20px; }
+
+/* Sök */
+#left { display: none; position: absolute; left: 40px; top: 124px; width: 630px; }
+.t-search #left { display: block; }
+#input {
+  display: block; width: 606px; height: 72px; box-sizing: border-box; font-size: 32px; padding: 0 22px; margin: 0 0 14px;
+  background: #05070c; color: #f1f4f9; border: 4px solid #2a364d; font-family: inherit; outline: none;
+}
+#input.focus { border-color: #ffcf4a; }
+.krow { height: 80px; overflow: hidden; }
+.key {
+  float: left; width: 96px; height: 72px; box-sizing: border-box; margin: 0 6px 8px 0; text-align: center; font-size: 36px; line-height: 62px;
+  background: #121a2a; border: 4px solid transparent;
+}
+.key.wide { width: 300px; font-size: 30px; }
+.key.go { color: #ffcf4a; }
+.key.focus { border-color: #ffcf4a; background: #1b2a4a; }
+
+/* Diagnostik: sammanfattning på en skärm, sedan loggen i liten jämnbred text */
+#text { display: none; position: absolute; left: 40px; top: 118px; width: 1680px; height: 950px; overflow: hidden; }
+.t-diag #text { display: block; }
+#textIn { width: 1680px; }
+#sum { height: 950px; overflow: hidden; }
+.sl { font-size: 25px; line-height: 31px; max-height: 93px; overflow: hidden; margin: 0 0 7px; padding-left: 250px; text-indent: -250px; color: #dfe5ee; word-wrap: break-word; }
+.sl .sk { display: inline-block; width: 250px; text-indent: 0; color: #ffcf4a; font-weight: bold; }
+.sl.sm { font-size: 21px; line-height: 27px; max-height: 108px; }
+.sl.hl { color: #9be3b4; }
+.sl.bad { color: #ff9d8f; }
+.sl.dim { color: #7f8b9e; font-size: 21px; padding-left: 0; text-indent: 0; margin-top: 12px; }
+.dl, .kl { font-family: "Courier New", Courier, monospace; font-size: 20px; line-height: 26px; color: #c5cedb; white-space: pre-wrap; word-wrap: break-word; word-break: break-all; }
+.dl.play, .kl.play { color: #ffe9a8; }
+.dl.bad, .kl.bad { color: #ff9d8f; }
+
+#status { position: absolute; right: 30px; bottom: 16px; font-size: 22px; line-height: 34px; padding: 0 16px; color: #c5cedb; background: #05070c; white-space: nowrap; z-index: 4; }
+
+/* Animationer: bara transform, korta. Stängs av i Inställningar. */
+body.anim #bIn, body.anim .shIn, body.anim #listIn { -webkit-transition: -webkit-transform 0.16s ease-out; transition: transform 0.16s ease-out; }
+body.anim .tile { -webkit-transition: -webkit-transform 0.1s ease-out; transition: transform 0.1s ease-out; }
+body.anim img.timg, body.anim img.rimg { -webkit-transition: opacity 0.2s linear; transition: opacity 0.2s linear; }
+
+/* Spelare */
+#player { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #000; z-index: 10; }
+#video { width: 1920px; height: 1080px; background: #000; }
+#subs {
+  position: absolute; left: 160px; right: 160px; bottom: 70px; text-align: center; white-space: pre-wrap;
+  font-size: 48px; line-height: 1.25; color: #fff; text-shadow: 2px 2px 0 #000, -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000; z-index: 11;
+}
+#osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 30px 90px 40px; background: rgba(0,0,0,0.78); font-size: 30px; z-index: 12; }
+#osd.faded { display: none; }
+#osdTitle { font-size: 40px; margin-bottom: 8px; }
+#osdInfo { color: #c5cedb; white-space: pre-wrap; }
+#osdHelp { color: #7f8b9e; margin-top: 8px; font-size: 24px; }
+#osdBar { position: relative; height: 14px; margin: 16px 0 6px; background: #3a4353; }
+#osdFill { height: 14px; width: 0; background: #ffcf4a; }
+#osdMark { display: none; position: absolute; top: -6px; width: 4px; height: 26px; margin-left: -2px; background: #fff; }
+#osdBar.seeking #osdMark { display: block; }
+#osdBar.seeking #osdFill { background: #ffffff; }
+#osdTimes { height: 34px; font-size: 28px; color: #f1f4f9; }
+#osdCur { float: left; }
+#osdDur { float: right; color: #c5cedb; }
+#nextBox {
+  position: absolute; right: 90px; bottom: 330px; width: 760px; padding: 28px 34px; z-index: 13; white-space: pre-wrap;
+  background: #0b0f18; border: 4px solid #ffcf4a; font-size: 36px; line-height: 1.35;
+}
+#player.osdOn #subs { bottom: 330px; }

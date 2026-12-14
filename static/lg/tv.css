@@ -1,0 +1,131 @@
+/* svengustav on old LG TVs (Chromium 38), after app.css (which /lg/ serves converted: variables, clamp()
+   and min()/max() worked out for a 1920×1080 screen, and what this browser can't read left out).
+   Here: the grids again as flex rows, a clear focus mark for the remote, and lighter effects.
+   Sizes are for 1920 wide: page padding 64px, tile gap 14px. */
+
+/* ------------------------------------------------------------ no pointer: no scrollbars, no row arrows */
+::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.arrow, #pFull, .bd-mute, .pv { display: none !important; }
+#player.idle .chrome { opacity: 0; }
+
+/* ------------------------------------------------------------ cards and grids */
+.card.portrait { width: 210.5px; }
+.grid { display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; }
+.grid > .card { width: 287px; margin: 0 14px 30px 0; }
+.grid > .card:nth-child(6n) { margin-right: 0; }
+.grid.portrait-grid > .card { width: 211.75px; }
+.grid.portrait-grid > .card:nth-child(6n) { margin-right: 14px; }
+.grid.portrait-grid > .card:nth-child(8n) { margin-right: 0; }
+
+.cats { display: flex; flex-wrap: wrap; }
+.cats > * { width: 285.33px; margin: 0 16px 16px 0; }
+.cats > :nth-child(6n) { margin-right: 0; }
+
+.channels { display: flex; flex-wrap: wrap; }
+.channels > * { width: 581.33px; margin: 0 24px 24px 0; }
+.channels > :nth-child(3n) { margin-right: 0; }
+
+.gtiles { display: flex; flex-wrap: wrap; }
+.gtiles > * { width: 344px; margin: 0 18px 18px 0; }
+.gtiles > :nth-child(5n) { margin-right: 0; }
+.gt-p { width: 101px; }
+.gt-p1 { width: 110px; }
+.vod-hero .vod-poster { height: 420px; }
+
+/* episode rows: number, picture, text */
+.ep { display: flex; align-items: center; }
+.ep > :nth-child(1) { width: 54px; flex: none; }
+.ep > :nth-child(2) { width: 340px; flex: none; margin-left: 22px; }
+.ep > :nth-child(3) { flex: 1; min-width: 0; margin-left: 22px; }
+.eps > * + * { margin-top: 6px; }
+
+/* Kanaler (IPTV): side list and channel list */
+.iptv-body { display: flex; align-items: flex-start; }
+.iptv-side { width: 320px; flex: none; margin-right: 36px; }
+.iptv-list { flex: 1; }
+.iptv-row { display: flex; align-items: center; }
+.iptv-row > * { margin-right: 16px; flex: none; }
+.iptv-row > :last-child { margin-right: 0; }
+.iptv-row .iptv-logo { width: 96px; }
+.iptv-row .iptv-num { width: 44px; }
+.iptv-row .iptv-main { flex: 1.4 1 0; min-width: 0; }
+.iptv-row .iptv-next { flex: 1 1 0; min-width: 0; }
+.iptv-row .iptv-star { width: 48px; }
+.iptv-logo { display: flex; align-items: center; justify-content: center; }
+.iptv-prog-row { display: flex; }
+.iptv-prog-row > :first-child { width: 64px; flex: none; margin-right: 14px; }
+.iptv-prog-row > :last-child { flex: 1; min-width: 0; }
+.iptv-setup { display: flex; align-items: flex-start; }
+.iptv-setup > * { flex: 1; min-width: 0; }
+.iptv-setup > * + * { margin-left: 28px; }
+.prefs-groups { display: flex; flex-wrap: wrap; }
+.prefs-groups > * { width: 282px; margin: 0 18px 2px 0; }
+.prefs-groups > :nth-child(3n) { margin-right: 0; }
+.prefs-vod { display: flex; flex-wrap: wrap; }
+.prefs-vod > * { width: 470px; margin-bottom: 10px; }
+.prefs-vod > :nth-child(odd) { margin-right: 40px; }
+.vod-credits dt { float: left; clear: left; width: 120px; margin-bottom: 4px; }
+.vod-credits dd { margin: 0 0 4px 134px; }
+
+/* the check page (Engelska vs SVT) */
+.eval-list { display: flex; flex-wrap: wrap; }
+.eval-list > * { width: 348.8px; margin: 0 12px 12px 0; }
+.eval-list > :nth-child(5n) { margin-right: 0; }
+.eval-item img, .eval-noimg { height: 72px; }
+.eval-row { display: flex; flex-wrap: wrap; }
+.eval-row > * { flex: 1 1 0; min-width: 0; margin-right: 18px; }
+.eval-row > :first-child { flex: none; width: 92px; }
+.eval-row > .eval-flags, .eval-row > .eval-heard { flex: 1 1 100%; margin: 4px 0 0 110px; }
+.eval-heard { display: flex; }
+.eval-heard > * { flex: 1; }
+.eval-heard > * + * { margin-left: 18px; }
+
+/* subtitles: the three sizes */
+#player.sub-s #subs span { font-size: 36px; }
+#player.sub-l #subs span { font-size: 60px; }
+
+/* ------------------------------------------------------------ the focus mark */
+a:focus, button:focus, input:focus, select:focus, [tabindex]:focus { outline: 3px solid #fff; outline-offset: 3px; }
+.card:focus, .ep:focus, .channel:focus, .gtile:focus, .iptv-row:focus, .catpill:focus, #searchInput:focus,
+.eval-item:focus, .hero-dots button:focus, video:focus, #player:focus { outline: none; }
+.card:focus .thumb { -webkit-transform: scale(1.06); transform: scale(1.06); z-index: 3; box-shadow: 0 0 0 5px #fff; }
+.card:focus .card-title { color: #fff; }
+.card:focus .playicon, .ep:focus .playicon, .channel:focus .playicon { opacity: 1; -webkit-transform: none; transform: none; }
+.ep:focus { background: #23272c; box-shadow: inset 0 0 0 3px #fff; }
+.channel:focus .thumb { box-shadow: 0 0 0 4px #fff; }
+.gtile:focus { border-color: #fff; box-shadow: 0 0 0 3px #fff; }
+.iptv-row:focus { background: #2a2e34; box-shadow: inset 0 0 0 3px #fff; }
+.catpill:focus { background: #fff; color: #111; border-color: #fff; }
+#nav a:focus { color: #fff; outline-offset: 6px; }
+.row-more:focus { opacity: 1; color: #fff; }
+.btn:focus { -webkit-transform: scale(1.06); transform: scale(1.06); }
+.btn-ghost:focus { background: rgba(160,166,174,.75); }
+.icon:focus { background: rgba(255,255,255,.22); outline-offset: 0; }
+.tab:focus, .seg button:focus { outline-offset: 2px; }
+#searchInput:focus { border-color: #fff; box-shadow: 0 0 0 2px #fff; }
+#searchInput[readonly] { cursor: default; }
+p.desc:focus { outline-offset: 6px; }
+.hero-dots button:focus { background: #fff; }
+.pick-list button:focus { background: rgba(255,255,255,.16); outline-offset: -3px; }
+
+/* ------------------------------------------------------------ lighter for the TV's processor
+   (measured with the processor slowed 6x on the 1,300-tile start page: a key press went from up to 1.7 s
+   to under 0.4 s without the soft shadows and fades below) */
+.hero-slide img { -webkit-transform: none; transform: none; -webkit-transition: none; transition: none; }
+.hero-slide { -webkit-transition: none; transition: none; }
+.skeleton { -webkit-animation: none; animation: none; }
+.thumb { box-shadow: none; -webkit-transition: none; transition: none; }
+.thumb img { -webkit-transition: none; transition: none; }
+.card-title, .card-sub, .hero-title, .ch-name { text-shadow: none; }
+#top { -webkit-transform: translateZ(0); transform: translateZ(0); }
+.btn-ghost { background: rgba(120,126,134,.6); }
+#top.solid, #top { -webkit-transition: none; transition: none; }
+.letters { position: relative; top: auto; }
+
+/* gap between an icon and the text beside it (text isn't an element, so app.css's gap can't become a margin) */
+.btn svg { margin-right: 10px; }
+.pick-list button::before { margin-right: 12px; }
+.iptv-btn svg, .icon + .icon { margin-left: 0; }
+.iptv-head .page-title { margin-right: 20px; }
+.cats-page .catbar > * + * { margin-left: 0; }
+.cats-page .catbar > * { margin: 0 10px 10px 0; }

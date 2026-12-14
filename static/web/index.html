@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>svengustav</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="/tv/icon.png">
+<link rel="stylesheet" href="app.css?v=20261217a">
+<script>/* the start page's data, asked for while app.js loads */
+if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/home': fetch('/api/browse/home'), '/api/iptv/vod/rows': fetch('/api/iptv/vod/rows') }; }</script>
+<link rel="preconnect" href="https://www.youtube-nocookie.com">
+<link rel="preconnect" href="https://i.ytimg.com">
+<link rel="preconnect" href="https://image.tmdb.org">
+<link rel="preconnect" href="https://api.svt.se" crossorigin>
+</head>
+<body>
+<header id="top">
+  <a class="logo" href="#/" aria-label="svengustav – Start"><span class="logo-word">svengustav</span><svg class="logo-play" viewBox="0 0 10 12" aria-hidden="true"><path d="M0 0 10 6 0 12z"/></svg></a>
+  <nav id="nav">
+    <a href="#/" data-nav="home">Start</a>
+    <a href="#/kategorier" data-nav="categories">Kategorier</a>
+    <a href="#/a-o" data-nav="ao">A–Ö</a>
+    <a href="#/direkt" data-nav="live">Direkt</a>
+    <a href="#/kanaler" data-nav="iptv">Kanaler</a>
+    <a href="#/min-lista" data-nav="continue">Min lista</a>
+  </nav>
+  <form id="searchForm" role="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 0 1 6.32 12.9l5.39 5.4-1.41 1.4-5.4-5.39A8 8 0 1 1 10 2zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg>
+    <input id="searchInput" type="search" placeholder="Sök program" autocomplete="off" aria-label="Sök">
+  </form>
+</header>
+
+<main id="view"></main>
+
+<div id="player" class="hidden" aria-hidden="true">
+  <video id="video" playsinline></video>
+  <div id="subs" aria-live="off"></div>
+  <div id="pWait" class="hidden"><div class="spinner"></div><span id="pWaitText"></span></div>
+  <div id="pMsg" class="hidden"></div>
+  <div id="pTop" class="chrome">
+    <button id="pBack" class="icon" title="Tillbaka (Esc)"><svg viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg></button>
+    <div id="pTitle"><div id="pShow"></div><div id="pEp"></div></div>
+  </div>
+  <button id="pBig" class="chrome" title="Spela/pausa"><svg viewBox="0 0 24 24"><path id="pBigIcon" d="M8 5v14l11-7z"/></svg></button>
+  <div id="pBottom" class="chrome">
+    <div id="pSeek"><div id="pBuf"></div><div id="pDone"></div><div id="pKnob"></div><div id="pHoverTime" class="hidden"></div></div>
+    <div id="pBar">
+      <button id="pPlay" class="icon" title="Spela/pausa (mellanslag)"><svg viewBox="0 0 24 24"><path id="pPlayIcon" d="M8 5v14l11-7z"/></svg></button>
+      <button id="pRew" class="icon" title="10 s bakåt (←)"><svg viewBox="0 0 24 24"><path d="M12 5V1L7 6l5 5V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z"/><text x="12" y="16.5" text-anchor="middle" font-size="7" font-weight="700">10</text></svg></button>
+      <button id="pFwd" class="icon" title="10 s framåt (→)"><svg viewBox="0 0 24 24"><path d="M12 5V1l5 5-5 5V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z"/><text x="12" y="16.5" text-anchor="middle" font-size="7" font-weight="700">10</text></svg></button>
+      <span id="pTime">0:00 / 0:00</span>
+      <span id="pLive" class="hidden">● DIREKT</span>
+      <button id="pChPrev" class="icon hidden" title="Föregående kanal (Page Up)"><svg viewBox="0 0 24 24"><path d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z"/></svg></button>
+      <button id="pChNext" class="icon hidden" title="Nästa kanal (Page Down)"><svg viewBox="0 0 24 24"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></button>
+      <button id="pAlt" class="pill hidden" title="Byt till en annan ström av kanalen (S)"></button>
+      <span class="grow"></span>
+      <button id="pNext" class="pill hidden">Nästa avsnitt ›</button>
+      <button id="pSubsBtn" class="icon" title="Textning (C)"><svg viewBox="0 0 24 24"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg></button>
+      <button id="pFull" class="icon" title="Helskärm (F)"><svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg></button>
+    </div>
+  </div>
+  <div id="pMenu" class="hidden">
+    <div id="pCopiesBox" class="hidden"><h3>Kanalens ström</h3><div id="pCopies" class="pick-list"></div></div>
+    <h3>Textning</h3>
+    <div id="pTracks" class="pick-list"></div>
+    <h3>Storlek</h3>
+    <div class="seg" id="pSizes"><button data-size="s">Liten</button><button data-size="m">Mellan</button><button data-size="l">Stor</button></div>
+    <h3>Engelska: tidsjustering</h3>
+    <div class="seg"><button id="pEarlier">−0,5 s</button><span id="pShift">0,0 s</span><button id="pLater">+0,5 s</button></div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+<script src="/tv/lib/hls.min.js"></script>
+<script src="app.js?v=20261218a"></script>
+</body>
+</html>

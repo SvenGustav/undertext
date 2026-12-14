@@ -1,0 +1,8 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+httpx>=0.27
+numpy>=1.26
+faster-whisper>=1.1
+# Swedish -> English translation of SVT's subtitles (the model itself: tools/setup_models.py)
+sentencepiece>=0.2
+pytest>=8

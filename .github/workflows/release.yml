@@ -1,0 +1,40 @@
+# Push a tag like v1.0.0 to test, build and publish a release:
+#   git tag v1.0.0 && git push origin v1.0.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  release:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python tools/make_release.py
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          **Windows:** download `undertext-windows.zip`, unpack it, and double-click `install.cmd`.
+          Or in PowerShell: `irm https://raw.githubusercontent.com/SvenGustav/undertext/main/install.ps1 | iex`
+
+          **Linux / macOS:** `curl -fsSL https://raw.githubusercontent.com/SvenGustav/undertext/main/install.sh | bash`
+
+          **Old LG TV (webOS 3.x):** install `undertext-lg-tv.ipk` with webOS Dev Manager; it asks for the PC's address once.
+
+          Already installed? Run the installer again, or `.\install.ps1 -Update` / `bash install.sh --update`.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/release/undertext-* \
+            --title "undertext $GITHUB_REF_NAME" --notes-file notes.md --generate-notes

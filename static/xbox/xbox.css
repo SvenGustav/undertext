@@ -1,0 +1,9 @@
+/* Xbox additions to the LG app's style.css: scale the fixed 1920x1080 layout to the browser window. */
+html { width: 100%; height: 100%; overflow: hidden; background: #0b0f18; }
+body { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+#player { overflow: hidden; }
+
+/* Messages from the Xbox layer, in the same style as the app's "next episode" box. */
+#xboxToast { position: absolute; left: 50%; top: 80px; transform: translateX(-50%); z-index: 20; white-space: nowrap;
+  padding: 18px 30px; background: #0b0f18; border: 4px solid #ffcf4a; color: #f1f4f9; font-size: 32px; }
+#xboxToast.hidden { display: none; }
