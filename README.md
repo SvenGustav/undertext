@@ -33,7 +33,7 @@ Nothing is sent to a translation service, and the English is usually there befor
 
 ## What you get
 
-- SVT Play in a Netflix-like app: a big banner, rows to scroll, series with seasons, categories, A–Ö,
+- SVT Play in an app: a big banner, rows to scroll, series with seasons, categories, A–Ö,
   search as you type, My list and Continue watching. Its menus are in Swedish, like SVT Play's.
 - Live SVT channels, with English as they are broadcast.
 - Works in any browser on your home network, plus an app for older LG TVs (webOS 3).
