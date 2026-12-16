@@ -95,7 +95,7 @@ class OpenSubtitles:
         else:
             params = {"languages": "en", "query": query.lower()}
         if is_series and episode is not None:
-            params.update(type="episode", season_number=season or 1, episode_number=episode)
+            params.update(type="episode", season_number=1 if season is None else season, episode_number=episode)
         elif not is_series:
             params["type"] = "movie"
             if year:
@@ -117,7 +117,7 @@ class OpenSubtitles:
             a = item.get("attributes", {})
             fd = a.get("feature_details", {}) or {}
             if is_series and episode is not None:
-                if fd.get("episode_number") not in (None, episode) or fd.get("season_number") not in (None, season or 1):
+                if fd.get("episode_number") not in (None, episode) or fd.get("season_number") not in (None, 1 if season is None else season):
                     continue
             if not a.get("files"):
                 continue

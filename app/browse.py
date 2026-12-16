@@ -7,13 +7,17 @@ Images are returned as [id, changed]; the browser builds svtstatic.se URLs at th
 size it needs.
 """
 import json
+import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
 from .svt import UA, SvtError
+
+log = logging.getLogger("browse")
 
 GQL = "https://api.svt.se/contento/graphql"
 GQL_ALT = "https://contento.svt.se/graphql"
@@ -279,6 +283,29 @@ def category(cat_id: str) -> dict:
                 "img": _img(page.get("image")), "rows": rows}
 
     return cached("category:" + cat_id, 1800, load)
+
+
+def category_pics() -> dict[str, list]:
+    """A picture for each category: the first programme on its page that no earlier category shows."""
+    def load():
+        def page(c):
+            try:
+                return [t["img"] for r in category(c["id"])["rows"][:3] for t in r["items"] if t.get("img")]
+            except Exception as e:  # one page that fails leaves that category without a picture
+                log.info("category %s: no picture: %s", c["id"], e)
+                return []
+        cats = categories()
+        with ThreadPoolExecutor(6) as pool:
+            found = list(pool.map(page, cats))
+        out, used = {}, set()
+        for c, pics in zip(cats, found):
+            pick = next((x for x in pics if x[0] not in used), pics[0] if pics else None)
+            if pick:
+                used.add(pick[0])
+                out[c["id"]] = pick
+        return out
+
+    return cached("category-pics", 24 * 3600, load)
 
 
 def search(q: str) -> list[dict]:

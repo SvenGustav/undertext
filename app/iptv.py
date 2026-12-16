@@ -49,6 +49,7 @@ SOURCES_FILE = DIR / "sources.json"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 REFRESH_PLAYLIST = 12 * 3600
 REFRESH_GUIDE = 6 * 3600
+REFRESH_NAMES = 3600  # event channels are renamed for each match ("(15/12) 20:55 Man City - Bradford")
 GUIDE_BACK, GUIDE_AHEAD = 3 * 3600, 36 * 3600  # programmes kept around now
 CID_RE = re.compile(r"^iptv-[0-9a-f]{10}$")
 
@@ -241,8 +242,9 @@ def _source(sid: str) -> dict:
     raise HTTPException(404, "No such playlist.")
 
 
-def refresh(src: dict, guide_too: bool = True) -> None:
-    """Read the playlist again (and the programme guide)."""
+def refresh(src: dict, guide_too: bool = True, names_only: bool = False) -> None:
+    """Read the playlist again (and the programme guide). names_only: just the channels, between the full
+    reads; a failure then changes nothing."""
     if src["id"] in _busy:
         return
     _busy.add(src["id"])
@@ -256,18 +258,26 @@ def refresh(src: dict, guide_too: bool = True) -> None:
                 c["source"] = src["id"]
                 channels[c["id"]] = c
             _changed()
-            src.update(count=len(items), refreshed=time.time(), error=None, guide_urls=guides)
+            src.update(count=len(items), error=None, guide_urls=guides, names_at=time.time())
+            if not names_only:
+                src["refreshed"] = time.time()
             (DIR / f"{src['id']}.channels.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
             _save_sources()
         log.info("playlist %s: %d channels", src["name"], len(items))
     except Exception as e:
-        log.warning("playlist %s failed: %s", src.get("name"), e)
+        log.warning("playlist %s failed: %s", src.get("name"), _scrub(str(e), src))
+        if names_only:
+            src["names_at"] = time.time()  # the next try in an hour
+            _busy.discard(src["id"])
+            return
         src["error"] = _scrub(str(e), src)
         src.setdefault("refreshed", 0)
         _save_sources()
         _busy.discard(src["id"])
         return
     _busy.discard(src["id"])
+    if names_only:
+        return
     for hook in after_refresh:
         try:
             hook(src)
@@ -421,6 +431,13 @@ def start_background() -> None:
     threading.Thread(target=_upkeep, daemon=True, name="iptv-upkeep").start()
 
 
+_EVENT_NAME = re.compile(r"^\s*\[[^\]]+\]\s*\(\d{1,2}/\d{1,2}\)")
+
+
+def _has_events(src: dict) -> bool:
+    return any(c["source"] == src["id"] and _EVENT_NAME.match(c["name"]) for c in list(channels.values()))
+
+
 def _upkeep() -> None:
     while True:
         for s in list(sources):
@@ -429,6 +446,8 @@ def _upkeep() -> None:
                     refresh(s)
                 elif time.time() - (s.get("guide_refreshed") or 0) > REFRESH_GUIDE and (s.get("epg_url") or s.get("guide_urls")):
                     refresh_guide(s)
+                elif s["kind"] != "file" and time.time() - max(s.get("names_at") or 0, s.get("refreshed") or 0) > REFRESH_NAMES and _has_events(s):
+                    refresh(s, names_only=True)
             except Exception:
                 log.exception("iptv upkeep")
         _stop_idle_remux()
@@ -955,6 +974,14 @@ def api_channel(cid: str):
     of, members = families()
     out["family"] = of.get(cid, cid)
     out["copies"] = [{"id": m, "label": label, "drm": bool(channels.get(m, {}).get("drm"))} for m, label in members.get(out["family"], [])]
+    from . import iptv_sport  # noqa: it builds on this module
+    match = iptv_sport.match_on(cid)
+    if match:  # the same match on other services: one to change to when this stream fails
+        have = {x["id"] for x in out["copies"]}
+        names = dict(match["copies"])
+        out["copies"] = [x | {"label": names.get(x["id"], x["label"])} for x in out["copies"]]
+        out["copies"] += [{"id": m, "label": label, "drm": False} for m, label in match["copies"] if m not in have and m in channels]
+        out["match"] = {"title": match["title"], "where": names.get(cid) or match["label"]}
     return out
 
 

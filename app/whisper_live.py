@@ -310,6 +310,14 @@ class LiveTranscriber:
                     self._gap_restart = time.time()
             self._restart(max(0.0, pos - 1.0))
 
+    def go_on(self, pos: float) -> None:
+        """Only to check a subtitle file: any stretch will do, so a slow GPU isn't made to start over each time the
+        player gets ahead of it (unless it went far away)."""
+        if self.running and self.head is not None and abs(pos - self.head) < 900:
+            self.last_pos, self.last_seen = max(pos, self.head), time.time()
+        else:
+            self.ensure(pos)
+
     def _signal_stop(self) -> None:
         self._stop.set()
         if self._proc and self._proc.poll() is None:

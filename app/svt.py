@@ -98,7 +98,7 @@ def resolve(url: str = "", svt_id: str | None = None, hints: dict | None = None)
             raise SvtError("SVT has no video with that id (removed?).")
         video = r.json()
 
-        rights = video.get("rights", {})
+        rights = video.get("rights") or {}  # sometimes sent as null
         refs = {v["format"]: v["url"] for v in video.get("videoReferences", [])}
         hls = refs.get("hls-cmaf-avc") or refs.get("hls")
         audio = None
@@ -118,10 +118,10 @@ def resolve(url: str = "", svt_id: str | None = None, hints: dict | None = None)
     # Swedish tracks: "open" subtitles often only cover non-Swedish speech, while the
     # "allt tal" (caption-sdh) track covers all dialogue. Both are kept; the caller
     # uses whichever has the most cues as the timing reference.
-    sv_subs = [s["url"] for s in video.get("subtitleReferences", []) if s.get("language") == "sv" and s.get("url")]
+    sv_subs = [s["url"] for s in (video.get("subtitleReferences") or []) if s.get("language") == "sv" and s.get("url")]
     # The "Svenska" (type subtitle) track is SVT's translation of speech that isn't Swedish: a few
     # lines in a Swedish film, every line in a French series.
-    sv_open = [s["url"] for s in video.get("subtitleReferences", [])
+    sv_open = [s["url"] for s in (video.get("subtitleReferences") or [])
                if s.get("language") == "sv" and s.get("type") == "subtitle" and s.get("url")]
 
     return {

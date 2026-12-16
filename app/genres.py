@@ -7,16 +7,18 @@ from, what it is about (TMDB's keywords), a decade or a rating. Only combination
 kept, and of two that would show mostly the same titles only the more interesting one.
 
 The facts (genres, keywords, countries, year, rating, Swedish poster) are fetched once per title in the
-background, about 8 a second, and kept in data/genre_facts.json; only TMDB ids are sent."""
+background, about 2 a second, and kept in data/genre_facts.json; only TMDB ids are sent. The same request
+brings the cast and crew, which app/people.py keeps."""
 import json
 import logging
+import math
 import re
 import threading
 import time
 import unicodedata
 from datetime import date
 
-from . import catalog, config, iptv_vod
+from . import catalog, config, iptv_vod, people
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("genres")
@@ -31,6 +33,7 @@ _facts_lock = threading.Lock()
 _status = {"running": False, "done": 0, "total": 0}
 _built: dict = {"at": 0.0, "key": None, "cats": [], "by_id": {}}
 _build_lock = threading.Lock()
+_ensure_lock = threading.Lock()
 _stop = threading.Event()
 
 # TMDB genre ids
@@ -62,7 +65,10 @@ def _save() -> None:
 
 
 def _fetch(kind: str, tid: int) -> dict:
-    d = tmdb.get(f"/{kind}/{tid}", language="sv-SE", append_to_response="keywords")
+    d = tmdb.get(f"/{kind}/{tid}", language="sv-SE", append_to_response="keywords," + people.append_for(kind))
+    if people.unreadable(kind, d):
+        people.rename(kind, d, tmdb.get(f"/{kind}/{tid}/{people.append_for(kind)}", language="en-US"))
+    people.keep(kind, tid, d)
     if not d:
         return {"t": time.time(), "gone": 1}
     kw = (d.get("keywords") or {}).get("results" if kind == "tv" else "keywords") or []
@@ -75,6 +81,21 @@ def _fetch(kind: str, tid: int) -> dict:
             "k": sorted({k["name"].lower() for k in kw if k.get("name")}), "y": int(when) if when.isdigit() else None,
             "l": d.get("original_language") or "", "rt": run, "p": d.get("poster_path") or "",
             "n": len(d.get("seasons") or []) if kind == "tv" else None}
+
+
+def ensure(kind: str, tid: int) -> None:
+    """The cast and crew of one title now, when its page is opened before the background has come to it."""
+    key = f"{kind}:{tid}"
+    with _ensure_lock:
+        if key in people.known() or not tmdb.enabled:
+            return
+        try:
+            f = _fetch(kind, tid)
+        except TmdbError as e:
+            log.info("people of %s: %s", key, e)
+            return
+    with _facts_lock:
+        _facts[key] = f
 
 
 def _targets() -> list[tuple[str, int]]:
@@ -115,20 +136,26 @@ def _collect() -> None:
         return
     _status["running"] = True
     try:
+        have = people.known()
         todo = [(k, i) for k, i in _targets()
-                if f"{k}:{i}" not in _facts or time.time() - _facts[f"{k}:{i}"].get("t", 0) > 45 * 86400]
+                if f"{k}:{i}" not in _facts or f"{k}:{i}" not in have or time.time() - _facts[f"{k}:{i}"].get("t", 0) > 45 * 86400]
         _status.update(done=0, total=len(todo))
         if todo:
             log.info("genres: fetching TMDB facts for %d titles", len(todo))
+        failed = 0
         for n, (kind, tid) in enumerate(todo, 1):
-            if _stop.is_set():
+            if _stop.wait(0.4):  # unhurried: TMDB is asked about 2 times a second
                 break
             try:
                 f = _fetch(kind, tid)
             except TmdbError as e:
                 log.info("genres: %s", e)
-                time.sleep(30)
+                failed += 1
+                if failed == 5 or "refused" in str(e):  # it doesn't want to answer now: the rest next time
+                    break
+                _stop.wait(60 * 2 ** failed)
                 continue
+            failed = 0
             with _facts_lock:
                 _facts[f"{kind}:{tid}"] = f
             _status["done"] = n
@@ -296,7 +323,7 @@ def _pool() -> list[dict]:
                 "img": s.get("img"), "portrait": POSTER + f["p"] if f.get("p") else "",
                 "rating": f["r"] if f["v"] >= catalog.MIN_VOTES else None}
         seen.add(key)
-        out.append({"f": f, "card": card})
+        out.append({"f": f, "card": card, "key": key})
     for kind, k in _iptv_keys():
         v = iptv_vod.movies.get(k) or iptv_vod.series.get(k)
         if not v or not str(v.get("t") or "").isdigit():
@@ -314,7 +341,7 @@ def _pool() -> list[dict]:
         if f.get("r") and f.get("v", 0) >= catalog.MIN_VOTES:  # TMDB's 7.4 rather than the list's rounded 7
             c["rating"] = f["r"]
         f = {**f, "kind": kind, "from": set(f.get("o") or f["c"]), "kids": "Kids" in v["c"], "xmas": "Julkalender" in v["c"]}
-        out.append({"f": f, "card": c})
+        out.append({"f": f, "card": c, "key": key})
     for x in out:
         f = x["f"]
         x["score"] = (f["v"] * f["r"] + 60 * 6.6) / (f["v"] + 60) + (0.4 if x["f"]["from"] & catalog.NORDIC else 0)
@@ -338,8 +365,10 @@ def build(force: bool = False) -> list[dict]:
         if not force and fresh():
             return _built["cats"]
         t0 = time.time()
-        cats = _build(_pool())
-        _built.update(at=time.time(), key=key, cats=cats, by_id={c["id"]: c for c in cats})
+        pool = _pool()
+        cats = _build(pool)
+        _built.update(at=time.time(), key=key, cats=cats, by_id={c["id"]: c for c in cats}, titles={x["key"]: {
+            "card": x["card"], "score": x["score"], "weight": math.log10(x["f"]["v"] + 10) * (3 if x["f"]["from"] & catalog.NORDIC else 1)} for x in pool})
         log.info("genres: %d categories in %.1f s", len(cats), time.time() - t0)
         return cats
 
@@ -434,6 +463,12 @@ def listing() -> list[dict]:
         pics += [x["img"] for x in c["items"] if not x.get("portrait") and x.get("img")][:3 - len(pics)]  # SVT's picture until TMDB's poster is known
         out.append({"id": c["id"], "title": c["title"], "group": c["group"], "count": c["count"], "posters": pics})
     return out
+
+
+def titles() -> dict[str, dict]:
+    """Everything there is to watch, by TMDB key: {"card", "score", "weight": how much it says about who is in it}."""
+    build()
+    return _built.get("titles") or {}
 
 
 def get(cid: str) -> dict | None:

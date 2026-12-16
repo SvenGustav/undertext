@@ -31,7 +31,7 @@ from . import browse, config, live_channel, subtitles, svt, whisper_live
 from .opensubs import BadSubtitleFile, OpenSubsError, client as opensubs
 from .subdl import client as subdl
 from .subsource import client as subsource
-from . import genres, live_subs, trailers, translate
+from . import genres, live_subs, people, searches, trailers, translate
 from . import hymt
 from . import match
 from . import catalog
@@ -39,7 +39,7 @@ from . import evaluate
 from . import translators
 from . import lgtv
 from .translators import TranslateError
-from . import iptv, iptv_vod
+from . import iptv, iptv_sport, iptv_vod, sport_pics
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
@@ -63,6 +63,7 @@ def subs_enabled() -> bool:
 
 
 BOOT = uuid.uuid4().hex[:4]  # in cue versions: a player never mistakes this run's lines for the last run's
+HEARD = 240.0  # seconds Whisper has heard without a match before a subtitle file is taken for another episode's
 GOOD_SYNC = 0.45  # share of Swedish speech time an English subtitle must cover to be trusted
 
 
@@ -85,6 +86,11 @@ class Job:
         self.os_cues: list[dict] = []
         self.os_version = 0
         self.os_tried = False  # OpenSubtitles was searched (or a source picked by hand): don't search again
+        self.trial: list = []     # subtitle files waiting to be checked against what Whisper hears (see check_by_ear)
+        self.file_cues: list[dict] = []  # the chosen file's lines at its own times
+        self.checking = False
+        self.settled = None       # the file that was heard to fit and is as long as the video: nothing more to check
+        self.by_ear = True        # (not for a live channel's programme: live_subs.py places the file itself)
         self.hand_picked = False  # the subtitle file was chosen by hand: keep it
         self.sv_cues: list[dict] = []
         self.foreign_cues: list[dict] = []  # SVT's lines for speech that isn't Swedish, in English
@@ -127,7 +133,8 @@ class Job:
     def to_disk(self) -> dict:
         return {"id": self.id, "url": self.url, "query": self.query, "created": self.created,
                 "svt_id": self.svt_id, "hints": self.hints,
-                "source": self.source, "selected_file": self.selected_file, "os_tried": self.os_tried,
+                "source": provider_of(self.trial[0]).name if self.trial else self.source,
+                "selected_file": self.trial[0] if self.trial else self.selected_file, "os_tried": self.os_tried,
                 "hand_picked": self.hand_picked}
 
 
@@ -162,6 +169,11 @@ def gpu_for(job: "Job | None" = None, channel: str | None = None) -> None:
             threading.Thread(target=ch.stop, daemon=True).start()
 
 
+def _transcriber(job: Job) -> whisper_live.LiveTranscriber:
+    i = job.info
+    return whisper_live.LiveTranscriber(i["audio_url"], job.cache / "whisper.json", i.get("duration"), i.get("language") or "sv")
+
+
 def warm_up_whisper(job: Job) -> None:
     """Start Whisper where the player will start, before knowing whether it is needed: searching the
     subtitle sites takes a few seconds, and by then the first lines are ready. Stopped again if a
@@ -171,7 +183,7 @@ def warm_up_whisper(job: Job) -> None:
     if at is None or info.get("drm") or not info.get("audio_url"):
         return
     if job.transcriber is None:
-        job.transcriber = whisper_live.LiveTranscriber(info["audio_url"], job.cache / "whisper.json", info.get("duration"), info.get("language") or "sv")
+        job.transcriber = _transcriber(job)
     gpu_for(job=job)
     job.transcriber.ensure(max(0.0, at))
     log.info("job %s: Whisper started early at %.0f s, while subtitles are searched", job.id, at)
@@ -188,7 +200,7 @@ def use_whisper(job: Job, start_at: float | None = None) -> None:
         job.status, job.message = "error", "No audio stream found for Whisper."
         return
     if job.transcriber is None:
-        job.transcriber = whisper_live.LiveTranscriber(info["audio_url"], job.cache / "whisper.json", info.get("duration"), info.get("language") or "sv")
+        job.transcriber = _transcriber(job)
     if start_at is not None:
         gpu_for(job=job)
     job.source = "whisper"
@@ -198,9 +210,8 @@ def use_whisper(job: Job, start_at: float | None = None) -> None:
     upgrade_translation(job, "foreign")  # SVT's lines for the speech that isn't Swedish
 
 
-def load_subs(job: Job, file_id) -> float:
-    """Download (or reuse) one subtitle file, align it to SVT's Swedish timing, and make it active.
-    Returns the sync score."""
+def _file_cues(job: Job, file_id) -> list[dict]:
+    """One subtitle file's lines, downloaded or kept from before."""
     prov = provider_of(file_id)
     name = f"opensubs_{file_id}.srt" if prov is opensubs else f"{prov.name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}.srt"
     path = job.cache / name
@@ -211,26 +222,164 @@ def load_subs(job: Job, file_id) -> float:
         raise BadSubtitleFile("The subtitle file had no lines in it.")
     if subtitles.looks_swedish(cues):
         raise BadSubtitleFile("The subtitle file was Swedish, not English.")
+    return cues
+
+
+def _says_the_same(job: Job, cues: list[dict]) -> bool:
+    """Timing alone can fit a file of another programme (people talk about as much everywhere): compare its
+    words with SVT's lines in English too. True when that can't be told."""
+    if len(job.sv_cues) < 20 or not translate.available():
+        return True
+    try:
+        ours = hymt_english(job, job.sv_cues) or translate_svt(job, "opus")
+    except Exception as e:
+        log.info("job %s: SVT's lines couldn't be compared with the file: %s", job.id, e)
+        return True
+    return subtitles.fits(ours, cues) is not None
+
+
+def load_subs(job: Job, file_id) -> float:
+    """Download (or reuse) one subtitle file, align it to SVT's Swedish timing, and make it active.
+    Returns the sync score."""
+    cues = job.file_cues = _file_cues(job, file_id)
     if job.sv_cues:
         a = subtitles.align(job.sv_cues, cues)
         cues = subtitles.refine(job.sv_cues, subtitles.apply_alignment(cues, a["scale"], a["offset"]))
-        job.sync = {"offset": round(a["offset"], 1), "scale": round(a["scale"], 4), "score": round(a["score"], 2), "verified": True}
+        score = round(a["score"], 2)
+        if score >= GOOD_SYNC and not _says_the_same(job, cues):
+            log.info("job %s: file %s has other words than SVT's lines: not this programme", job.id, file_id)
+            score = 0.0
+        job.sync = {"offset": round(a["offset"], 1), "scale": round(a["scale"], 4), "score": score, "verified": True}
     else:
         job.sync = {"offset": 0, "scale": 1, "score": None, "verified": False}
     job.os_cues = cues
     job.os_version += 1
     job.selected_file = file_id
-    job.source = prov.name
+    job.source = provider_of(file_id).name
     return job.sync["score"] if job.sync["score"] is not None else 1.0
+
+
+# ---------------------------------------------------------------- checking a file by ear
+# Without SVT's lines (an IPTV film or episode) nothing says whether a site's file is the right one, or timed
+# for this version. So Whisper starts, the file's words are compared with what it hears, and the file takes over
+# when they match (one as long as the video is shown meanwhile, and dropped if they don't). Whisper keeps listening
+# ahead of the player, and the file is moved to where its lines are said.
+
+def can_hear(job: Job) -> bool:
+    return bool(job.by_ear and not job.sv_cues and job.info and job.info.get("audio_url") and not job.info.get("drm"))
+
+
+def try_by_ear(job: Job, files: list) -> None:
+    use_whisper(job)
+    job.trial, job.selected_file = list(files), None
+    _hear(job)  # (heard before: settled at once)
+
+
+def _as_long(job: Job, cues: list[dict]) -> bool:
+    """Does the file end just before the video does? Another episode's, or another cut's, seldom does."""
+    d = job.info.get("duration") or 0
+    return bool(d) and -2 <= d - cues[-1]["e"] <= 0.06 * d
+
+
+def _hear(job: Job) -> None:
+    """Compare the files on trial, or the chosen one, with what Whisper has heard so far. Called with job.lock held."""
+    tr = job.transcriber
+    if not tr:
+        return
+    snap = tr.snapshot()
+    heard = snap["cues"]
+    if not job.trial:
+        moved = subtitles.follow(heard, job.file_cues) if job.source in DOWNLOADED else None
+        if moved and (len(moved) != len(job.os_cues) or any(abs(a["s"] - b["s"]) > 0.3 for a, b in zip(moved, job.os_cues))):
+            _show_heard(job, moved)
+        if moved and _as_long(job, job.file_cues) and sum(b - a for a, b in snap["covered"]) >= HEARD:
+            job.settled = job.selected_file
+            tr.stop()  # (the GPU is free for something else)
+        return
+    while job.trial:
+        file_id = job.trial[0]
+        try:
+            cues = _file_cues(job, file_id)
+        except OpenSubsError as e:
+            log.info("job %s: %s", job.id, e)
+            job.os_tried = job.os_tried and isinstance(e, BadSubtitleFile)  # a download limit: try again another time
+            job.trial.pop(0)
+            continue
+        moved = subtitles.follow(heard, cues)
+        if moved or snap["error"]:  # (Whisper can't run here: the file unchecked is better than nothing)
+            job.trial, job.file_cues, job.selected_file, job.source = [], cues, file_id, provider_of(file_id).name
+            job.status, job.message = "ready", ""
+            _show_heard(job, moved)
+            log.info("job %s: file %s %s", job.id, file_id, "says what Whisper hears" if moved else "used unchecked: " + snap["error"])
+            break
+        if not snap["complete"] and (sum(b - a for a, b in snap["covered"]) < HEARD or len(heard) < 25):
+            if job.selected_file != file_id and _as_long(job, cues):
+                job.file_cues, job.selected_file, job.source, job.message = cues, file_id, provider_of(file_id).name, ""
+                _show_heard(job, None)
+            return
+        log.info("job %s: file %s isn't what is said: another episode or programme", job.id, file_id)
+        job.trial.pop(0)
+        job.source, job.selected_file = "whisper", None
+        if not job.trial:
+            job.message = "The English subtitles found don't match what is said. Using Whisper instead."
+    save_jobs()
+
+
+def _show_heard(job: Job, moved: list[dict] | None) -> None:
+    job.os_cues = moved or job.file_cues
+    job.sync = {"offset": round(job.os_cues[0]["s"] - job.file_cues[0]["s"], 1), "scale": 1, "score": None, "verified": bool(moved)}
+    job.os_version += 1
+
+
+def _gpu_wanted(job: Job) -> bool:
+    """Someone else is watching with Whisper's lines: they need it more."""
+    return any(j is not job and j.source == "whisper" and _watched(j) for j in list(jobs.values())) \
+        or any(ch.running for ch in list(live_channel.channels.values()))
+
+
+def _unsure(job: Job) -> bool:
+    return bool(job.trial) or (job.source in DOWNLOADED and job.settled != job.selected_file)
+
+
+def listen_along(job: Job) -> None:
+    """A player shows this job: keep checking its subtitle file while it does."""
+    if job.checking or not can_hear(job) or not _unsure(job):
+        return
+    job.checking = True
+
+    def go() -> None:
+        seen = None
+        try:
+            while _watched(job) and _unsure(job) and jobs.get(job.id) is job:
+                with job.lock:
+                    if job.transcriber is None:
+                        job.transcriber = _transcriber(job)
+                    tr = job.transcriber
+                    if job.source in DOWNLOADED and job.view_pos is not None and not _gpu_wanted(job):  # (as the source, the player steers it)
+                        tr.go_on(job.view_pos)
+                    now = (tr.version, tr.error, job.selected_file, job.source, len(job.trial))
+                    if now != seen:
+                        _hear(job)
+                        seen = now
+                time.sleep(1)
+        except Exception:
+            log.exception("job %s: checking the subtitles by ear failed", job.id)
+        finally:
+            job.checking = False
+    threading.Thread(target=go, daemon=True, name="by-ear").start()
 
 
 _sites = ThreadPoolExecutor(max_workers=6, thread_name_prefix="subsites")
 
 
-def _site_search(p, q: str, imdb: str, i: dict) -> list[dict]:
-    if imdb:
-        return p.search(q, i["season"], i["episode"], i["year"], i["is_series"], imdb=imdb)
-    return p.search(q, i["season"], i["episode"], i["year"], i["is_series"])
+def _site_search(p, q: str, imdb: str, i: dict, fresh: bool = False) -> list[dict]:
+    """One site's hits, from disk when it was asked the same thing lately (not if fresh)."""
+    key = [p.name, q, imdb, i["season"], i["episode"], i["year"], i["is_series"]]
+    hits = None if fresh else searches.get(key)
+    if hits is None:
+        hits = p.search(q, i["season"], i["episode"], i["year"], i["is_series"], **({"imdb": imdb} if imdb else {}))
+        searches.put(key, hits)
+    return hits
 
 
 def find_subs(job: Job, auto_pick: bool, fresh: bool = False) -> bool:
@@ -243,6 +392,10 @@ def find_subs(job: Job, auto_pick: bool, fresh: bool = False) -> bool:
     query = job.query or i["title"]
     if not fresh and job.searched and job.searched[0] == (query, job.query) and time.time() - job.searched[1] < 3600:
         return _pick(job, auto_pick)
+    if iptv_vod.is_vod(job.svt_id) and i["is_series"] and i["episode"] is None and not job.query:
+        job.candidates, job.os_tried = [], True
+        job.message = "The list doesn't say which episode this is."
+        return False
     job.status, job.message = "searching", f"Searching {names}…"
     job.candidates, errors, searched = [], [], True
     # The sites often know a programme by another name ("Vår tid är nu" is "The Restaurant"), and
@@ -260,7 +413,7 @@ def find_subs(job: Job, auto_pick: bool, fresh: bool = False) -> bool:
     parts = [] if job.query else [p.strip() for p in re.split(r" [-–:] |: ", query) if len(p.strip()) >= 4 and p.strip() != query]
     tries = ([("", ids["imdb"])] if ids and ids.get("imdb") else []) + [(q, "") for q in titles + parts]
     for q, imdb in tries:
-        asked = [(p, _sites.submit(_site_search, p, q, imdb, i)) for p in on]
+        asked = [(p, _sites.submit(_site_search, p, q, imdb, i, fresh)) for p in on]
         for p, f in asked:
             try:
                 found = f.result()
@@ -298,6 +451,15 @@ def _pick(job: Job, auto_pick: bool) -> bool:
     if not auto_pick or not good:
         return False
     best, tries = None, {}
+    if can_hear(job):
+        files = []
+        for c in good:  # at most two from each site, the one chosen before first
+            tries[c["provider"]] = tries.get(c["provider"], 0) + 1
+            if tries[c["provider"]] <= 2:
+                files.append(c["file_id"])
+        files.sort(key=lambda f: f != job.selected_file)
+        try_by_ear(job, files)
+        return True
     for cand in good:
         p = cand["provider"]
         if tries.get(p, 0) >= 2:  # each download counts against the site's daily limit
@@ -715,11 +877,18 @@ def process(job: Job) -> None:
             if job.source in DOWNLOADED and job.selected_file:
                 find_subs(job, auto_pick=False)
                 mine = next((c for c in job.candidates if c["file_id"] == job.selected_file), None)
-                if job.hand_picked or mine is None or mine["match"] >= match.GOOD:  # None: site unreachable
-                    try:
-                        load_subs(job, job.selected_file)
-                        job.status, job.message = "ready", ""
+                if can_hear(job) and not job.hand_picked:
+                    if mine is None and not job.os_tried:  # the sites can't be asked now
+                        try_by_ear(job, [job.selected_file])
                         return
+                    if mine is None:  # it was found for another episode
+                        job.source, job.selected_file = None, None
+                elif job.hand_picked or mine is None or mine["match"] >= match.GOOD:  # None: site unreachable
+                    try:
+                        if load_subs(job, job.selected_file) >= GOOD_SYNC or job.hand_picked:
+                            job.status, job.message = "ready", ""
+                            return
+                        job.source, job.selected_file = None, None  # (its words are another programme's)
                     except OpenSubsError as e:  # not downloaded yet and the site is down: look further
                         log.warning("job %s: saved subtitles unavailable: %s", job.id, e)
                         job.source, job.selected_file = None, None
@@ -727,9 +896,9 @@ def process(job: Job) -> None:
                     log.info("job %s: dropping %r, its title doesn't match", job.id, mine.get("title"))
                     job.source, job.selected_file = None, None
             if subs_enabled() and find_subs(job, auto_pick=True):
-                if job.transcriber:  # an episode Whisper did before the key was added
+                if job.transcriber and not can_hear(job):  # an episode Whisper did before the key was added
                     job.transcriber.stop()
-                job.status, job.message = "ready", ""
+                job.status, job.message = "ready", job.message if job.source == "whisper" else ""
                 return
             if svt_track_ok(job) or job.foreign:  # SVT's own Swedish lines, translated, beat Whisper
                 try:
@@ -851,6 +1020,8 @@ async def lifespan(_app):
 app = FastAPI(title="SVT Sven Gustav: English subtitles", lifespan=lifespan)
 app.include_router(iptv.router)
 app.include_router(iptv_vod.router)
+app.include_router(iptv_sport.router)
+app.include_router(sport_pics.router)
 app.include_router(lgtv.router)  # /lg/: the web app for old LG TVs
 
 
@@ -938,7 +1109,10 @@ def api_add(body: QueueIn):
     for j in list(jobs.values()):
         if (body.svt_id and j.svt_id == body.svt_id) or (not body.svt_id and url and j.url == url):
             j.created = time.time()
-            if j.prepared:  # made ready ahead: finish it (the search and SVT's English are done)
+            again, j.by_ear = not j.by_ear and j.info and not j.sv_cues, True
+            if again and j.source in DOWNLOADED and not j.hand_picked:
+                start(j)  # its file was only checked against a live channel
+            elif j.prepared:  # made ready ahead: finish it (the search and SVT's English are done)
                 with jobs_lock:
                     j.prepared, j.warm_at = 0.0, body.position
                     jobs[j.id] = j  # (in case it was just being forgotten)
@@ -1007,6 +1181,7 @@ def api_cues(job_id: str, pos: float | None = None, have: str = ""):
     job.view_at = time.time()
     if pos is not None:
         job.view_pos = pos
+        listen_along(job)
     out = {"source": job.source, "status": job.status, "message": job.message,
            "engine": job.translated_by if job.source == "translated" else None}
     if job.source == "whisper" and job.transcriber:
@@ -1080,6 +1255,7 @@ def live_job(svt_id: str, hints: dict) -> Job:
                     start(j)
                 return j
         job = Job("", svt_id=svt_id, hints=hints)
+        job.by_ear = False
         add_job(job)
     start(job)
     return job
@@ -1099,6 +1275,7 @@ def api_source(job_id: str, body: SourceIn):
     try:
         if job.info is None:
             raise HTTPException(409, "Still loading")
+        job.trial = []  # chosen by hand: nothing else takes over
         if body.source == "whisper":
             use_whisper(job, body.position)
         elif body.source == "translated":
@@ -1369,6 +1546,42 @@ def browse_categories():
     return _browse(browse.categories)
 
 
+@app.get("/api/people")
+def people_list(job: str = "", q: str = "", offset: int = 0, limit: int = 60):
+    """Actors, directors, producers …: the best known in what there is to watch first."""
+    return people.listing(genres.titles(), job, q[:80], max(0, offset), min(max(1, limit), 120))
+
+
+@app.get("/api/people/of")
+def people_of(path: str = "", id: str = ""):
+    """The cast and crew of an SVT programme (path) or a film or series of the lists (id)."""
+    kind, tid = "", ""
+    if id in iptv_vod.movies:
+        kind, tid = "movie", iptv_vod.film_info(id)["tmdb"]
+    elif id in iptv_vod.series:
+        kind, tid = "tv", iptv_vod.series_info(id)["tmdb"]
+    elif path:
+        t = (catalog._items.get(path) or {}).get("tmdb") or {}
+        kind, tid = t.get("kind", ""), t.get("id", "")
+    if not str(tid).isdigit():
+        return []
+    genres.ensure(kind, int(tid))
+    return people.of(f"{kind}:{int(tid)}")
+
+
+@app.get("/api/people/{pid}")
+def person_page(pid: str):
+    p = people.person(pid, genres.titles())
+    if not p:
+        raise HTTPException(404, "No such person.")
+    return p
+
+
+@app.get("/api/browse/category-pics")
+def browse_category_pics():
+    return _browse(browse.category_pics)
+
+
 @app.get("/api/browse/themes")
 def browse_themes():
     """The themed rows there are now, for the Kategorier page."""
@@ -1407,7 +1620,8 @@ def catalog_status():
 
 @app.get("/api/browse/programs")
 def browse_programs():
-    return _browse(browse.programs)
+    """Every programme A–Ö, each with its picture once the catalogue knows it."""
+    return [{**g, "items": [{**x, "img": catalog.picture_of(x["path"])} for x in g["items"]]} for g in _browse(browse.programs)]
 
 
 @app.get("/api/browse/channels")

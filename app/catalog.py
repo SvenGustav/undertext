@@ -240,6 +240,11 @@ def rating_of(path: str | None) -> float | None:
     return t["rating"] if t else None
 
 
+def picture_of(path: str | None) -> list | None:
+    """SVT's picture for a programme, as [id, version]."""
+    return ((_items.get(path or "") or {}).get("svt") or {}).get("img")
+
+
 def annotate(obj):
     """Add "rating" to every card (any dict with a programme "path") in a browse response."""
     if isinstance(obj, dict):

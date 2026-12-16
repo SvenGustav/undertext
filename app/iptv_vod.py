@@ -410,6 +410,76 @@ def film_info(vid: str) -> dict:
     return out
 
 
+_SE = re.compile(r"(?i)\bS(\d+)\s*E(\d+)\b\s*-?\s*(.*)$")
+
+
+def _place(loose: list[dict], numbered: dict[tuple, dict], runtimes: dict[int, dict]) -> int | None:
+    """Which season the episodes without a number are. Lists sometimes drop a new season's files into season 1 as
+    "Klovn S1EP00", "Klovn S1EP00 (2)"…: their lengths tell which season it is. Each is compared with the same
+    episode of every season: the list's own (to the second) or TMDB's (to the minute). None unless just one fits."""
+    fits = []
+    for sn in {s for s, _ in numbered} | set(runtimes):
+        exact = known = 0
+        for e in loose:
+            own = (numbered.get((sn, e["en"])) or {}).get("exact")
+            about = (runtimes.get(sn) or {}).get(e["en"])
+            if own:
+                off, exact = abs(own - (e["exact"] or 0)) / 2, exact + 1
+            elif about:
+                off = abs(about * 60 - (e["exact"] or 0)) / 60
+            else:
+                continue
+            known += 1
+            if off > 1:
+                break
+        else:
+            if known == len(loose) and (known >= 3 or exact == known):
+                fits.append(sn)
+    return fits[0] if len(fits) == 1 else None
+
+
+def _sort_out(seasons: list[dict], tid: str, t: dict) -> tuple[list[dict], list[dict]]:
+    """(the seasons with every episode where it belongs, the copies left out). An episode the list has no number
+    for never gets a made-up one beside the season's real episodes: it moves to the season its length says, is
+    left out where that season has it already, or else goes last, under its own name."""
+    also, rest = [], []
+    numbered = {(e["sn"], e["en"]): e for s in seasons for e in s["episodes"] if not e.get("loose")}
+    for s in seasons:
+        loose = [e for e in s["episodes"] if e.get("loose")]
+        if not loose:
+            continue
+        runtimes = {x["season_number"]: {e.get("episode_number"): e.get("runtime") for e in
+                                         _sv(f"/tv/{tid}/season/{x['season_number']}").get("episodes") or []}
+                    for x in (t.get("seasons") or []) if x.get("season_number") and x.get("episode_count")} if tid else {}
+        sn = _place(loose, numbered, runtimes)
+        if sn is None and len(loose) == len(s["episodes"]):  # nothing to mix them up with: they are the season
+            for e in loose:
+                e.pop("loose")
+            continue
+        s["episodes"] = [e for e in s["episodes"] if not e.get("loose")]
+        if sn is None:
+            rest += loose
+            continue
+        home = next((x for x in seasons if x["n"] == sn), None)
+        if not home:
+            home = {"n": sn, "name": f"Säsong {sn}", "episodes": []}
+            seasons = seasons + [home]
+        for e in loose:
+            e.pop("loose")
+            e.update(sn=sn, title=f"Avsnitt {e['en']}")
+            twin = numbered.get((sn, e["en"]))
+            if twin:
+                also.append(e | {"as": twin["video"]})
+            else:
+                home["episodes"].append(e)
+                numbered[(sn, e["en"])] = e
+        home["episodes"].sort(key=lambda x: x["en"])
+    seasons = sorted((s for s in seasons if s["episodes"]), key=lambda s: s["n"])
+    if rest:
+        seasons.append({"n": 0, "name": "Övriga avsnitt", "episodes": rest})
+    return seasons, also
+
+
 def series_info(serid: str) -> dict:
     v = series.get(serid)
     if not v:
@@ -430,17 +500,22 @@ def series_info(serid: str) -> dict:
         items = []
         for e in eps[sn] or []:
             ei = e.get("info") or {}
-            n = int(e.get("episode_num") or len(items) + 1)
             title = str(e.get("title") or "")
-            m = re.search(r"(?i)S\d+\s*E\d+\s*-?\s*(.*)$", title)
-            title = (m.group(1).strip() if m else clean(title)[0]) or f"Avsnitt {n}"
+            m = _SE.search(title)
+            n = int(_num(e.get("episode_num"))) or (int(m.group(2)) if m else 0)
+            loose = not n  # no number: the copy number in "Klovn S1EP00 (2)", else its place in the list (see _sort_out)
+            if loose:
+                k = re.search(r"\((\d{1,2})\)\s*$", title)
+                copies = any(re.search(r"\(\d{1,2}\)\s*$", str(x.get("title") or "")) for x in eps[sn] if not int(_num(x.get("episode_num"))))
+                n = int(k.group(1)) if k else 1 if copies else len(items) + 1
+            title = (m.group(3).strip() if m else clean(title)[0]) or f"Avsnitt {n}"
             if title.lower() == v["n"].lower():
                 title = f"Avsnitt {n}"
             if re.fullmatch(r"(?i)episode\s*\d+", title):
                 title = f"Avsnitt {n}"
             items.append({"video": f"vod-{v['src']}-e{e['id']}-s{v['s']}", "title": title, "sn": int(e.get("season") or sn), "en": n,
                           "img": ei.get("movie_image") or "", "plot": ei.get("plot") or "", "duration": _num(ei.get("duration_secs")) or None,
-                          "exact": _num(ei.get("duration_secs")) or None, "x": e.get("container_extension") or "mkv"})
+                          "exact": _num(ei.get("duration_secs")) or None, "x": e.get("container_extension") or "mkv"} | ({"loose": True} if loose else {}))
         items.sort(key=lambda x: x["en"])
         if items:
             seasons.append({"n": items[0]["sn"], "name": f"Säsong {items[0]['sn']}", "episodes": items})
@@ -448,11 +523,12 @@ def series_info(serid: str) -> dict:
     t = _details("tv", tid)
     if t.get("backdrop_path"):
         back = f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}"
+    seasons, also = _sort_out(seasons, tid, t)
     for s in seasons if t else []:  # episode names, plots and pictures in Swedish where TMDB has them
         tv = {e.get("episode_number"): e for e in (_sv(f"/tv/{tid}/season/{s['n']}").get("episodes") or [])}
         for e in s["episodes"]:
             te = tv.get(e["en"])
-            if not te:
+            if not te or e.get("loose"):
                 continue
             if te.get("name") and not _generic(te["name"]):
                 e["title"] = te["name"]
@@ -466,7 +542,7 @@ def series_info(serid: str) -> dict:
            "plot": t.get("overview") or i.get("plot") or v["p"], "tagline": t.get("tagline") or "",
            "genre": _genres(t, i.get("genre") or v["g"]), "cast": i.get("cast") or "",
            "rating": _rating(_num(i.get("rating")) or v["r"]), "tmdb": tid, "category": v["c"],
-           "category_label": label(v["c"], "s"), "seasons": seasons, "more": _more("s", serid, t, v["c"]),
+           "category_label": label(v["c"], "s"), "seasons": seasons, "also": also, "more": _more("s", serid, t, v["c"]),
            "trailer": _trailer(t) or i.get("youtube_trailer") or ""}
     _info[serid] = (time.time(), out)
     return out
@@ -481,6 +557,9 @@ def _episode(vid: str) -> tuple[dict, dict]:
         for e in s["episodes"]:
             if e["video"] == vid:
                 return d, e
+    for e in d["also"]:  # a copy that isn't shown (begun before, or a saved link)
+        if e["video"] == vid:
+            return d, e
     raise HTTPException(404, "No such episode.")
 
 
@@ -817,10 +896,11 @@ def play_info(vid: str, wait: bool = False) -> dict:
         exact = f.get("exact")
     else:
         d, e = _episode(vid)
-        out = {"show": d["title"], "title": f"S{e['sn']} E{e['en']} · {e['title']}", "img": e["img"] or d["backdrop"] or d["poster"],
+        known = not e.get("loose")  # (else subtitles can't be searched by episode)
+        out = {"show": d["title"], "title": f"S{e['sn']} E{e['en']} · {e['title']}" if known else e["title"], "img": e["img"] or d["backdrop"] or d["poster"],
                "poster": d["poster"],
-               "year": d["year"], "plot": e["plot"] or d["plot"], "tmdb": d["tmdb"], "is_series": True, "season": e["sn"],
-               "episode": e["en"], "duration": e["duration"], "episode_name": e["title"]}
+               "year": d["year"], "plot": e["plot"] or d["plot"], "tmdb": d["tmdb"], "is_series": True, "season": e["sn"] if known else None,
+               "episode": e["en"] if known else None, "duration": e["duration"], "episode_name": e["title"]}
         exact = e.get("exact")
     if not pr and wait:
         pr = probe(vid)
@@ -1158,7 +1238,7 @@ def wish(items: list[dict]) -> None:
 def _next_episode(vid: str) -> str | None:
     d, e = _episode(vid)
     eps = [x for s in d["seasons"] for x in s["episodes"]]
-    i = eps.index(e)
+    i = next((i for i, x in enumerate(eps) if x["video"] == e.get("as", vid)), len(eps))
     return eps[i + 1]["video"] if i + 1 < len(eps) else None
 
 

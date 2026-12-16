@@ -83,7 +83,7 @@ class SubSource:
         """By title, or by IMDb id ("tt5603140") when one is given; hits found by id are marked "by_id"."""
         if not self.enabled:
             raise SubSourceError("No SUBSOURCE_API_KEY set in .env")
-        season = (season or 1) if is_series else None
+        season = (1 if season is None else season) if is_series else None
         params: dict = {"type": "series" if is_series else "movie"}
         if imdb:
             params.update(searchType="imdb", imdb=imdb)
@@ -91,12 +91,12 @@ class SubSource:
             params.update(searchType="text", q=query)
             if year and not is_series:
                 params["year"] = year
-        if season:
+        if season is not None:
             params["season"] = season
         entries = (self._get("/movies/search", params) or {}).get("data") or []
         if imdb:
             entries = [m for m in entries if str(m.get("imdbId") or "").lower() == imdb.lower()]
-        if season:  # each season is its own entry
+        if season is not None:  # each season is its own entry
             entries = [m for m in entries if m.get("season") in (None, season)]
         out = []
         for m in entries[:2]:

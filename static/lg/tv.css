@@ -16,26 +16,24 @@
 .grid.portrait-grid > .card { width: 211.75px; }
 .grid.portrait-grid > .card:nth-child(6n) { margin-right: 14px; }
 .grid.portrait-grid > .card:nth-child(8n) { margin-right: 0; }
-
-.cats { display: flex; flex-wrap: wrap; }
-.cats > * { width: 285.33px; margin: 0 16px 16px 0; }
-.cats > :nth-child(6n) { margin-right: 0; }
+.card.person, .grid.faces-grid > .card { width: 158px; margin-right: 10px; }
+.person .thumb { width: 110px; height: 110px; }
+.person.firm .thumb { width: 132px; }
+.person .card-title { font-size: 18px; }
+.person .card-sub { font-size: 16px; }
 
 .channels { display: flex; flex-wrap: wrap; }
 .channels > * { width: 581.33px; margin: 0 24px 24px 0; }
 .channels > :nth-child(3n) { margin-right: 0; }
 
-.gtiles { display: flex; flex-wrap: wrap; }
-.gtiles > * { width: 344px; margin: 0 18px 18px 0; }
-.gtiles > :nth-child(5n) { margin-right: 0; }
-.gt-p { width: 101px; }
-.gt-p1 { width: 110px; }
+.gt-fan { height: 221px; }  /* three posters side by side on a 442px tile */
 .vod-hero .vod-poster { height: 420px; }
 
 /* episode rows: number, picture, text */
 .ep { display: flex; align-items: center; }
 .ep > :nth-child(1) { width: 54px; flex: none; }
 .ep > :nth-child(2) { width: 340px; flex: none; margin-left: 22px; }
+.ep .thumb { height: 191px; padding-top: 0; }
 .ep > :nth-child(3) { flex: 1; min-width: 0; margin-left: 22px; }
 .eps > * + * { margin-top: 6px; }
 
@@ -86,16 +84,15 @@
 
 /* ------------------------------------------------------------ the focus mark */
 a:focus, button:focus, input:focus, select:focus, [tabindex]:focus { outline: 3px solid #fff; outline-offset: 3px; }
-.card:focus, .ep:focus, .channel:focus, .gtile:focus, .iptv-row:focus, .catpill:focus, #searchInput:focus,
+.card:focus, .ep:focus, .channel:focus, .gtile:focus, .iptv-row:focus, #searchInput:focus,
 .eval-item:focus, .hero-dots button:focus, video:focus, #player:focus { outline: none; }
 .card:focus .thumb { -webkit-transform: scale(1.06); transform: scale(1.06); z-index: 3; box-shadow: 0 0 0 5px #fff; }
 .card:focus .card-title { color: #fff; }
 .card:focus .playicon, .ep:focus .playicon, .channel:focus .playicon { opacity: 1; -webkit-transform: none; transform: none; }
 .ep:focus { background: #23272c; box-shadow: inset 0 0 0 3px #fff; }
 .channel:focus .thumb { box-shadow: 0 0 0 4px #fff; }
-.gtile:focus { border-color: #fff; box-shadow: 0 0 0 3px #fff; }
+.gtile:focus .gt-fan { box-shadow: 0 0 0 4px #fff; }
 .iptv-row:focus { background: #2a2e34; box-shadow: inset 0 0 0 3px #fff; }
-.catpill:focus { background: #fff; color: #111; border-color: #fff; }
 #nav a:focus { color: #fff; outline-offset: 6px; }
 .row-more:focus { opacity: 1; color: #fff; }
 .btn:focus { -webkit-transform: scale(1.06); transform: scale(1.06); }
@@ -127,5 +124,3 @@ p.desc:focus { outline-offset: 6px; }
 .pick-list button::before { margin-right: 12px; }
 .iptv-btn svg, .icon + .icon { margin-left: 0; }
 .iptv-head .page-title { margin-right: 20px; }
-.cats-page .catbar > * + * { margin-left: 0; }
-.cats-page .catbar > * { margin: 0 10px 10px 0; }

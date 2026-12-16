@@ -176,6 +176,22 @@
   function isPlayable(t) {
     return !!t.video && (t.live || /^\/video\//.test(t.path || '') && t.type !== 'Single' && t.type !== 'TvSeries' && t.type !== 'TvShow');
   }
+  /* Sports: Material Symbols (Google, Apache 2.0). By the sport's name, or by the league for those under "Annat". */
+  var SPORT_ICON = {
+    Fotboll: 'M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm200-500 54-18 16-54q-32-48-77-82.5T574-786l-54 38v56l160 112Zm-400 0 160-112v-56l-54-38q-54 17-99 51.5T210-652l16 54 54 18Zm-42 308 46-4 30-54-58-174-56-20-40 30q0 65 18 118.5T238-272Zm242 112q26 0 51-4t49-12l28-60-26-44H378l-26 44 28 60q24 8 49 12t51 4Zm-90-200h180l56-160-146-102-144 102 54 160Zm332 88q42-50 60-103.5T800-494l-40-28-56 18-58 174 30 54 46 4Z',
+    Ishockey: 'M80-160v-120q0-17 11.5-28.5T120-320h40v160H80Zm120 0v-160h160l34-78 64 140-34 76q-5 11-15 16.5t-21 5.5H200Zm600 0v-160h40q17 0 28.5 11.5T880-280v120h-80Zm-40 0H572q-11 0-21-5.5T536-182L254-800h134l92 208 92-208h134L544-446l56 126h160v160Z',
+    Handboll: 'm368-4-70-40 120-208-68-40-60 104-70-40 206-356q-38-39-57-89t-19-103q0-36 9-71.5t29-68.5l68 40q-14 23-20 47.5t-6 50.5q0 53 26 99.5t74 74.5l90 52q62 36 91 103.5T740-322q0 38-10 74t-28 68l-70-40q14-24 20-49t6-51q0-32-9-62t-29-56L368-4Zm272-596q-33 0-56.5-23.5T560-680q0-33 23.5-56.5T640-760q33 0 56.5 23.5T720-680q0 33-23.5 56.5T640-600ZM540-800q-26 0-43-18t-17-42q0-26 18-43t42-17q26 0 43 18t17 42q0 26-18 43t-42 17Z',
+    Basket: 'M82-521q5-51 21-96.5t44-85.5q35 36 58.5 83.5T236-521H82Zm642 0q7-51 30-98t59-83q28 39 44 85t21 96H724ZM147-258q-28-39-44-84.5T82-439h154q-7 51-30.5 98T147-258Zm666 0q-36-36-59-83t-30-98h154q-5 50-21 96t-44 85ZM317-521q-8-72-39-133t-81-110q48-48 109.5-77T439-878v357H317Zm204 0v-357q71 8 132.5 37T763-764q-51 48-81.5 109.5T643-521H521ZM439-82q-72-8-133-37.5T197-197q51-48 81.5-109T317-439h122v357Zm82 0v-357h122q8 72 38.5 133.5T763-196q-48 48-109.5 77T521-82Z',
+    Annat: 'M280-120v-80h160v-124q-49-11-87.5-41.5T296-442q-75-9-125.5-65.5T120-640v-40q0-33 23.5-56.5T200-760h80v-80h400v80h80q33 0 56.5 23.5T840-680v40q0 76-50.5 132.5T664-442q-18 46-56.5 76.5T520-324v124h160v80H280Zm0-408v-152h-80v40q0 38 22 68.5t58 43.5Zm400 0q36-13 58-43.5t22-68.5v-40h-80v152Z',
+    kampsport: 'M320-120q-17 0-28.5-11.5T280-160v-120h400v120q0 17-11.5 28.5T640-120H320Zm440-520v120q0 3-2 8l-30 152q-3 18-16.5 29T680-320H280q-18 0-31.5-11T232-360l-30-152q-2-5-2-8v-240q0-33 23.5-56.5T280-840h320q33 0 56.5 23.5T680-760v120q0-17 11.5-28.5T720-680q17 0 28.5 11.5T760-640Zm-440 80h240v-120H320v120Z',
+    skidor: 'M740-40q-26 0-50.5-4T642-56L80-261l20-57 276 101 69-178-143-149q-27-28-21.5-66.5T320-669l139-80q17-10 34.5-11.5T528-755q17 6 29.5 19t18.5 31l13 43q13 43 42.5 76t70.5 50l21-64 57 18-45 138q-74-12-131-58t-84-114l-101 58 121 138-89 230 124 45 84-257q14 5 28 9t29 7l-85 262 31 11q18 6 37.5 9.5T740-100q26 0 49.5-5t45.5-15l45 45q-32 17-67 26t-73 9Zm-80-660q-33 0-56.5-23.5T580-780q0-33 23.5-56.5T660-860q33 0 56.5 23.5T740-780q0 33-23.5 56.5T660-700Z',
+    dart: 'M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-80q-100 0-170-70t-70-170q0-100 70-170t170-70q100 0 170 70t70 170q0 100-70 170t-170 70Zm0-80q66 0 113-47t47-113q0-66-47-113t-113-47q-66 0-113 47t-47 113q0 66 47 113t113 47Zm0-80q-33 0-56.5-23.5T400-480q0-33 23.5-56.5T480-560q33 0 56.5 23.5T560-480q0 33-23.5 56.5T480-400Z',
+    snooker: 'M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm-40-200h80q33 0 56.5-23.5T600-360v-60q0-25-17.5-42.5T540-480q25 0 42.5-17.5T600-540v-60q0-33-23.5-56.5T520-680h-80q-33 0-56.5 23.5T360-600v60q0 25 17.5 42.5T420-480q-25 0-42.5 17.5T360-420v60q0 33 23.5 56.5T440-280Zm0-320h80v80h-80v-80Zm0 240v-80h80v80h-80Z'
+  };
+  SPORT_ICON.Innebandy = SPORT_ICON.Bandy = SPORT_ICON.Ishockey;
+  function sportIcon(name, cls) {
+    return h('span', { class: 'sport-icon' + (cls ? ' ' + cls : ''), 'aria-hidden': 'true', html: '<svg viewBox="0 -960 960 960"><path d="' + (SPORT_ICON[name] || SPORT_ICON.Annat) + '"/></svg>' });
+  }
   function openItem(t, list) {
     if (t.href) { location.hash = t.href; return; }
     if (t.resume) { return play(t.video, t.resume); }
@@ -623,8 +639,8 @@
   window.addEventListener('scroll', followCard, { passive: true });
   window.addEventListener('hashchange', closePreview);
   function row(r, opts) {
-    var strip = h('div', { class: 'strip' }), portrait = r.style === 'portrait';
-    r.items.forEach(function (t) { strip.appendChild(card(t, { portrait: portrait }, r.items)); });
+    var strip = h('div', { class: 'strip' + (r.big ? ' big' : '') }), portrait = r.style === 'portrait';
+    r.items.forEach(function (t) { strip.appendChild(opts && opts.card ? opts.card(t, r.items) : card(t, { portrait: portrait }, r.items)); });
     var l = h('button', { class: 'arrow l off', 'aria-label': 'Bakåt', html: ICON.left, onclick: function () { strip.scrollBy({ left: -strip.clientWidth * 0.9 }); } });
     var rr = h('button', { class: 'arrow r', 'aria-label': 'Framåt', html: ICON.right, onclick: function () { strip.scrollBy({ left: strip.clientWidth * 0.9 }); } });
     function arrows() {
@@ -636,6 +652,7 @@
     return h('section', { class: 'row' }, [
       h('div', { class: 'row-head' }, [h('h2', { class: 'row-title', text: r.title }),
         r.badge ? h('span', { class: 'row-badge', title: 'Från din IPTV-lista', text: r.badge }) : null,
+        opts && opts.moreText ? h('a', { class: 'row-more', href: opts.more, text: opts.moreText + ' ›', onclick: opts.onMore || null }) :
         opts && opts.more ? h('a', { class: 'row-more', href: opts.more, text: 'Visa alla' + (r.count > r.items.length ? ' ' + r.count : '') + ' ›' }) : null]),
       h('div', { class: 'strip-wrap' }, [l, strip, rr])
     ]);
@@ -756,7 +773,8 @@
       if (d.hero && d.hero.length) { root.appendChild(heroEl = heroCarousel(d.hero)); }
       if (heroEl) { api('/api/iptv/vod/featured').then(function (f) { if (f && f.length && document.body.contains(heroEl)) { heroEl.addFeatured(f); } }).catch(function () {}); }
       var rows = h('div', { class: d.hero && d.hero.length ? 'rows' : 'rows page-pad' });
-      var cont = h('div'), recs = h('div'), recsKey = null, vod = h('div'), vodVer = -1;
+      var cont = h('div'), recs = h('div'), recsKey = null, vod = h('div'), vodVer = -1, sport = h('div');
+      rows.appendChild(sport);
       rows.appendChild(cont);
       rows.appendChild(recs);
       rows.appendChild(vod);
@@ -767,7 +785,9 @@
       addRows(5);
       requestAnimationFrame(function () { setTimeout(more, 0); });
       root.appendChild(rows);
+      setInterval(function () { if (document.body.contains(sport) && !P.open && !document.hidden) { sportRows(sport); } }, 60000);
       root._onShow = function () {     // "Fortsätt titta" is local, so refresh it whenever the page shows
+        sportRows(sport);
         if (vodVer !== IPTV.ver) { vodVer = IPTV.ver; vodRows(vod); }  // films and series: again when the choice changed
         cont.innerHTML = '';
         var c = continueItems();
@@ -868,6 +888,8 @@
           root.appendChild(tabs); root.appendChild(list); curGroup = tabsData[sel]; episodes(list, curGroup, d);
         }
       }
+      var cast = h('div', { class: 'vod-more' }); root.appendChild(cast);
+      titlePeople('path=' + encodeURIComponent(path), root.querySelector('.title-info'), cast);
       root._onShow = function () { fillPlay(); if (curGroup) { episodes(list, curGroup, d); } };
       related.forEach(function (g) { var rr = h('div', { style: 'margin-top:50px' }); rr.appendChild(row({ title: g.name, style: 'wide', items: g.items })); root.appendChild(rr); });
       document.title = d.title + ' – svengustav';
@@ -898,11 +920,91 @@
   var HUES = [200, 340, 20, 160, 270, 45, 300, 120, 0, 230, 180, 80];
   var GENRE_GROUPS = ['Kriminalare och deckare', 'Thrillers och skräck', 'Drama', 'Komedi', 'Kärlek och relationer', 'Historia och krig',
                       'Sci-fi, fantasy och action', 'Jul', 'Barn och familj', 'Dokumentärer'];
-  function genreTile(c) {  // a very specific category: three of its posters fanned out, its name and size
+  function genreTile(c) {  // a very specific category: three of its posters side by side, its name and size under them
     var fan = h('div', { class: 'gt-fan' });
     (c.posters || []).slice(0, 3).forEach(function (p, i) { fan.appendChild(h('div', { class: 'gt-p gt-p' + i }, [picture(p, 200, 'portrait', '')])); });
     return h('a', { class: 'gtile', href: '#/smal/' + c.id, 'data-q': (c.title + ' ' + c.group).toLowerCase() }, [
       fan, h('div', { class: 'gt-text' }, [h('span', { class: 'gt-title', text: c.title }), h('span', { class: 'gt-count', text: c.count + ' titlar' })])]);
+  }
+  /* ---------------- People: actors, directors, producers … (app/people.py) */
+  var JOBS = [['actor', 'Skådespelare'], ['director', 'Regissörer'], ['creator', 'Seriernas skapare'], ['writer', 'Manusförfattare'], ['producer', 'Producenter'], ['company', 'Produktionsbolag']];
+  function personCard(p) {
+    var firm = p.id.charAt(0) === 'c';
+    var initials = p.name.split(' ').filter(Boolean).map(function (w) { return w[0]; });
+    return h('a', { class: 'card portrait person' + (firm ? ' firm' : ''), href: '#/person/' + p.id, title: p.name + (p.sub ? ' · ' + p.sub : '') }, [
+      h('div', { class: 'thumb' }, [h('span', { class: 'person-none', text: firm ? p.name : initials[0] + (initials.length > 1 ? initials[initials.length - 1] : '') }),
+        p.photo ? picture(p.photo.replace('/w342/', '/w185/'), 185, 'portrait', '') : null]),
+      h('div', { class: 'card-title', text: p.name }), p.sub ? h('div', { class: 'card-sub', text: p.sub }) : null]);
+  }
+  /* A title page's people: names to click in the text at the top (or `plain`, the list's own, when TMDB knows none),
+     and everyone with photos in a row where `slot` is. */
+  function titlePeople(query, info, slot, plain) {
+    return api('/api/people/of?' + query).catch(function () { return []; }).then(function (all) {
+      function names(jobs, n) { return all.filter(function (p) { return jobs.some(function (j) { return p.jobs.indexOf(j) >= 0; }); }).slice(0, n); }
+      var rows = [['Skapare', names(['creator'], 3)], ['Regi', names(['director'], 2)], ['Medverkande', names(['actor'], 5)]].filter(function (r) { return r[1].length; });
+      if (rows.length > 2) { rows.splice(1, 1); }  // a series: who made it says more than who directed some episodes
+      if (!rows.length) { if (plain) { info.appendChild(plain); } return; }
+      info.appendChild(h('dl', { class: 'vod-credits' }, [].concat.apply([], rows.map(function (r) {
+        return [h('dt', { text: r[0] }), h('dd', {}, [].concat.apply([], r[1].map(function (p, i) { return [i ? ', ' : null, h('a', { href: '#/person/' + p.id, text: p.name })]; })))];
+      }))));
+      slot.appendChild(row({ title: 'Medverkande och team', items: all }, { card: personCard }));
+    });
+  }
+  function peoplePage(root) {  // everyone, by what they do, with a search
+    root.className = 'page-pad people-page';
+    var st = { job: store('peopleJob') || 'actor', q: '', n: 0, all: false, busy: false, ask: 0 }, timer;
+    var find = h('input', { type: 'search', class: 'cats-find', placeholder: 'Sök namn', 'aria-label': 'Sök namn' });
+    var tabs = h('div', { class: 'tabs' }), list = h('div', { class: 'grid faces-grid' }), none = h('p', { class: 'empty hidden' }), more = h('div', { class: 'iptv-more' });
+    root.appendChild(h('div', { class: 'cats-head' }, [h('h1', { class: 'page-title', text: 'Personer' }), find]));
+    JOBS.forEach(function (j) {
+      tabs.appendChild(h('button', { class: 'tab' + (j[0] === st.job ? ' on' : ''), text: j[1], onclick: function () {
+        [].forEach.call(tabs.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); st.job = j[0]; store('peopleJob', st.job); fresh();
+      } }));
+    });
+    [tabs, list, none, more].forEach(function (x) { root.appendChild(x); });
+    function fresh() { st.n = 0; st.all = false; st.busy = false; st.ask++; return add(true); }
+    function add(first) {
+      if (st.busy || st.all) { return Promise.resolve(); }
+      st.busy = true;
+      var ask = st.ask;
+      return api('/api/people?job=' + st.job + '&q=' + encodeURIComponent(st.q) + '&offset=' + st.n).then(function (d) {
+        if (ask !== st.ask) { return; }  // another tab or name since
+        if (first) { list.innerHTML = ''; }
+        d.items.forEach(function (p) { list.appendChild(personCard(p)); });
+        st.n += d.items.length; st.all = st.n >= d.count || !d.items.length; st.busy = false;
+        none.classList.toggle('hidden', !!st.n);
+        none.textContent = st.q ? 'Ingen med det namnet.' : 'Här är tomt än: uppgifterna hämtas i lugn takt från TMDB.';
+        if (!st.all && document.body.contains(more) && more.getBoundingClientRect().top < window.innerHeight + 800) { return add(); }
+      });
+    }
+    find.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(function () { st.q = find.value.trim(); fresh().catch(function () {}); }, 250); });
+    if (window.IntersectionObserver) { new IntersectionObserver(function (es) { if (es[es.length - 1].isIntersecting && st.n) { add().catch(function () {}); } }, { rootMargin: '800px' }).observe(more); }
+    return fresh();
+  }
+  function personPage(root, id) {
+    root.appendChild(skeletonRows(2));
+    return api('/api/people/' + encodeURIComponent(id)).then(function (p) {
+      root.innerHTML = '';
+      function day(s) { return new Date(s + 'T12:00').toLocaleDateString('sv-SE', { day: 'numeric', month: 'long', year: 'numeric' }); }
+      function age() {
+        var b = new Date(p.born), e = p.died ? new Date(p.died) : new Date();
+        return e.getFullYear() - b.getFullYear() - (e.getMonth() * 31 + e.getDate() < b.getMonth() * 31 + b.getDate() ? 1 : 0);
+      }
+      var facts = [p.groups.map(function (g) { return g.title; }).join(', '),
+        p.born ? 'Född ' + day(p.born) + (p.died ? '' : ' (' + age() + ' år)') : '', p.died ? 'Död ' + day(p.died) + ' (' + age() + ' år)' : '', p.place || ''].filter(Boolean);
+      root.appendChild(h('section', { class: 'page-pad person-head' + (id.charAt(0) === 'c' ? ' firm' : '') }, [
+        p.photo ? h('div', { class: 'person-photo' }, [h('img', { src: p.photo, alt: p.name })]) : null,
+        h('div', { class: 'person-text' }, [h('h1', { text: p.name }),
+          h('div', { class: 'meta' }, facts.map(function (f) { return h('span', { text: f }); })),
+          p.text ? h('p', { class: 'desc', text: p.text, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } }) : null])]));
+      p.groups.forEach(function (g) {
+        if (p.groups.length > 1) { root.appendChild(h('h2', { class: 'page-sub', text: g.title })); }
+        root.appendChild(grid(g.items, true));
+      });
+      if (!p.groups.length) { root.appendChild(h('p', { class: 'empty', text: 'Inget att titta på just nu.' })); }
+      root.appendChild(tmdbNote());
+      document.title = p.name + ' – svengustav';
+    });
   }
   function categoriesPage(root) {
     root.className = 'page-pad cats-page';
@@ -913,10 +1015,23 @@
     var vod = api('/api/iptv/vod/rows?per=1').catch(function () { return []; });
     return Promise.all([api('/api/browse/categories'), themes, gen, vod]).then(function (res) {
       var cats = res[0], th = res[1], gs = res[2].categories || [], vr = res[3] || [];
-      var bar = h('nav', { class: 'catbar', 'aria-label': 'SVT:s kategorier' });
-      cats.forEach(function (c) { bar.appendChild(h('a', { class: 'catpill', href: '#/kategori/' + c.id, text: c.title })); });
-      vr.forEach(function (r) { bar.appendChild(h('a', { class: 'catpill catpill-iptv', href: '#/iptv/kategori/' + encodeURIComponent(r.key), text: r.title })); });
+      var tiles = {}, all = cats.map(function (c) { return { id: c.id, title: c.title, href: '#/kategori/' + c.id }; })
+        .concat(vr.map(function (r) { return { title: r.title, href: '#/iptv/kategori/' + encodeURIComponent(r.key), img: (r.items[0] || {}).img }; }));
+      var bar = row({ title: 'Alla kategorier', items: all }, { card: function (c) {
+        var thumb = h('div', { class: 'thumb' }, [c.img ? picture(c.img, 480, 'wide', '') : null]);
+        if (c.id) { tiles[c.id] = thumb; }
+        return h('a', { class: 'card cat', href: c.href, 'data-q': c.title.toLowerCase() }, [thumb, h('div', { class: 'card-title', text: c.title })]);
+      } });
+      bar.removeChild(bar.firstChild);  // the page's own name is its heading
       root.appendChild(bar);
+      api('/api/browse/category-pics').then(function (pics) {
+        Object.keys(pics).forEach(function (id) { if (tiles[id]) { tiles[id].appendChild(picture(pics[id], 480, 'wide', '')); } });
+      }).catch(function () {});  // the names still show
+      var faces = h('div', { class: 'faces' });
+      root.appendChild(faces);
+      api('/api/people?job=actor&limit=24').then(function (d) {
+        if (d.items.length) { faces.appendChild(row({ title: 'Skådespelare, regissörer och producenter', items: d.items }, { card: personCard, more: '#/personer' })); }
+      }).catch(function () {});
       if (gs.length) {  // very specific categories, by kind of story, with a search over their names
         var find = h('input', { type: 'search', class: 'cats-find', placeholder: 'Sök bland ' + gs.length + ' kategorier: deckare, 80-talet, böcker …', 'aria-label': 'Sök kategori' });
         head.appendChild(find);
@@ -925,16 +1040,16 @@
           if (all.indexOf(g) !== i) { return; }
           var mine = gs.filter(function (c) { return c.group === g; });
           if (!mine.length) { return; }
-          var grid = h('div', { class: 'gtiles' });
-          mine.forEach(function (c) { grid.appendChild(genreTile(c)); });
-          wrap.appendChild(h('section', { class: 'genre-group' }, [h('h2', { class: 'row-title', text: g }), grid]));
+          wrap.appendChild(row({ title: g, items: mine }, { card: genreTile }));
         });
         root.appendChild(wrap); root.appendChild(none);
         find.addEventListener('input', function () {
           var words = find.value.toLowerCase().split(/\s+/).filter(Boolean), any = false;
-          [].forEach.call(wrap.querySelectorAll('.genre-group'), function (sec) {
+          faces.classList.toggle('hidden', !!words.length);
+          root.classList.toggle('finding', !!words.length);  // hits are shown all at once instead of in rows to scroll
+          [bar].concat([].slice.call(wrap.children)).forEach(function (sec) {
             var shown = 0;
-            [].forEach.call(sec.querySelectorAll('.gtile'), function (t) {
+            [].forEach.call(sec.querySelectorAll('[data-q]'), function (t) {
               var ok = words.every(function (w) { return t.getAttribute('data-q').indexOf(w) >= 0; });
               t.classList.toggle('hidden', !ok); if (ok) { shown++; }
             });
@@ -961,27 +1076,23 @@
   function tmdbNote() {
     return h('p', { class: 'tmdb-note', text: 'Betyg och teman från TMDB (themoviedb.org). Den här appen använder TMDB:s API men är inte godkänd eller certifierad av TMDB.' });
   }
+  function pageHead(title, text) {  // the name and a line about it, small, so the pictures start high up
+    return h('div', { class: 'page-pad page-head' }, [h('h1', { class: 'page-title', text: title }), text ? h('p', { class: 'page-lead', text: text, title: text }) : null]);
+  }
   function genrePage(root, id) {  // one very specific category: everything in it, best first
     root.appendChild(skeletonRows(2));
     return Promise.all([api('/api/genres/' + encodeURIComponent(id)), api('/api/genres').catch(function () { return { categories: [] }; })]).then(function (res) {
       var d = res[0], all = res[1].categories || [];
       root.innerHTML = '';
-      var bg = h('div', { class: 'genre-hero-bg' });
-      d.items.filter(function (t) { return t.portrait || t.img; }).slice(0, 8).forEach(function (t) { bg.appendChild(picture(t.portrait || t.img, 300, 'portrait', '')); });
-      root.appendChild(h('section', { class: 'genre-hero' }, [bg, h('div', { class: 'genre-hero-text' }, [
-        h('a', { class: 'vod-kicker', href: '#/kategorier', text: d.group }),
-        h('h1', { class: 'page-title', text: d.title }),
-        h('p', { class: 'page-lead', text: d.count + ' titlar från SVT Play och dina IPTV-listor, bäst betyg först' })])]));
-      var body = h('div', { class: 'page-pad' });
+      var body = h('div');
+      root.appendChild(pageHead(d.title, d.count + ' titlar, bäst betyg först'));
+      root.appendChild(body);
       body.appendChild(grid(d.items, true));
       var near = all.filter(function (c) { return c.group === d.group && c.id !== d.id; }).slice(0, 12);
       if (near.length) {
-        var g = h('div', { class: 'gtiles' });
-        near.forEach(function (c) { g.appendChild(genreTile(c)); });
-        body.appendChild(h('section', { class: 'genre-group', style: 'margin-top:48px' }, [h('h2', { class: 'row-title', text: 'Fler kategorier: ' + d.group.toLowerCase() }), g]));
+        body.appendChild(h('div', { class: 'vod-more' }, [row({ title: 'Fler kategorier: ' + d.group.toLowerCase(), items: near }, { card: genreTile })]));
       }
       body.appendChild(tmdbNote());
-      root.appendChild(body);
       document.title = d.title + ' – svengustav';
     });
   }
@@ -989,10 +1100,7 @@
     root.appendChild(skeletonRows(2));
     return api('/api/browse/theme/' + encodeURIComponent(id)).then(function (d) {
       root.innerHTML = '';
-      var top = d.items[0];
-      root.appendChild(h('section', { class: 'cat-hero' }, [top && top.img ? picture(top.img, 1920, 'wide', '') : null,
-        h('div', {}, [h('h1', { class: 'page-title', text: d.title }),
-          h('p', { class: 'page-lead', text: d.count + ' program på SVT Play, bäst betyg först' })])]));
+      root.appendChild(pageHead(d.title, d.count + ' program på SVT Play, bäst betyg först'));
       root.appendChild(grid(d.items, false));
       root.appendChild(tmdbNote());
       document.title = d.title + ' – svengustav';
@@ -1002,14 +1110,13 @@
     root.appendChild(skeletonRows(3));
     return api('/api/browse/category/' + encodeURIComponent(id)).then(function (d) {
       root.innerHTML = '';
-      root.appendChild(h('section', { class: 'cat-hero' }, [d.img ? h('img', { src: img(d.img, 1920), alt: '' }) : null,
-        h('div', {}, [h('h1', { class: 'page-title', text: d.title }), d.description ? h('p', { class: 'page-lead', text: d.description }) : null])]));
+      root.appendChild(pageHead(d.title, d.description));
       d.rows.forEach(function (r) {
         if (r.style === 'grid' || r.items.length > 60) {
           root.appendChild(h('div', { class: 'row-head', style: 'margin-top:20px' }, [h('h2', { class: 'row-title', text: r.title + ' (' + r.items.length + ')' })]));
           root.appendChild(grid(r.items, false));
         } else if (r.style === 'showcase') {
-          root.appendChild(row({ title: r.title, style: 'wide', items: r.items }));
+          root.appendChild(row({ title: r.title, style: 'wide', items: r.items, big: true }));
         } else {
           root.appendChild(row(r));
         }
@@ -1023,20 +1130,21 @@
     root.appendChild(h('h1', { class: 'page-title', text: q ? 'Sökresultat för ”' + q + '”' : 'Sök' }));
     if (!q) { root.appendChild(h('p', { class: 'empty', text: 'Skriv i sökfältet uppe till höger.' })); return Promise.resolve(); }
     var vod = api('/api/iptv/vod/search?q=' + encodeURIComponent(q)).catch(function () { return []; });
-    return Promise.all([api('/api/browse/search?q=' + encodeURIComponent(q)), vod]).then(function (res) {
-      var items = res[0], films = res[1] || [];
-      if (!items.length && !films.length) { root.appendChild(h('p', { class: 'empty', text: 'Inga träffar.' })); return; }
+    var who = api('/api/people?limit=24&q=' + encodeURIComponent(q)).catch(function () { return { items: [] }; });
+    return Promise.all([api('/api/browse/search?q=' + encodeURIComponent(q)), vod, who]).then(function (res) {
+      var items = res[0], films = res[1] || [], people = res[2].items;
+      if (people.length) { root.appendChild(row({ title: 'Personer', items: people }, { card: personCard })); }
+      if (!items.length && !films.length && !people.length) { root.appendChild(h('p', { class: 'empty', text: 'Inga träffar.' })); return; }
       if (items.length) { root.appendChild(grid(items, false)); }
       if (films.length) {
-        root.appendChild(h('h2', { class: 'row-title', style: 'margin:40px 0 16px', text: 'Filmer och serier i din IPTV-lista' }));
+        root.appendChild(h('h2', { class: 'page-sub', text: 'Filmer och serier i din IPTV-lista' }));
         root.appendChild(grid(films, true));
       }
     });
   }
   function livePage(root) {
-    root.className = 'page-pad';
+    root.className = 'page-pad live-page';
     root.appendChild(h('h1', { class: 'page-title', text: 'Direkt' }));
-    root.appendChild(h('p', { class: 'page-lead', text: 'SVT:s kanaler just nu, med engelsk textning.' }));
     var g = h('div', { class: 'channels' });
     root.appendChild(g);
     function load() {
@@ -1066,6 +1174,7 @@
   function countryLabel(c) { return COUNTRY[c] || c; }
   function groupsOf(c) { return String(c.group || 'Övrigt').split(';').map(function (g) { return g.trim(); }).filter(Boolean); }
   function hhmm(t) { var d = new Date(t * 1000); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }
+  function dayTime(t) { return (new Date(t * 1000).getDate() === new Date().getDate() ? '' : 'I morgon ') + hhmm(t); }
   function iptvLoad(force) {
     if (!force && IPTV.data && Date.now() - IPTV.at < 60000) { return Promise.resolve(IPTV.data); }
     var also = iptvFavs().concat(iptvRecent()).join(',');
@@ -1262,6 +1371,59 @@
       }, 120000);
     });
   }
+  /* Matches on now or soon, and programmes usually watched (app/iptv_sport.py finds both). */
+  function sportRows(slot) {
+    return api('/api/iptv/matches').then(function (d) {
+      var key = JSON.stringify([d, Math.floor(Date.now() / 300000)]);  // drawn again only when something changed (or for the progress bars)
+      if (slot._key === key) { return; }
+      var strip = slot.querySelector('.strip'), x = strip ? strip.scrollLeft : 0;
+      slot._key = key; slot.innerHTML = '';
+      var any = d.matches.some(function (m) { return m.live; });
+      if (d.matches.length) {
+        slot.appendChild(row({ title: any ? 'Stora matcher just nu' : 'Stora matcher snart', items: d.matches },
+          { card: matchCard, more: '#/kanaler/urval', moreText: 'Välj sport', onMore: function () { store('prefsTab', 'sport'); } }));
+        slot.querySelector('.strip').scrollLeft = x;
+      }
+      else if (d.others) {
+        slot.appendChild(h('section', { class: 'row row-none' }, [h('div', { class: 'row-head' }, [h('h2', { class: 'row-title', text: 'Stora matcher' })]),
+          h('p', { class: 'page-lead' }, [h('span', { text: 'Dina ligor och lag spelar inte det närmaste dygnet. ' + (d.others === 1 ? 'En annan match' : d.others + ' andra matcher') + ' går nu eller snart. ' }),
+            h('a', { href: '#/kanaler/urval', text: 'Välj sport', onclick: function () { store('prefsTab', 'sport'); } })])]));
+      }
+      if (d.usual.length) { slot.appendChild(row({ title: 'Du brukar se', items: d.usual }, { card: usualCard })); }
+    }).catch(function () {});
+  }
+  function onTime(t, kids, cls, sub, list, label) {  // a card for something sent at a set time on a channel
+    var now = Date.now() / 1000;
+    var a = h('a', { class: 'card ' + cls, href: 'javascript:void 0', title: label, onclick: function (e) {
+      e.preventDefault();
+      if (t.start - Date.now() / 1000 > 20 * 60) { return toast('Börjar ' + dayTime(t.start).toLowerCase() + ' på ' + t.where, 2500); }  // an event channel is empty until then
+      try { sessionStorage.setItem('sg.iptvList', JSON.stringify(list.map(function (x) { return x.id; }))); } catch (er) {}
+      play(t.id, { live: true, iptv: true, show: t.title, title: t.where, img: t.logo || '', family: t.id, match: cls === 'match' });
+    } }, [
+      h('div', { class: 'thumb' }, kids.concat([
+        cls === 'match' ? null : h('span', { class: 'badge', text: t.live ? 'Nu' : hhmm(t.start) }),
+        h('span', { class: 'playicon', html: ICON.play }),
+        t.live ? h('div', { class: 'prog' }, [h('i', { style: 'width:' + Math.min(100, 100 * (now - t.start) / (t.stop - t.start)).toFixed(1) + '%' })]) : null])),
+      h('div', { class: 'card-title', text: t.title }),
+      h('div', { class: 'card-sub' }, [cls !== 'match' ? null : h('b', { class: t.live ? 'match-live' : '', text: t.live ? 'Direkt' : dayTime(t.start) }), h('span', { text: sub })])]);
+    return t.live ? restWarm(a, function () { warmChannel(t.id); }) : a;
+  }
+  function matchCard(m, list) {
+    var face = h('div', { class: 'match-face' }, [m.photo ? fadeIn(m.photo) : null,
+      m.badges.length ? h('div', { class: 'match-badges' }, m.badges.map(function (b) { return fadeIn(b); })) : null]);
+    return onTime(m, [face], 'match', m.league + ' · ' + m.where, list, m.title + ' · ' + m.league);
+  }
+  function fadeIn(src) {
+    var img = h('img', { alt: '', decoding: 'async' });
+    img.addEventListener('load', function () { img.classList.add('ok'); });
+    img.addEventListener('error', function () { img.remove(); });
+    img.src = src;
+    return img;
+  }
+  function usualCard(t, list) {
+    return onTime(t, [h('div', { class: 'usual-face' }, [chLogo({ name: t.where, logo: t.logo })])],
+      'usual', hhmm(t.start) + '–' + hhmm(t.stop) + ' · ' + t.where, list, t.title);
+  }
   function vodRows(slot) {  // the chosen film and series categories of the IPTV lists, on the start page
     return api('/api/iptv/vod/rows').then(function (rs) {
       slot.innerHTML = '';
@@ -1298,7 +1460,7 @@
       document.title = d.title + ' – svengustav';
     });
   }
-  function vodHero(root, d, btns, extra) {
+  function vodHero(root, d, btns) {
     var mins = d.duration ? Math.round(d.duration / 60) : 0;
     var poster = d.poster ? h('div', { class: 'vod-poster' }, [titleCard({ title: d.title, sub: d.year ? String(d.year) : '' }),
       h('img', { src: d.poster, alt: '', onload: function () { this.classList.add('ok'); }, onerror: function () { this.remove(); } })]) : null;
@@ -1316,8 +1478,7 @@
           d.seasons && d.seasons.length ? h('span', { text: d.seasons.length === 1 ? countEps(d) + ' avsnitt' : d.seasons.length + ' säsonger' }) : null]
           .concat((d.genre || '').split(',').filter(function (g) { return g.trim(); }).map(function (g) { return h('span', { class: 'chip', text: g.trim() }); }))),
         d.plot ? h('p', { class: 'desc', text: d.plot, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } }) : null,
-        btns,
-        extra || null])]));
+        btns])]));
     document.title = d.title + ' – svengustav';
   }
   /* A title page's trailer (or SVT clip) plays muted behind its title after a moment. info: a function giving
@@ -1374,8 +1535,11 @@
                                       href: '#/iptv/film/' + id, rating: d.rating || null, kind: 'film', preview: '/api/iptv/preview/' + id }));
       }
       fill();
-      vodHero(root, d, btns, credits(d));
+      vodHero(root, d, btns);
+      var cast = h('div', { class: 'vod-more' });
+      titlePeople('id=' + id, root.querySelector('.title-info'), cast, credits(d));
       if (d.trailer) { heroTrailer(root.querySelector('.vod-hero'), function () { return Promise.resolve({ youtube: d.trailer }); }); }
+      root.appendChild(cast);
       moreRow(root, d);
       root._onShow = fill;
     });
@@ -1421,7 +1585,9 @@
         });
       }
       fill();
-      vodHero(root, d, btns, credits(d));
+      vodHero(root, d, btns);
+      var cast = h('div', { class: 'vod-more' });
+      titlePeople('id=' + id, root.querySelector('.title-info'), cast, credits(d));
       if (d.trailer) { heroTrailer(root.querySelector('.vod-hero'), function () { return Promise.resolve({ youtube: d.trailer }); }); }
       if (!d.seasons.length) { root.appendChild(h('p', { class: 'empty', text: 'Listan har inga avsnitt av serien.' })); return; }
       var cur = current();
@@ -1433,9 +1599,62 @@
       });
       if (d.seasons.length > 1) { root.appendChild(tabs); } else { root.appendChild(h('h2', { class: 'vod-eps-title', text: 'Avsnitt' })); }
       root.appendChild(list); eps(d.seasons[sel]);
+      root.appendChild(cast);
       moreRow(root, d);
       root._onShow = function () { fill(); eps(d.seasons[sel]); };
     });
+  }
+  function sportPrefs(root, msg) {  // which matches count as big: leagues, your teams, and what has been watched
+    function put(body) {
+      msg.textContent = 'Sparar…';
+      return api('/api/iptv/sport', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(function (d) { msg.textContent = 'Sparat.'; draw(d); }).catch(function (e) { msg.textContent = 'Kunde inte spara (' + e.message + ').'; });
+    }
+    function tick(on, label, fn, small, icon) {
+      var b = h('input', { type: 'checkbox' }); b.checked = on; b.onchange = function () { fn(b.checked); };
+      return h('label', { class: 'prefs-group' }, [b, icon ? sportIcon(icon) : null, h('span', { class: 'prefs-name', text: label }), small ? h('small', { text: small }) : null]);
+    }
+    function chip(text, fn) { return h('span', { class: 'prefs-chip' }, [text, h('button', { 'aria-label': 'Ta bort ' + text, title: 'Ta bort', text: '✕', onclick: fn })]); }
+    function draw(d) {
+      root.innerHTML = '';
+      root.appendChild(h('p', { class: 'page-lead', text: 'Startsidan visar stora matcher som pågår eller börjar snart på dina kanaler. Du behöver inte ställa in något: de största ligorna är med från början, och det du tittar på läggs till.' }));
+      root.appendChild(h('div', { class: 'prefs-switches' }, [
+        tick(d.show, 'Visa matcher och program på startsidan', function (v) { put({ show: v }); }),
+        tick(d.learn, 'Lär av det som ses på kanalerna', function (v) { put({ learn: v }); })]));
+
+      root.appendChild(h('h3', { class: 'prefs-h3', text: 'Dina lag' }));
+      root.appendChild(h('p', { class: 'prefs-note', text: 'De här lagen visas alltid, först på raden, oavsett liga.' }));
+      var input = h('input', { type: 'text', class: 'prefs-team', placeholder: 'Till exempel Frölunda', 'aria-label': 'Lägg till lag', maxlength: '60' });
+      root.appendChild(h('form', { class: 'prefs-teams', onsubmit: function (e) {
+        e.preventDefault(); var t = input.value.trim();
+        if (t) { put({ teams: d.teams.concat([t]) }).then(function () { var i = root.querySelector('.prefs-team'); if (i) { i.focus(); } }); }
+      } }, d.teams.map(function (t) { return chip(t, function () { put({ teams: d.teams.filter(function (x) { return x !== t; }) }); }); })
+        .concat([input, h('button', { class: 'btn btn-ghost', type: 'submit', text: 'Lägg till' })])));
+
+      root.appendChild(h('div', { class: 'prefs-h3row' }, [h('h3', { class: 'prefs-h3', text: 'Sporter och ligor' }),
+        d.custom ? h('button', { class: 'prefs-open', text: 'Välj automatiskt igen', onclick: function () { put({ reset_leagues: true }); } }) : h('small', { text: 'Väljs automatiskt tills du ändrar något här' })]));
+      var box = h('div', { class: 'prefs-countries' });
+      d.sports.forEach(function (s) {
+        var keys = s.leagues.map(function (l) { return l.key; }), on = keys.filter(function (k) { return d.leagues.indexOf(k) >= 0; });
+        function set(ks, v) { put({ leagues: d.leagues.filter(function (k) { return ks.indexOf(k) < 0; }).concat(v ? ks : []) }); }
+        var all = h('input', { type: 'checkbox' });
+        all.checked = on.length === keys.length; all.indeterminate = on.length > 0 && on.length < keys.length;
+        all.onchange = function () { set(keys, all.checked); };
+        box.appendChild(h('div', { class: 'prefs-country' + (on.length ? ' on' : '') }, [
+          h('div', { class: 'prefs-country-head' }, [h('label', {}, [all, sportIcon(s.name), h('span', { text: s.name })])]),
+          h('div', { class: 'prefs-groups' }, s.leagues.map(function (l) {
+            return tick(d.leagues.indexOf(l.key) >= 0, l.label, function (v) { set([l.key], v); }, l.count ? l.count + ' närmaste dygnet' : '', s.name === 'Annat' ? l.key : null);
+          }))]));
+      });
+      root.appendChild(box);
+
+      if (d.learn && d.learned.length) {
+        root.appendChild(h('div', { class: 'prefs-h3row' }, [h('h3', { class: 'prefs-h3', text: 'Lärt av det ni sett' }),
+          h('button', { class: 'prefs-open', text: 'Glöm allt', onclick: function () { put({ forget: ['all'] }); } })]));
+        root.appendChild(h('div', { class: 'prefs-teams' }, d.learned.map(function (x) { return chip(x.name, function () { put({ forget: [x.kind, x.key] }); }); })));
+      }
+    }
+    return api('/api/iptv/sport').then(draw).catch(function (e) { root.appendChild(h('p', { class: 'page-lead', text: 'Kunde inte hämta sportvalen (' + e.message + ').' })); });
   }
   function iptvPrefsPage(root) {  // which channels show on Kanaler, and which films and series on the start page
     root.className = 'page-pad iptv prefs';
@@ -1453,16 +1672,19 @@
       }
       function saveGroups() { save(function () { return { groups: Object.keys(groups).filter(function (g) { return groups[g]; }) }; }); }
       function saveVod() { save(function () { return { vod: vod }; }); }
-      root.appendChild(h('div', { class: 'iptv-head' }, [h('h1', { class: 'page-title', text: 'Välj kanaler, filmer och serier' }), msg]));
-      var paneCh = h('div'), paneVod = h('div'), tabs = h('div', { class: 'tabs prefs-tabs' });
+      root.appendChild(h('div', { class: 'iptv-head' }, [h('h1', { class: 'page-title', text: 'Välj kanaler, sport, filmer och serier' }), msg]));
+      var paneCh = h('div'), paneSport = h('div'), paneVod = h('div'), tabs = h('div', { class: 'tabs prefs-tabs' });
       function show(which) {
         store('prefsTab', which);
         paneCh.classList.toggle('hidden', which !== 'ch'); paneVod.classList.toggle('hidden', which !== 'vod');
+        paneSport.classList.toggle('hidden', which !== 'sport');
         [].forEach.call(tabs.children, function (b) { b.classList.toggle('on', b.getAttribute('data-k') === which); });
       }
       tabs.appendChild(h('button', { class: 'tab', 'data-k': 'ch', text: 'Kanaler', onclick: function () { show('ch'); } }));
+      tabs.appendChild(h('button', { class: 'tab', 'data-k': 'sport', text: 'Sport', onclick: function () { show('sport'); } }));
       if (d.vod_cats.length) { tabs.appendChild(h('button', { class: 'tab', 'data-k': 'vod', text: 'Filmer och serier', onclick: function () { show('vod'); } })); }
-      root.appendChild(tabs); root.appendChild(paneCh); root.appendChild(paneVod);
+      root.appendChild(tabs); root.appendChild(paneCh); root.appendChild(paneSport); root.appendChild(paneVod);
+      sportPrefs(paneSport, msg);
       var root0 = root; root = paneCh;
       root.appendChild(h('p', { class: 'page-lead', text: 'Kanaler visar grupperna du väljer här. Sökningen på Kanaler letar ändå bland alla.' }));
       var countries = h('div', { class: 'prefs-countries' });
@@ -1515,7 +1737,7 @@
         });
       }
       root = root0;
-      show(store('prefsTab') === 'vod' && d.vod_cats.length ? 'vod' : 'ch');
+      show(store('prefsTab') === 'sport' ? 'sport' : store('prefsTab') === 'vod' && d.vod_cats.length ? 'vod' : 'ch');
     });
   }
   function iptvSetup(root, first) {
@@ -1610,7 +1832,27 @@
     root.appendChild(h('h1', { class: 'page-title', text: 'Alla program A–Ö' }));
     return api('/api/browse/programs').then(function (groups) {
       var filter = store('aoFilter') || 'all', bar = h('div', { class: 'letters' }), body = h('div');
-      groups.forEach(function (g, i) { bar.appendChild(h('a', { href: 'javascript:void 0', text: g.letter, onclick: function () { var t = $('ao-' + i); if (t) { t.scrollIntoView({ behavior: 'smooth' }); } } })); });
+      var pics = !IS_TV && groups.some(function (g) { return g.items.some(function (t) { return t.img; }); });
+      groups.forEach(function (g, i) {
+        bar.appendChild(h('a', { href: 'javascript:void 0', text: g.letter, onclick: function () {
+          if (pics) { from(i); window.scrollTo(0, 0); return; }
+          var t = $('ao-' + i); if (t) { t.scrollIntoView({ behavior: 'smooth' }); }
+        } }));
+      });
+      /* With pictures: from the chosen letter on, more letters as you near the end (4,000 cards at once is heavy). */
+      var next = 0, more = h('div', { class: 'iptv-more' });
+      function from(i) { body.innerHTML = ''; next = i; add(); }
+      function add() {
+        while (next < groups.length) {
+          var g = groups[next], items = g.items.filter(keep);
+          next++;
+          if (!items.length) { continue; }
+          body.appendChild(h('section', { class: 'ao-group ao-pics' }, [h('h2', { text: g.letter }), grid(items, false)]));
+          [].forEach.call(bar.querySelectorAll('a'), function (a, k) { if (body.children.length === 1) { a.classList.toggle('on', k === next - 1); } });
+          if (!document.body.contains(more) || more.getBoundingClientRect().top > window.innerHeight + 1200) { return; }
+        }
+      }
+      if (pics && window.IntersectionObserver) { new IntersectionObserver(function (es) { if (es[es.length - 1].isIntersecting && body.children.length) { add(); } }, { rootMargin: '1200px' }).observe(more); }
       var seg = h('div', { class: 'seg' });
       [['all', 'Alla'], ['series', 'Serier'], ['single', 'Filmer & enstaka']].forEach(function (f) {
         seg.appendChild(h('button', { class: f[0] === filter ? 'on' : '', text: f[1], onclick: function () { filter = f[0]; store('aoFilter', filter); [].forEach.call(seg.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); fill(); } }));
@@ -1618,6 +1860,7 @@
       bar.appendChild(seg);
       function keep(t) { return filter === 'all' || (filter === 'series' ? /Series|Show/.test(t.type || '') : !/Series|Show/.test(t.type || '')); }
       function fill() {
+        if (pics) { from(0); return; }
         body.innerHTML = '';
         groups.forEach(function (g, i) {
           var items = g.items.filter(keep);
@@ -1627,8 +1870,8 @@
           body.appendChild(h('section', { class: 'ao-group', id: 'ao-' + i }, [h('h2', { text: g.letter }), list]));
         });
       }
+      root.appendChild(bar); root.appendChild(body); root.appendChild(more);
       fill();
-      root.appendChild(bar); root.appendChild(body);
     });
   }
   function continuePage(root) {
@@ -1664,6 +1907,8 @@
     if ((m = /^\/iptv\/film\/(vod-[0-9a-f]+-m\d+)$/.exec(hsh))) { return { key: hsh, page: filmPage, arg: m[1], nav: '' }; }
     if ((m = /^\/iptv\/serie\/(ser-[0-9a-f]+-\d+)$/.exec(hsh))) { return { key: hsh, page: seriesPage, arg: m[1], nav: '' }; }
     if ((m = /^\/iptv\/kategori\/(.+)$/.exec(hsh))) { return { key: hsh, page: vodCatPage, arg: m[1], nav: '' }; }
+    if (hsh === '/personer') { return { key: hsh, page: peoplePage, nav: 'categories' }; }
+    if ((m = /^\/person\/([pc][^\/]+)$/.exec(hsh))) { return { key: hsh, page: personPage, arg: m[1], nav: 'categories' }; }
     if (hsh === '/a-o') { return { key: hsh, page: aoPage, nav: 'ao' }; }
     if (hsh === '/min-lista') { return { key: hsh, page: continuePage, nav: 'continue' }; }
     if (hsh === '/granska') { return { key: hsh, page: evalListPage, nav: '' }; }
@@ -1699,6 +1944,7 @@
     } else if (c.node._onShow) { c.node._onShow(); }
     view.appendChild(c.node);
     curKey = r.key;
+    document.body.classList.toggle('home', r.key === '/');
     // Back (or forward) returns to where you were on the page; following a link starts at the top.
     var back = history.state && history.state.page === r.key;
     try { history.replaceState({ page: r.key }, ''); } catch (e) {}
@@ -1709,7 +1955,7 @@
     topBar();
   }
   // Pages that open with a big picture keep a see-through bar until you scroll.
-  function topBar() { $('top').classList.toggle('solid', window.scrollY > 40 || !/^\/($|titel\/|kategori\/|tema\/)/.test(curKey || '/')); }
+  function topBar() { $('top').classList.toggle('solid', window.scrollY > 40 || !/^\/($|titel\/)/.test(curKey || '/')); }
   window.addEventListener('scroll', topBar, { passive: true });
   window.addEventListener('hashchange', function () { route(false); });
   try { history.scrollRestoration = 'manual'; } catch (e) {}  // showPage puts each page back where it was
@@ -1817,6 +2063,8 @@
 
   function openChannel(id, meta) {  // an IPTV channel: the stream comes through this PC
     function titles(c) {
+      meta.match = !!c.match;
+      if (c.match) { meta.show = c.match.title; $('pShow').textContent = c.match.title; $('pEp').textContent = c.match.where; return; }
       meta.show = c.name; $('pShow').textContent = c.name;
       $('pEp').textContent = c.now ? hhmm(c.now.s) + '–' + hhmm(c.now.e) + '  ' + c.now.title + (c.next ? '   ·   Sedan ' + c.next.title : '') : '';
     }
@@ -1831,6 +2079,9 @@
       if (c.drm) { if (!nextCopy(true)) { message('Kanalen är kopieringsskyddad och kan inte spelas här.'); } return; }
       startStream(c.stream, { subtitleReferences: [] });
       watchStream(id);
+      P.timers.push(setInterval(function () {  // what is watched decides what the start page suggests
+        if (P.id === id && !document.hidden && !video.paused && video.readyState >= 3) { fetch('/api/iptv/watched/' + encodeURIComponent(id), { method: 'POST' }).catch(function () {}); }
+      }, 60000));
       P.timers.push(setInterval(function () { api('/api/iptv/channel/' + id).then(function (x) { if (P.id === id) { titles(x); } }).catch(function () {}); }, 60000));
     }).catch(function (e) {
       if (P.id !== id) { return; }
@@ -1879,7 +2130,7 @@
       if (P.id !== id) { video.removeEventListener('timeupdate', onTime); return; }
       if (video.currentTime === last) { return; }
       last = video.currentTime; still = 0;
-      if (++moved === 40 && P.family) {  // about 10 s of picture: this copy works, so start with it next time
+      if (++moved === 40 && P.family && !P.meta.match) {  // about 10 s of picture: this copy works, so start with it next time (a match's other channels show something else tomorrow)
         var p = iptvPicks(); if (P.family === id) { delete p[id]; } else { p[P.family] = id; } store('iptvPick', p);
       }
     }
@@ -2064,8 +2315,8 @@
       if (!video.paused && $('pMenu').classList.contains('hidden') && !P.dragging) { playerEl.classList.add('idle'); }
     }, 3200);
   }
-  // A click while the controls are hidden only brings them back (Xbox pointer: the first press shouldn't pause).
-  playerEl.addEventListener('pointerdown', function () { P.wasIdle = playerEl.classList.contains('idle'); }, true);
+  // Touch: a tap while the controls are hidden only brings them back (nothing else can). A mouse click always pauses.
+  playerEl.addEventListener('pointerdown', function (e) { P.wasIdle = e.pointerType === 'touch' && playerEl.classList.contains('idle'); }, true);
   playerEl.addEventListener('mousemove', wake);
   playerEl.addEventListener('mousedown', wake);
   function togglePlay() {

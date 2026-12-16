@@ -100,7 +100,7 @@ class SubDL:
                         "type": "tv" if is_series else "movie", **({"imdb_id": imdb} if imdb else {"film_name": query})}
         want = None
         if is_series and episode is not None:
-            season = season or 1
+            season = 1 if season is None else season
             params.update(season_number=season, episode_number=episode, unpack=1)
             want = episode_re(season, episode)
         body = self._get("subtitles", params)

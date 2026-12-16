@@ -8,8 +8,8 @@ For each programme undertext uses the first of these that works:
 
 1. **Real English subtitles** from OpenSubtitles, SubDL or SubSource. With a TMDB key it searches by the
    programme's IMDb id, so *Vår tid är nu* is found as *The Restaurant*; otherwise by title. A file is only
-   used if it's for the right programme and really English, and it is lined up with SVT's Swedish
-   subtitles (delay, speed and cuts).
+   used if it's really English and says what is said in the programme, and it is lined up with SVT's
+   Swedish subtitles (delay, speed and cuts). Where there are none, Whisper listens to check and place it.
 2. **SVT's Swedish subtitles, translated** when they cover all the speech. opus-mt has English within
    seconds; with an NVIDIA card, Hy-MT3 then replaces it with better English, starting where you are.
 3. **Whisper** for everything else. It translates the Swedish audio as you watch, from where you are, and
@@ -33,7 +33,7 @@ Linux and macOS); it asks again, checks the keys and restarts undertext.
 | OpenSubtitles | opensubtitles.com/en/consumers ("New consumer"); add your username and password for 20 downloads a day instead of 5 | real English subtitles |
 | SubDL | subdl.com/panel/api | real English subtitles |
 | SubSource | your account's API page on subsource.net | real English subtitles, many season packs |
-| TMDB | themoviedb.org/settings/api | ratings, themed rows, better subtitle searches |
+| TMDB | themoviedb.org/settings/api | ratings, themed rows, actors and directors, better subtitle searches |
 
 Without any subtitle key, everything uses SVT's subtitles or Whisper.
 
@@ -51,6 +51,21 @@ Without any subtitle key, everything uses SVT's subtitles or Whisper.
 **Kanaler → Hantera listor** takes an M3U link or file, or an Xtream account, and optionally an XMLTV
 guide. Channels get the same live English as SVT's. An Xtream account's films and series appear as rows
 on the start page. Channels with DRM, and video in a format the browser can't play, won't play.
+
+The start page shows big matches that are on or start soon, read from the channels' own names and the
+guide. With nothing set up it goes by the largest leagues and what you watch; **Kanaler → Välj kanaler →
+Sport** picks leagues and teams. What was watched is kept in `data/iptv/watched.json` on your computer.
+The team lists in `app/iptv_sport.py` are for the 2026–27 season. The photos on the matches come from
+Unsplash and Wikimedia Commons, the badges from TheSportsDB and flags from flagcdn.com: only team names are sent, a few a minute, and the
+pictures are kept in `data/iptv/teams`.
+
+The bandy photos in `static/web/sport` come from Wikimedia Commons, made smaller, and keep their own licences:
+[Bandy game at Zinkensdamms IP](https://commons.wikimedia.org/wiki/File:Bandy_game_at_Zinkensdamms_IP.jpg) (Erik Lindvall, CC BY-SA 4.0),
+[Bandy players](https://commons.wikimedia.org/wiki/File:Bandy_players.jpg) (Anemone Nemorosa, CC BY 2.0),
+[Zinkensdamms IP corner situation](https://commons.wikimedia.org/wiki/File:Zinkensdamms_IP_corner_situation01.jpg) (Johannes Scherman, CC BY 3.0),
+[Arena Vänersborg](https://commons.wikimedia.org/wiki/File:Arena_V%C3%A4nersborg_-_November_2010.jpg) (Ohrerry, CC BY-SA 3.0),
+[Bandy corner](https://commons.wikimedia.org/wiki/File:Bandy_corner.jpg) (Suede, public domain),
+[Bandyfinal 2010](https://commons.wikimedia.org/wiki/File:Bandyfinal2010_hammarby_celebration.jpg) (Tompen0000, public domain).
 
 ## Older LG TVs (webOS 3)
 
@@ -98,7 +113,7 @@ app/svt.py          SVT Play: streams and subtitles; app/browse.py: the catalogu
 app/opensubs.py, subdl.py, subsource.py, match.py, subtitles.py   subtitle sites, matching and syncing
 app/translate.py, hymt.py, translators.py                         opus-mt and Hy-MT3
 app/whisper_live.py, live_channel.py, live_subs.py                Whisper and live channels
-app/iptv.py, iptv_vod.py                                          IPTV
+app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py            IPTV
 app/tmdb.py, catalog.py, genres.py, trailers.py                   ratings, themed rows, categories
 app/lgtv.py         the LG TV version at /lg/
 static/web/         the web app (index.html, app.css, app.js); static/lg/ the TV layer; static/tv/ the older LG app

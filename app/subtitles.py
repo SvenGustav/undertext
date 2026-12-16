@@ -128,7 +128,7 @@ def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'")) if len(w) >= 3 and w not in _STOP}
 
 
-def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float) -> dict:
+def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float, clearly: float = 1.0) -> dict:
     """Where does `candidate` (a subtitle file, programme time from 0) sit against `reference`
     (e.g. live Whisper lines in wall-clock seconds)? wall = t * scale + offset, offset in lo..hi.
 
@@ -137,7 +137,8 @@ def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float) -
     key words. Every Whisper line votes for the offsets that would put a subtitle line sharing a
     rare word at its time; the votes pile up at the right offset (and the right frame-rate scale).
     Returns {"offset", "scale", "votes", "ratio", "lines"}: ratio compares the winning offset with
-    the best one more than 5 s away, lines is how many Whisper lines agree with it."""
+    the best one more than 5 s away, lines is how many Whisper lines agree with it. clearly: how many times the
+    votes another frame rate needs (few lines fit several about as well)."""
     best = {"offset": 0.0, "scale": 1.0, "votes": 0.0, "ratio": 0.0, "lines": 0}
     if not reference or not candidate or hi <= lo:
         return best
@@ -161,7 +162,7 @@ def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float) -
             continue
         smooth = {b: votes.get(b - 1, 0) + votes.get(b, 0) + votes.get(b + 1, 0) for b in votes}
         top = max(smooth, key=smooth.get)
-        if smooth[top] <= best["votes"]:
+        if smooth[top] <= best["votes"] * (clearly if best["scale"] == 1.0 else 1.0):
             continue
         second = max([v for b, v in smooth.items() if abs(b - top) > 5] or [0.0])
         near = [(o, wt, k) for o, wt, k in exact if abs(o - top) <= 2]
@@ -169,6 +170,75 @@ def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float) -
         best = {"offset": float(offset), "scale": scale, "votes": round(float(smooth[top]), 1),
                 "ratio": round(float(smooth[top] / max(second, 1.0)), 2), "lines": len({k for _, _, k in near})}
     return best
+
+
+def fits(reference: list[dict], candidate: list[dict], max_shift: float = 180.0) -> dict | None:
+    """Is `candidate` (a subtitle file) what `reference` says (lines in English: heard by Whisper, or translated)?
+    locate()'s answer when it is, else None. Measured on saved programmes: with follow(), about nine right files
+    in ten are recognised after two minutes, and 3 in 1,000 of other programmes' files get through."""
+    if len(reference) < 5:
+        return None
+    r = locate(reference, candidate, -max_shift, max_shift, clearly=1.25)
+    long = reference[-1]["e"] - reference[0]["s"] > 100
+    return r if r["lines"] >= max(5 if long else 4, 0.06 * len(reference)) and r["ratio"] >= 2 else None
+
+
+def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: float = 1.0) -> list[dict] | None:
+    """A subtitle file moved to where its lines are said, by what Whisper has heard so far (any stretches of the
+    programme); None when no stretch fits. Each stretch finds its own place, so a file made for another frame rate,
+    or for a version with a different intro or a cut, follows along. Whisper's times are rough: a file less than
+    `dead` seconds off is left as it is."""
+    found, asked = [], 0
+    heard = sorted(heard, key=lambda c: c["s"])
+    t, end = (heard[0]["s"], heard[-1]["e"]) if heard else (0.0, 0.0)
+    whole = fits(heard, cues)  # one shift for all that was heard: the likeliest, where a stretch doesn't clearly say otherwise
+    while t < end:
+        part = [c for c in heard if t <= c["s"] < t + window]
+        r = fits(part, cues)
+        if whole and whole["scale"] == 1.0 and part:
+            same = locate(part, cues, whole["offset"] - 1.5, whole["offset"] + 1.5, clearly=99)
+            if same["scale"] == 1.0 and same["lines"] >= 2 and same["votes"] * 1.5 >= (r["votes"] if r else 0):
+                r = same
+        asked += len(part) >= 12
+        if r:
+            mid = (part[0]["s"] + part[-1]["e"]) / 2
+            if not found or mid > found[-1][0] + 1:  # (the same lines again, next to a gap)
+                found.append((mid, r))
+        t += window / 2
+    if not found or len(found) < asked / 3:  # (one lucky stretch among many isn't it)
+        return None
+    at = [t for t, _ in found]
+
+    def shifts(scale: float) -> list[float]:  # what each stretch's answer means at that scale
+        return [t - (t - r["offset"]) / r["scale"] * scale for t, r in found]
+
+    def spread(scale: float) -> float:
+        x = shifts(scale)
+        return float(np.mean(np.abs(np.array(x) - np.median(x))))
+
+    # Another frame rate shows as a shift that grows through the programme. One stretch can't tell (its own answer
+    # is as good as a guess, and 4 % off is a minute off by the end): it takes stretches minutes apart to say so.
+    scale = 1.0
+    if len(found) >= 3 and at[-1] - at[0] >= 150:
+        other = min((25.0 / 23.976, 23.976 / 25.0), key=spread)
+        same = sum(r["scale"] == other for _, r in found) >= 0.6 * len(found)
+        if spread(other) < (0.6 if same else 0.35) * spread(1.0) and spread(1.0) > (1 if same else 2):
+            scale = other
+    shift = shifts(scale)
+    # a lone stretch that disagrees with both its neighbours is a mistake
+    shift = [float(np.median(shift[max(0, i - 1): i + 2])) if 0 < i < len(shift) - 1 else x for i, x in enumerate(shift)]
+    if scale == 1.0:
+        shift = [0.0 if abs(x) < dead else x for x in shift]
+    out = []
+    for c in cues:
+        s = c["s"] * scale
+        i = min(range(len(at)), key=lambda i: abs(s + shift[i] - at[i]))
+        d = shift[i]
+        j = i + (1 if s + d > at[i] else -1)
+        if 0 <= j < len(at) and abs(shift[j] - d) < 5:  # a slow drift (a jump is a cut)
+            d += (shift[j] - d) * (s + d - at[i]) / (at[j] - at[i])
+        out.append({"s": s + d, "e": c["e"] * scale + d, "t": c["t"]})
+    return sorted((c for c in out if c["e"] > 0), key=lambda c: c["s"])
 
 
 def refine(reference: list[dict], cues: list[dict], window: float = 120.0, max_shift: float = 5.0) -> list[dict]:
