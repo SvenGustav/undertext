@@ -82,7 +82,9 @@ def opus() -> None:
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
         py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         pip = [str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
-        torch = ["torch"] if sys.platform == "darwin" else ["torch", "--index-url", "https://download.pytorch.org/whl/cpu"]
+        torch = ["torch<2.16"]  # 2.16 can't read the model's file: it was saved in PyTorch's old format
+        if sys.platform != "darwin":
+            torch += ["--index-url", "https://download.pytorch.org/whl/cpu"]
         subprocess.run(pip + torch, check=True)
         subprocess.run(pip + ["transformers<5", "ctranslate2", "sentencepiece", "huggingface_hub"], check=True)
         subprocess.run([str(py), str(ROOT / "tools" / "convert_opus.py"), str(Path(tmp) / "src"), str(out)], check=True)
