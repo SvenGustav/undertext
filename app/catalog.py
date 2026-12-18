@@ -245,12 +245,41 @@ def picture_of(path: str | None) -> list | None:
     return ((_items.get(path or "") or {}).get("svt") or {}).get("img")
 
 
+def key_of(path: str | None) -> str | None:
+    """What a programme is, whoever shows it: "movie:550" / "tv:1399" (TMDB), the same for an IPTV list's copy."""
+    t = (_items.get(path or "") or {}).get("tmdb")
+    return f"{t['kind']}:{t['id']}" if t else None
+
+
+_twins: list = [0.0, {}]  # (when, TMDB (kind, id) -> SVT path)
+
+
+def svt_twin(kind: str, tid) -> dict | None:
+    """SVT Play's card for a TMDB film ("movie") or series ("tv"), if SVT has it: SVT's copy is the one to show
+    (better picture, and SVT's own Swedish subtitles to translate)."""
+    if time.time() - _twins[0] > 600:
+        _twins[:] = [time.time(), _by_tmdb()]
+    try:
+        path = _twins[1].get((kind, int(tid)))
+    except (TypeError, ValueError):
+        return None
+    e = _items.get(path or "")
+    if not e or not e.get("tmdb"):
+        return None
+    s = e["svt"]
+    return {"title": s["title"], "sub": s.get("byline") or "", "path": path, "id": s.get("id"), "type": s.get("svt_type"),
+            "img": s.get("img"), "rating": rating_of(path), "k": f"{kind}:{int(tid)}", "src": "svt"}
+
+
 def annotate(obj):
-    """Add "rating" to every card (any dict with a programme "path") in a browse response."""
+    """Add "rating" and "k" (key_of) to every card (any dict with a programme "path") in a browse response."""
     if isinstance(obj, dict):
         r = rating_of(obj.get("path")) if isinstance(obj.get("path"), str) else None
         if r is not None:
             obj["rating"] = r
+        k = key_of(obj.get("path")) if isinstance(obj.get("path"), str) else None
+        if k:
+            obj["k"] = k
         for v in obj.values():
             if isinstance(v, (dict, list)):
                 annotate(v)

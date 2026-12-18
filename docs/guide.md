@@ -50,7 +50,7 @@ Without any subtitle key, everything uses SVT's subtitles or Whisper.
 
 **Kanaler → Hantera listor** takes an M3U link or file, or an Xtream account, and optionally an XMLTV
 guide. Channels get the same live English as SVT's. An Xtream account's films and series appear as rows
-on the start page. Channels with DRM, and video in a format the browser can't play, won't play.
+on the start page, and in A–Ö and search. A title SVT Play has too is shown from SVT Play. Channels with DRM, and video in a format the browser can't play, won't play.
 
 The start page shows big matches that are on or start soon, read from the channels' own names and the
 guide. With nothing set up it goes by the largest leagues and what you watch; **Kanaler → Välj kanaler →

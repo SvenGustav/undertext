@@ -130,3 +130,46 @@ def test_tracks_from_ffmpeg_report():
     assert pr["duration"] == 6486.08 and pr["audio"] == 1 and pr["language"] == "sv" and pr["height"] == 2160
     assert pr["texts"] == [{"index": 3, "codec": "subrip", "lang": "sv", "title": "Svenska"}]
     assert iptv_vod._from_dump(["  Metadata:"]) is None
+
+
+def test_svt_plays_what_it_has_too(monkeypatch):
+    """A film in the IPTV list that SVT Play also has is shown as SVT's (with the list's poster), once; the rest stay
+    the list's, and A–Ö gets only those."""
+    from app import catalog
+    v = iptv_vod
+    svt = {"/video/abc/borg": {"svt": {"title": "Borg", "byline": "Svensk långfilm från 2017", "svt_type": "Single",
+                                       "img": ["1", "2"], "id": "x1"},
+                               "tmdb": {"kind": "movie", "id": 395834, "rating": 7.0, "votes": 900}}}
+    monkeypatch.setattr(catalog, "_items", svt)
+    monkeypatch.setattr(catalog, "_twins", [0.0, {}])
+    monkeypatch.setattr(v, "_posters", {})
+    films = {"vod-aaaaaaaa-m1": {"s": 1, "n": "Borg", "y": 2017, "i": "http://p/borg.jpg", "c": "Movies: Swedish", "t": "395834", "a": 2, "r": 7, "src": "aaaaaaaa"},
+             "vod-aaaaaaaa-m2": {"s": 2, "n": "Sune", "y": 2018, "i": "http://p/sune.jpg", "c": "Movies: Swedish", "t": "5", "a": 1, "r": 6, "src": "aaaaaaaa"}}
+    monkeypatch.setattr(v, "movies", films)
+    monkeypatch.setattr(v, "series", {})
+    monkeypatch.setattr(v, "cats", {"m:Movies: Swedish": {"key": "m:Movies: Swedish", "name": "Movies: Swedish", "kind": "m", "label": "Svenska filmer", "count": 2}})
+    monkeypatch.setattr(v, "chosen_cats", lambda: ["m:Movies: Swedish"])
+    borg, sune = v._items("m:Movies: Swedish")
+    assert borg["src"] == "svt" and borg["path"] == "/video/abc/borg" and borg["portrait"] == "http://p/borg.jpg"
+    assert borg["k"] == "movie:395834" == catalog.key_of("/video/abc/borg") and borg["iptv"] == "vod-aaaaaaaa-m1"
+    assert sune["src"] == "iptv" and sune["k"] == "movie:5" and sune["href"] == "#/iptv/film/vod-aaaaaaaa-m2"
+    assert [x["title"] for x in v.api_ao()] == ["Sune"]
+
+
+def test_a_copy_without_tmdb_id_borrows_its_twins(monkeypatch):
+    v = iptv_vod
+    monkeypatch.setattr(v, "movies", {}); monkeypatch.setattr(v, "series", {})
+    monkeypatch.setattr(v, "cats", {}); monkeypatch.setattr(v, "by_tmdb", {}); monkeypatch.setattr(v, "by_name", {})
+    v._load("aaaaaaaa", {"movies": [
+        {"s": 1, "n": "Borg vs McEnroe", "y": None, "i": "", "c": "Movies: Swedish", "t": "", "a": 1, "r": 0},
+        {"s": 2, "n": "Borg vs McEnroe", "y": 2017, "i": "", "c": "Movies: Nordic", "t": "397538", "a": 1, "r": 0},
+        {"s": 3, "n": "Hel", "y": 2001, "i": "", "c": "Movies: Nordic", "t": "11", "a": 1, "r": 0},
+        {"s": 4, "n": "Hel", "y": 2019, "i": "", "c": "Movies: Nordic", "t": "12", "a": 1, "r": 0},
+        {"s": 5, "n": "Hel", "y": None, "i": "", "c": "Movies: Swedish", "t": "", "a": 1, "r": 0}], "series": []})
+    assert v.tmdb_id("m", v.movies["vod-aaaaaaaa-m1"]) == "397538"
+    assert v.tmdb_id("m", v.movies["vod-aaaaaaaa-m5"]) == ""  # two different films called Hel: no guess
+
+
+def test_tmdb_id_zero_is_none(monkeypatch):
+    monkeypatch.setattr(iptv_vod, "by_name", {})
+    assert iptv_vod.tmdb_id("s", {"t": "0", "n": "Okänd"}) == ""

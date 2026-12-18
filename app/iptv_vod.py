@@ -31,7 +31,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from . import config, iptv, trailers
+from . import catalog, config, iptv, trailers
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("iptv.vod")
@@ -46,6 +46,7 @@ movies: dict[str, dict] = {}   # film id -> film
 series: dict[str, dict] = {}   # series id -> series
 cats: dict[str, dict] = {}     # "m:Movies: Swedish" -> {"key", "name", "kind", "count"}
 by_tmdb: dict[tuple, str] = {} # ("m" or "s", TMDB id) -> film or series id, for "more like this"
+by_name: dict[tuple, str] = {} # ("m" or "s", name in lower case) -> TMDB id of the copies that have one ("" if they differ)
 _info: dict[str, tuple[float, dict]] = {}  # film / series id -> (when, details from the account)
 
 
@@ -175,10 +176,13 @@ def _load(sid: str, data: dict) -> None:
             series[f"ser-{sid}-{v['s']}"] = v
         cats.clear()
         by_tmdb.clear()
+        by_name.clear()
         for kind, d in (("m", movies), ("s", series)):
             for k, v in d.items():
-                if v.get("t") and v["t"].isdigit():
+                if v.get("t") and v["t"].isdigit() and int(v["t"]):  # (0: none)
                     by_tmdb.setdefault((kind, int(v["t"])), k)
+                    name = (kind, v["n"].casefold())
+                    by_name[name] = v["t"] if by_name.get(name, v["t"]) == v["t"] else ""  # "": the name is two titles
         for kind, d in (("m", movies), ("s", series)):
             for v in d.values():
                 k = f"{kind}:{v['c']}"
@@ -262,18 +266,36 @@ def _poster(key: str, v: dict) -> tuple[str, str]:
     return (own, look + "?skip=1") if own else (look, "")
 
 
+def tmdb_id(kind: str, v: dict) -> str:
+    """The title's TMDB id: its own, else that of another copy in the list with the same name (a category's copy
+    can come without one), when the name is only ever that one title."""
+    return v["t"] if v["t"].isdigit() and int(v["t"]) else by_name.get((kind, v["n"].casefold())) or ""
+
+
 def _card_movie(vid: str, m: dict) -> dict:
     pic, alt = _poster(vid, m)
-    return {"id": vid, "title": m["n"], "sub": str(m["y"] or ""), "portrait": pic, "alt": alt, "img": pic,
-            "href": f"#/iptv/film/{vid}", "rating": _rating(m["r"]), "kind": "film",
-            "preview": f"/api/iptv/preview/{vid}" if m["t"].isdigit() else ""}
+    t = tmdb_id("m", m)
+    return _svt_first({"id": vid, "title": m["n"], "sub": str(m["y"] or ""), "year": m["y"], "portrait": pic, "alt": alt,
+                       "img": pic, "href": f"#/iptv/film/{vid}", "rating": _rating(m["r"]), "kind": "film", "src": "iptv",
+                       "k": f"movie:{int(t)}" if t else f"iptv:{m['n'].casefold()}:{m['y']}",
+                       "preview": f"/api/iptv/preview/{vid}" if m["t"].isdigit() else ""})
 
 
 def _card_series(serid: str, v: dict) -> dict:
     pic, alt = _poster(serid, v)
-    return {"id": serid, "title": v["n"], "sub": str(v["y"] or ""), "portrait": pic, "alt": alt, "img": pic,
-            "href": f"#/iptv/serie/{serid}", "rating": _rating(v["r"]), "kind": "serie",
-            "preview": f"/api/iptv/preview/{serid}" if v["t"].isdigit() else ""}
+    t = tmdb_id("s", v)
+    return _svt_first({"id": serid, "title": v["n"], "sub": str(v["y"] or ""), "year": v["y"], "portrait": pic, "alt": alt,
+                       "img": pic, "href": f"#/iptv/serie/{serid}", "rating": _rating(v["r"]), "kind": "serie", "src": "iptv",
+                       "k": f"tv:{int(t)}" if t else f"iptv:{v['n'].casefold()}:{v['y']}",
+                       "preview": f"/api/iptv/preview/{serid}" if v["t"].isdigit() else ""})
+
+
+def _svt_first(c: dict) -> dict:
+    """A title SVT Play has too is shown as SVT's (with the list's poster for portrait rows): SVT's copy has the
+    better picture, and Swedish subtitles to translate."""
+    kind, _, tid = c["k"].partition(":")
+    svt = catalog.svt_twin(kind, tid) if kind in ("movie", "tv") else None
+    return {**svt, "portrait": c["portrait"], "alt": c["alt"], "kind": c["kind"], "year": c["year"], "iptv": c["id"]} if svt else c
 
 
 def _card(key: str) -> dict | None:
@@ -392,7 +414,7 @@ def film_info(vid: str) -> dict:
     back = i.get("backdrop_path")
     if isinstance(back, str) and back.startswith("["):
         back = re.findall(r"https?://[^'\"\]]+", back)
-    tid = m["t"] or str(i.get("tmdb_id") or "")
+    tid = m["t"] or str(i.get("tmdb_id") or "") or tmdb_id("m", m)
     t = early.result() if early and tid == m["t"] else _details("movie", tid)
     back = (back[0] if isinstance(back, list) and back else back) or ""
     if t.get("backdrop_path"):
@@ -404,7 +426,7 @@ def film_info(vid: str) -> dict:
            "genre": _genres(t, i.get("genre") or ""), "cast": i.get("cast") or i.get("actors") or "", "director": i.get("director") or "",
            "duration": _num(i.get("duration_secs")) or (t.get("runtime") or 0) * 60 or None,
            "exact": _num(i.get("duration_secs")) or None,
-           "rating": _rating(_num(i.get("rating")) or m["r"]), "tmdb": tid, "category": m["c"], "category_label": label(m["c"], "m"),
+           "rating": _rating(_num(i.get("rating")) or m["r"]), "tmdb": tid, "svt": (catalog.svt_twin("movie", tid) or {}).get("path"), "category": m["c"], "category_label": label(m["c"], "m"),
            "trailer": _trailer(t) or i.get("youtube_trailer") or "", "more": _more("m", vid, t, m["c"])}
     _info[vid] = (time.time(), out)
     return out
@@ -519,7 +541,7 @@ def series_info(serid: str) -> dict:
         items.sort(key=lambda x: x["en"])
         if items:
             seasons.append({"n": items[0]["sn"], "name": f"Säsong {items[0]['sn']}", "episodes": items})
-    tid = v["t"] or str(i.get("tmdb") or "")
+    tid = v["t"] or str(i.get("tmdb") or "") or tmdb_id("s", v)
     t = _details("tv", tid)
     if t.get("backdrop_path"):
         back = f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}"
@@ -541,7 +563,7 @@ def series_info(serid: str) -> dict:
            "backdrop": img(back or "", "w1280"),
            "plot": t.get("overview") or i.get("plot") or v["p"], "tagline": t.get("tagline") or "",
            "genre": _genres(t, i.get("genre") or v["g"]), "cast": i.get("cast") or "",
-           "rating": _rating(_num(i.get("rating")) or v["r"]), "tmdb": tid, "category": v["c"],
+           "rating": _rating(_num(i.get("rating")) or v["r"]), "tmdb": tid, "svt": (catalog.svt_twin("tv", tid) or {}).get("path"), "category": v["c"],
            "category_label": label(v["c"], "s"), "seasons": seasons, "also": also, "more": _more("s", serid, t, v["c"]),
            "trailer": _trailer(t) or i.get("youtube_trailer") or ""}
     _info[serid] = (time.time(), out)
@@ -1515,6 +1537,19 @@ def api_rows(per: int = 30):
     return out
 
 
+@router.get("/api/iptv/vod/ao")
+def api_ao():
+    """The chosen categories' films and series that SVT Play doesn't have, once each, for the A–Ö list."""
+    out, seen = [], set()
+    for k in chosen_cats():
+        if k in cats:
+            for c in _items(k):
+                if c.get("src") == "iptv" and c["k"] not in seen:
+                    seen.add(c["k"])
+                    out.append({**c, "type": "Series" if c["kind"] == "serie" else "Single"})
+    return out
+
+
 @router.get("/api/iptv/vod/cat")
 def api_cat(key: str):
     c = cats.get(key)
@@ -1673,7 +1708,7 @@ def featured(n: int = 4) -> list[dict]:
             if not t.get("backdrop_path") or not (t.get("overview") or "").strip():
                 continue
             genres = [g["name"] for g in t.get("genres") or [] if g.get("name")][:3]
-            out.append({"id": c["id"], "title": c["title"], "href": c["href"], "iptv": True,
+            out.append({"id": c["id"], "title": c["title"], "href": c["href"], "iptv": True, "k": c["k"],
                         "img": f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}",
                         "byline": cats.get(ck, {}).get("label", ""), "description": t["overview"],
                         "year": c["sub"], "genres": genres, "rating": c.get("rating"),

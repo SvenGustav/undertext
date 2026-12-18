@@ -212,21 +212,30 @@
       style: 'background:linear-gradient(160deg,hsl(' + hue + ',34%,30%),hsl(' + ((hue + 40) % 360) + ',40%,11%))' }, [
       h('span', { class: 'ph-title', text: title }), t.sub && !wide ? h('span', { class: 'ph-sub', text: t.sub }) : null]);
   }
+  function keyOf(t) { return t.k || t.path || t.href || t.video || t.id || null; }  // the same title, wherever it is from
+  /* Where a card is from, said only where it differs from what is around it: "IPTV" among SVT's programmes,
+     "SVT Play" in a row of the IPTV list (a title SVT has too, which plays from SVT). */
+  function sourceTag(t, ctx) { return t.src && t.src !== (ctx || 'svt') ? (t.src === 'iptv' ? 'IPTV' : 'SVT Play') : ''; }
+  function posterWide(t) {  // an IPTV poster in a wide box: whole, on a blurred copy of itself
+    var u = t.portrait || t.img;
+    return h('div', { class: 'pw' }, [picture(u, 400, 'portrait', '', t.alt), picture(u, 400, 'portrait', t.title, t.alt)]);
+  }
   function card(t, opts, list) {
     opts = opts || {};
-    var portrait = !!opts.portrait, p = t.resume || progressOf(t.video);
+    var portrait = !!opts.portrait, p = t.resume || progressOf(t.video), tag = t.badge || sourceTag(t, opts.ctx);
     var th = h('div', { class: 'thumb' }, [
       titleCard(t, !portrait),  // under the picture: shows while it loads, and if there is none
       portrait ? (t.portrait ? picture(t.portrait, 400, 'portrait', t.title, t.alt) : t.img ? picture(t.img, 640, 'wide', t.title) : null)
+               : t.src === 'iptv' && (t.portrait || t.img) ? posterWide(t)
                : (t.img ? picture(t.img, opts.big ? 960 : 640, 'wide', t.title) : null),
-      t.live ? h('span', { class: 'badge live', text: 'DIREKT' }) : (t.badge ? h('span', { class: 'badge', text: t.badge }) : null),
+      t.live ? h('span', { class: 'badge live', text: 'DIREKT' }) : (tag ? h('span', { class: 'badge', text: tag }) : null),
       t.duration && !portrait ? h('span', { class: 'dur', text: t.duration }) : null,
       t.rating && !t.live ? h('span', { class: 'rate', title: 'Betyg på TMDB', text: '★ ' + t.rating.toFixed(1) }) : null,
       h('span', { class: 'playicon', html: ICON.play }),
       p && p.d && !p.done ? h('div', { class: 'prog' }, [h('i', { style: 'width:' + Math.min(100, 100 * p.t / p.d).toFixed(1) + '%' })]) : null
     ]);
     if (t.blur) { th.style.background = 'linear-gradient(135deg,#23262a,#2d3136)'; }
-    var a = h('a', { class: 'card' + (portrait ? ' portrait' : ''), href: t.href || (t.path && !isPlayable(t) ? '#/titel' + t.path : 'javascript:void 0'),
+    var a = h('a', { class: 'card' + (portrait ? ' portrait' : ''), 'data-k': keyOf(t), href: t.href || (t.path && !isPlayable(t) ? '#/titel' + t.path : 'javascript:void 0'),
                     title: t.title + (t.sub ? ' – ' + t.sub : ''),
                     onclick: function (e) { e.preventDefault(); openItem(t, list); } }, [
       th,
@@ -640,7 +649,8 @@
   window.addEventListener('hashchange', closePreview);
   function row(r, opts) {
     var strip = h('div', { class: 'strip' + (r.big ? ' big' : '') }), portrait = r.style === 'portrait';
-    r.items.forEach(function (t) { strip.appendChild(opts && opts.card ? opts.card(t, r.items) : card(t, { portrait: portrait }, r.items)); });
+    var ctx = (opts && opts.ctx) || (r.badge === 'IPTV' ? 'iptv' : 'svt');
+    r.items.forEach(function (t) { strip.appendChild(opts && opts.card ? opts.card(t, r.items) : card(t, { portrait: portrait, ctx: ctx }, r.items)); });
     var l = h('button', { class: 'arrow l off', 'aria-label': 'Bakåt', html: ICON.left, onclick: function () { strip.scrollBy({ left: -strip.clientWidth * 0.9 }); } });
     var rr = h('button', { class: 'arrow r', 'aria-label': 'Framåt', html: ICON.right, onclick: function () { strip.scrollBy({ left: strip.clientWidth * 0.9 }); } });
     function arrows() {
@@ -657,10 +667,30 @@
       h('div', { class: 'strip-wrap' }, [l, strip, rr])
     ]);
   }
-  function grid(items, portrait) {
+  function grid(items, portrait, ctx) {
     var g = h('div', { class: 'grid' + (portrait ? ' portrait-grid' : '') });
-    items.forEach(function (t) { g.appendChild(card(t, { portrait: portrait }, items)); });
+    items.forEach(function (t) { g.appendChild(card(t, { portrait: portrait, ctx: ctx }, items)); });
     return g;
+  }
+  /* The same title is never on screen twice: a row leaves out what is already further up the page (the banner,
+     Fortsätt titta, a row above), and a row left with under a third of its own goes. In DOM order, so rows that come
+     later from the server take their place too. Lists (grids) keep everything. */
+  var uniqTimer = 0;
+  function uniqueCards() {
+    uniqTimer = 0;
+    var seen = {}, view = $('view');
+    [].forEach.call(view.querySelectorAll('[data-k]'), function (el) {
+      var k = el.getAttribute('data-k');
+      if (el.parentNode && el.parentNode.classList.contains('strip')) { el.classList.toggle('dup', !!seen[k]); }
+      seen[k] = true;
+    });
+    [].forEach.call(view.querySelectorAll('.row'), function (r) {
+      var all = r.querySelectorAll('.strip > [data-k]').length, left = all - r.querySelectorAll('.strip > .dup').length;
+      r.classList.toggle('dup', all > 0 && (left === 0 || all >= 6 && left < Math.max(3, all * 0.3)));  // (mostly what was above)
+    });
+  }
+  if (window.MutationObserver) {
+    new MutationObserver(function () { if (!uniqTimer) { uniqTimer = setTimeout(uniqueCards, 60); } }).observe($('view'), { childList: true, subtree: true });
   }
   function skeletonRows(n) {
     var wrap = h('div', { class: 'page-pad' }), i, s;
@@ -683,7 +713,7 @@
     var hero = h('section', { class: 'hero' }), dots = h('div', { class: 'hero-dots' }), slides = [], cur = 0, timer, info = h('div', { class: 'hero-info' });
     var bd = null, bdTimer = null, hovering = false, mute = muteButton(function () { return bd; });
     function makeSlide(t) {
-      return h('div', { class: 'hero-slide' }, [picture(t.img, window.innerWidth * (window.devicePixelRatio || 1) > 1400 ? 1920 : 1280, 'wide', t.title)]);
+      return h('div', { class: 'hero-slide', 'data-k': keyOf(t) }, [picture(t.img, window.innerWidth * (window.devicePixelRatio || 1) > 1400 ? 1920 : 1280, 'wide', t.title)]);
     }
     function makeDots() {
       dots.innerHTML = '';
@@ -1135,11 +1165,21 @@
       var items = res[0], films = res[1] || [], people = res[2].items;
       if (people.length) { root.appendChild(row({ title: 'Personer', items: people }, { card: personCard })); }
       if (!items.length && !films.length && !people.length) { root.appendChild(h('p', { class: 'empty', text: 'Inga träffar.' })); return; }
-      if (items.length) { root.appendChild(grid(items, false)); }
-      if (films.length) {
-        root.appendChild(h('h2', { class: 'page-sub', text: 'Filmer och serier i din IPTV-lista' }));
-        root.appendChild(grid(films, true));
+      // One list: SVT Play's hits, then the IPTV list's (a title SVT has too comes as SVT's, and only once).
+      var seen = {}, all = [];
+      items.forEach(function (t) { t.src = t.src || 'svt'; });
+      items.concat(films.filter(function (t) { return t.src === 'svt'; }), films).forEach(function (t) { var k = keyOf(t); if (!seen[k]) { seen[k] = true; all.push(t); } });
+      var from_ = 'all', body = h('div');
+      function fill() { body.innerHTML = ''; body.appendChild(grid(all.filter(function (t) { return from_ === 'all' || t.src === from_; }), false, from_ === 'iptv' ? 'iptv' : null)); }
+      if (all.some(function (t) { return t.src === 'iptv'; }) && all.some(function (t) { return t.src === 'svt'; })) {
+        var seg = h('div', { class: 'seg search-src' });
+        [['all', 'Allt'], ['svt', 'SVT Play'], ['iptv', 'IPTV']].forEach(function (f) {
+          seg.appendChild(h('button', { class: f[0] === from_ ? 'on' : '', text: f[1], onclick: function () { from_ = f[0]; [].forEach.call(seg.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); fill(); } }));
+        });
+        root.appendChild(seg);
       }
+      root.appendChild(body);
+      fill();
     });
   }
   function livePage(root) {
@@ -1450,11 +1490,11 @@
         list = d.items.filter(function (t) { return !q || t.title.toLowerCase().indexOf(q) >= 0; });
         if (order === 'az') { list = list.slice().sort(function (a, b) { return a.title.localeCompare(b.title, 'sv'); }); }
         else if (order === 'rating') { list = list.slice().sort(function (a, b) { return (b.rating || 0) - (a.rating || 0); }); }
-        else if (order === 'year') { list = list.slice().sort(function (a, b) { return (Number(b.sub) || 0) - (Number(a.sub) || 0); }); }
+        else if (order === 'year') { list = list.slice().sort(function (a, b) { return (Number(b.year || b.sub) || 0) - (Number(a.year || a.sub) || 0); }); }
         count.textContent = list.length + (list.length === 1 ? ' titel' : ' titlar');
         g.innerHTML = ''; shown = 0; draw();
       }
-      function draw() { list.slice(shown, shown + 120).forEach(function (t) { g.appendChild(card(t, { portrait: true }, list)); }); shown += 120; }
+      function draw() { list.slice(shown, shown + 120).forEach(function (t) { g.appendChild(card(t, { portrait: true, ctx: 'iptv' }, list)); }); shown += 120; }
       apply();
       if (window.IntersectionObserver) { new IntersectionObserver(function (es) { if (es[0].isIntersecting && shown < list.length) { draw(); } }, { rootMargin: '800px' }).observe(more); }
       document.title = d.title + ' – sven play';
@@ -1478,7 +1518,8 @@
           d.seasons && d.seasons.length ? h('span', { text: d.seasons.length === 1 ? countEps(d) + ' avsnitt' : d.seasons.length + ' säsonger' }) : null]
           .concat((d.genre || '').split(',').filter(function (g) { return g.trim(); }).map(function (g) { return h('span', { class: 'chip', text: g.trim() }); }))),
         d.plot ? h('p', { class: 'desc', text: d.plot, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } }) : null,
-        btns])]));
+        btns,
+        d.svt ? h('a', { class: 'svt-also', href: '#/titel' + d.svt, text: 'Finns också på SVT Play, med bättre bild och SVT:s text ›' }) : null])]));
     document.title = d.title + ' – sven play';
   }
   /* A title page's trailer (or SVT clip) plays muted behind its title after a moment. info: a function giving
@@ -1516,7 +1557,7 @@
   function moreRow(root, d) {
     if (!d.more || !d.more.length) { return; }
     var rr = h('div', { class: 'vod-more' });
-    rr.appendChild(row({ title: 'Mer som det här', style: 'portrait', items: d.more }));
+    rr.appendChild(row({ title: 'Mer som det här', style: 'portrait', items: d.more }, { ctx: 'iptv' }));
     root.appendChild(rr);
   }
   function filmPage(root, id) {
@@ -1830,8 +1871,29 @@
   function aoPage(root) {
     root.className = 'page-pad';
     root.appendChild(h('h1', { class: 'page-title', text: 'Alla program A–Ö' }));
-    return api('/api/browse/programs').then(function (groups) {
-      var filter = store('aoFilter') || 'all', bar = h('div', { class: 'letters' }), body = h('div');
+    var lead = h('p', { class: 'page-lead', text: 'Allt på SVT Play.' });
+    root.appendChild(lead);
+    var vod = api('/api/iptv/vod/ao').catch(function () { return []; });
+    return Promise.all([api('/api/browse/programs'), vod]).then(function (res) {
+      var groups = res[0], extra = res[1] || [];
+      groups.forEach(function (g) { g.items.forEach(function (t) { t.src = t.src || 'svt'; }); });
+      if (extra.length) {  // the chosen IPTV categories' films and series that SVT doesn't have, under their letters
+        lead.textContent = 'Allt på SVT Play, och filmerna och serierna i de kategorier du valt ur din IPTV-lista. Det som finns på båda ställena visas från SVT Play.';
+        var at = {};
+        groups.forEach(function (g) { at[g.letter] = g; });
+        extra.forEach(function (t) {
+          var c = (t.title || '#').charAt(0).toUpperCase().replace(/[ÉÈÊ]/, 'E').replace(/[ÜÚ]/, 'U').replace(/Æ/, 'Ä').replace(/Ø/, 'Ö');
+          if (!/[A-ZÅÄÖ]/.test(c)) { c = '#'; }
+          (at[c] || (at[c] = { letter: c, items: [] })).items.push(t);
+        });
+        var order = 'ABCDEFGHIJKLMNOPQRSTUVWXYZÅÄÖ#';
+        groups = Object.keys(at).sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); }).map(function (l) {
+          at[l].items.sort(function (a, b) { return a.title.localeCompare(b.title, 'sv'); });
+          return at[l];
+        });
+      }
+      var filter = store('aoFilter') || 'all', from_ = extra.length ? store('aoSource') || 'all' : 'all';
+      var bar = h('div', { class: 'letters' }), body = h('div');
       var pics = !IS_TV && groups.some(function (g) { return g.items.some(function (t) { return t.img; }); });
       groups.forEach(function (g, i) {
         bar.appendChild(h('a', { href: 'javascript:void 0', text: g.letter, onclick: function () {
@@ -1847,7 +1909,7 @@
           var g = groups[next], items = g.items.filter(keep);
           next++;
           if (!items.length) { continue; }
-          body.appendChild(h('section', { class: 'ao-group ao-pics' }, [h('h2', { text: g.letter }), grid(items, false)]));
+          body.appendChild(h('section', { class: 'ao-group ao-pics' }, [h('h2', { text: g.letter }), grid(items, false, from_ === 'iptv' ? 'iptv' : null)]));
           [].forEach.call(bar.querySelectorAll('a'), function (a, k) { if (body.children.length === 1) { a.classList.toggle('on', k === next - 1); } });
           if (!document.body.contains(more) || more.getBoundingClientRect().top > window.innerHeight + 1200) { return; }
         }
@@ -1858,7 +1920,17 @@
         seg.appendChild(h('button', { class: f[0] === filter ? 'on' : '', text: f[1], onclick: function () { filter = f[0]; store('aoFilter', filter); [].forEach.call(seg.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); fill(); } }));
       });
       bar.appendChild(seg);
-      function keep(t) { return filter === 'all' || (filter === 'series' ? /Series|Show/.test(t.type || '') : !/Series|Show/.test(t.type || '')); }
+      if (extra.length) {
+        var srcSeg = h('div', { class: 'seg' });
+        [['all', 'Allt'], ['svt', 'SVT Play'], ['iptv', 'IPTV']].forEach(function (f) {
+          srcSeg.appendChild(h('button', { class: f[0] === from_ ? 'on' : '', text: f[1], onclick: function () { from_ = f[0]; store('aoSource', from_); [].forEach.call(srcSeg.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); fill(); } }));
+        });
+        bar.appendChild(srcSeg);
+      }
+      function keep(t) {
+        return (from_ === 'all' || t.src === from_) &&
+          (filter === 'all' || (filter === 'series' ? /Series|Show/.test(t.type || '') : !/Series|Show/.test(t.type || '')));
+      }
       function fill() {
         if (pics) { from(0); return; }
         body.innerHTML = '';
@@ -1866,7 +1938,9 @@
           var items = g.items.filter(keep);
           if (!items.length) { return; }
           var list = h('div', { class: 'ao-list' });
-          items.forEach(function (t) { list.appendChild(h('a', { href: '#/titel' + t.path, text: t.title })); });
+          items.forEach(function (t) {
+            list.appendChild(h('a', { href: t.href || '#/titel' + t.path }, [t.title, t.src === 'iptv' && from_ !== 'iptv' ? h('span', { class: 'ao-src', text: 'IPTV' }) : null]));
+          });
           body.appendChild(h('section', { class: 'ao-group', id: 'ao-' + i }, [h('h2', { text: g.letter }), list]));
         });
       }
