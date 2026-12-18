@@ -1,4 +1,4 @@
-/* svengustav – web app.
+/* sven play – web app.
  *
  * Mouse/scroll first (Edge on Xbox uses the controller as a pointer; B is browser Back),
  * styled after SVT Play's site and Netflix. The catalogue comes from this PC's server
@@ -892,7 +892,7 @@
       titlePeople('path=' + encodeURIComponent(path), root.querySelector('.title-info'), cast);
       root._onShow = function () { fillPlay(); if (curGroup) { episodes(list, curGroup, d); } };
       related.forEach(function (g) { var rr = h('div', { style: 'margin-top:50px' }); rr.appendChild(row({ title: g.name, style: 'wide', items: g.items })); root.appendChild(rr); });
-      document.title = d.title + ' – svengustav';
+      document.title = d.title + ' – sven play';
     });
   }
   function escapeHtml(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
@@ -1003,7 +1003,7 @@
       });
       if (!p.groups.length) { root.appendChild(h('p', { class: 'empty', text: 'Inget att titta på just nu.' })); }
       root.appendChild(tmdbNote());
-      document.title = p.name + ' – svengustav';
+      document.title = p.name + ' – sven play';
     });
   }
   function categoriesPage(root) {
@@ -1093,7 +1093,7 @@
         body.appendChild(h('div', { class: 'vod-more' }, [row({ title: 'Fler kategorier: ' + d.group.toLowerCase(), items: near }, { card: genreTile })]));
       }
       body.appendChild(tmdbNote());
-      document.title = d.title + ' – svengustav';
+      document.title = d.title + ' – sven play';
     });
   }
   function themePage(root, id) {
@@ -1103,7 +1103,7 @@
       root.appendChild(pageHead(d.title, d.count + ' program på SVT Play, bäst betyg först'));
       root.appendChild(grid(d.items, false));
       root.appendChild(tmdbNote());
-      document.title = d.title + ' – svengustav';
+      document.title = d.title + ' – sven play';
     });
   }
   function categoryPage(root, id) {
@@ -1121,7 +1121,7 @@
           root.appendChild(row(r));
         }
       });
-      document.title = d.title + ' – svengustav';
+      document.title = d.title + ' – sven play';
     });
   }
   function searchPage(root, q) {
@@ -1457,7 +1457,7 @@
       function draw() { list.slice(shown, shown + 120).forEach(function (t) { g.appendChild(card(t, { portrait: true }, list)); }); shown += 120; }
       apply();
       if (window.IntersectionObserver) { new IntersectionObserver(function (es) { if (es[0].isIntersecting && shown < list.length) { draw(); } }, { rootMargin: '800px' }).observe(more); }
-      document.title = d.title + ' – svengustav';
+      document.title = d.title + ' – sven play';
     });
   }
   function vodHero(root, d, btns) {
@@ -1479,7 +1479,7 @@
           .concat((d.genre || '').split(',').filter(function (g) { return g.trim(); }).map(function (g) { return h('span', { class: 'chip', text: g.trim() }); }))),
         d.plot ? h('p', { class: 'desc', text: d.plot, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } }) : null,
         btns])]));
-    document.title = d.title + ' – svengustav';
+    document.title = d.title + ' – sven play';
   }
   /* A title page's trailer (or SVT clip) plays muted behind its title after a moment. info: a function giving
      a promise of { video, start, youtube }. */
@@ -1940,7 +1940,7 @@
         if (window.console) { console.error(e); }
       };
       try { r.page(root, r.arg).catch(failed); } catch (e) { failed(e); }
-      document.title = 'svengustav';
+      document.title = 'sven play';
     } else if (c.node._onShow) { c.node._onShow(); }
     view.appendChild(c.node);
     curKey = r.key;

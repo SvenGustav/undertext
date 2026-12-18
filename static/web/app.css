@@ -1,4 +1,4 @@
-/* svengustav – web app (mouse, scroll, touch). Dark, image-led, Netflix/SVT Play style. */
+/* sven play – web app (mouse, scroll, touch). Dark, image-led, Netflix/SVT Play style. */
 :root {
   --bg: #0f1012;
   --bg2: #17191c;
@@ -7,7 +7,7 @@
   --text: #f4f5f6;
   --dim: #a9afb7;
   --faint: #737a83;
-  --accent: #22c322;           /* the green of the svengustav logo */
+  --accent: #22c322;           /* the green of the old logo */
   --accent-ink: #04210f;
   --pad: clamp(16px, 4vw, 64px);
   --gap: clamp(8px, .8vw, 14px);
@@ -45,12 +45,9 @@ img { display: block; }
   transition: background .3s ease, box-shadow .3s ease;
 }
 #top.solid { background: rgba(15,16,18,.97); box-shadow: 0 1px 0 var(--line); }
-.logo { display: flex; align-items: baseline; gap: .14em; white-space: nowrap; font-size: clamp(25px, 1.6vw, 34px); line-height: 1; }
-/* The svengustav logo: the word in white, a green play triangle the height of its small letters. */
-.logo-word { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
-  font-weight: 600; letter-spacing: -.025em; color: #fff; }
-.logo-play { width: .44em; height: .52em; fill: #22c322; flex: 0 0 auto; }
-.logo:hover .logo-play { fill: #2fe02f; }
+/* The sven play logo (static/web/brand/logo.png): "sven" in white and the green play mark. */
+.logo { display: block; flex: 0 0 auto; line-height: 0; }
+.logo img { display: block; height: clamp(50px, 3.4vw, 64px); width: auto; }
 #nav { display: flex; gap: clamp(12px, 2vw, 30px); }
 #nav a { color: var(--dim); font-size: clamp(16px, 1.05vw, 22px); font-weight: 500; padding: 8px 0; white-space: nowrap; border-bottom: 2px solid transparent; transition: color .15s; }
 #nav a:hover { color: #fff; }
@@ -69,6 +66,7 @@ img { display: block; }
   :root { --top-h: 102px; }
   #top { flex-wrap: wrap; align-content: center; column-gap: 14px; row-gap: 4px; padding-top: 8px;
          background: linear-gradient(180deg, rgba(0,0,0,.82), rgba(0,0,0,.45) 70%, rgba(0,0,0,0)); }
+  .logo img { height: 42px; }
   #searchForm { flex: 1; max-width: 300px; }
   #searchInput { width: 100%; height: 38px; }
   #nav { order: 3; width: 100%; gap: 22px; overflow-x: auto; scrollbar-width: none; }

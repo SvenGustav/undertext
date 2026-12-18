@@ -71,7 +71,7 @@ The bandy photos in `static/web/sport` come from Wikimedia Commons, made smaller
 
 Turn on Developer Mode on the TV, then install `undertext-lg-tv.ipk` from the
 [latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
-(**Apps → Install**). It shows up as **svengustav** and asks for the computer's address the first time.
+(**Apps → Install**). It shows up as **sven play** and asks for the computer's address the first time.
 Developer Mode has to be extended about every 1,000 hours, or the TV removes the app.
 
 The app is a small launcher that opens `http://<computer>:8000/lg/`, so updates to undertext reach the TV

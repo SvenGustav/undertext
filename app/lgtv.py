@@ -575,6 +575,6 @@ def lg_css():
 def lg_file(name: str):
     if name in ("compat.js", "remote.js", "tv.css"):
         return FileResponse(LG / name)
-    if "/" not in name and (WEB / name).is_file():  # app.js, icon.svg … from the web app
+    if "/" not in name and (WEB / name).is_file():  # app.js … from the web app
         return FileResponse(WEB / name)
     raise HTTPException(404)

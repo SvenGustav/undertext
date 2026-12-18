@@ -18,32 +18,27 @@ import gzip
 import io
 import json
 import socket
-import struct
 import tarfile
 import time
-import zlib
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "se.hemma.svengustav"
 VERSION = "1.0.0"
-TITLE = "svengustav"
-BG = (15, 16, 18)
-GREEN = (34, 195, 34)
+TITLE = "sven play"
+BRAND = ROOT / "static" / "web" / "brand"
 
 LAUNCHER = r"""<!DOCTYPE html>
 <html lang="sv">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=1920, user-scalable=no">
-<title>svengustav</title>
+<title>sven play</title>
 <style>
 html, body { margin: 0; height: 100%; background: #0f1012; color: #f4f5f6; font-family: "LG Smart UI", "Museo Sans", Helvetica, Arial, sans-serif; overflow: hidden; }
 #box { position: absolute; left: 0; right: 0; top: 34%; text-align: center; }
-.logo { font-size: 84px; font-weight: 600; letter-spacing: -2px; }
-.logo i { display: inline-block; width: 0; height: 0; margin-left: 10px; border-left: 34px solid #22c322;
-          border-top: 20px solid transparent; border-bottom: 20px solid transparent; }
+.logo { height: 200px; }
 #msg { font-size: 32px; line-height: 1.5; color: #a9afb7; margin: 34px auto 0; max-width: 1200px; min-height: 48px; }
 #edit { margin-top: 30px; }
 .btns { margin-top: 40px; }
@@ -56,7 +51,7 @@ input:focus { border-color: #fff; outline: none; }
 </head>
 <body>
 <div id="box">
-  <div class="logo">svengustav<i></i></div>
+  <img class="logo" src="logo.png" alt="sven play">
   <div id="msg">Ansluter till datorn…</div>
   <div id="edit" class="hidden"><input id="addr" type="text" autocomplete="off"></div>
   <div id="btns" class="btns hidden"><button id="retry">Försök igen</button><button id="change">Ändra adress</button></div>
@@ -83,7 +78,7 @@ input:focus { border-color: #fff; outline: none; }
     say('Ansluter till datorn (' + s.replace(/^https?:\/\//, '') + ')…');
     function fail() {
       if (done) { return; } done = true; clearTimeout(giveUp); im.onload = im.onerror = null;
-      say('Hittar inte svengustav på datorn (' + s.replace(/^https?:\/\//, '') + '). Är datorn på, och servern igång? Försöker igen var tionde sekund.');
+      say('Hittar inte sven play på datorn (' + s.replace(/^https?:\/\//, '') + '). Är datorn på, och servern igång? Försöker igen var tionde sekund.');
       buttons(true);
       timer = setTimeout(connect, 10000);
     }
@@ -141,64 +136,9 @@ def lan_server() -> str:
     return f"http://{ip}:8000"
 
 
-def png(w: int, h: int, pixel) -> bytes:
-    """A PNG from pixel(x, y) -> (r, g, b, a), with plain zlib (no imaging library needed)."""
-    rows = bytearray()
-    for y in range(h):
-        rows.append(0)
-        for x in range(w):
-            rows += bytes(pixel(x, y))
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
-
-
-def _in_triangle(px: float, py: float, a, b, c) -> bool:
-    def side(p1, p2):
-        return (px - p2[0]) * (p1[1] - p2[1]) - (p1[0] - p2[0]) * (py - p2[1])
-    d1, d2, d3 = side(a, b), side(b, c), side(c, a)
-    return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
-
-
 def icon(size: int) -> bytes:
-    """The web app's icon (static/web/icon.svg): a green play triangle on a black rounded square."""
-    k, r, ss = size / 64, size * 14 / 64, 4
-    tri = ((22 * k, 14 * k), (52 * k, 32 * k), (22 * k, 50 * k))
-
-    def inside_square(x, y):
-        cx = min(max(x, r), size - r)
-        cy = min(max(y, r), size - r)
-        return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
-
-    def pixel(x, y):
-        sq = gr = 0
-        for i in range(ss):
-            for j in range(ss):
-                px, py = x + (i + 0.5) / ss, y + (j + 0.5) / ss
-                if inside_square(px, py):
-                    sq += 1
-                    gr += _in_triangle(px, py, *tri)
-        n = ss * ss
-        if not sq:
-            return (0, 0, 0, 0)
-        g = gr / sq
-        return (round(GREEN[0] * g), round(GREEN[1] * g), round(GREEN[2] * g), round(255 * sq / n))
-
-    return png(size, size, pixel)
-
-
-def splash() -> bytes:
-    """Dark, with the green play triangle in the middle."""
-    tri = ((900, 470), (1030, 540), (900, 610))
-
-    def pixel(x, y):
-        if 890 <= x <= 1040 and 460 <= y <= 620:
-            hit = sum(_in_triangle(x + i / 2 + .25, y + j / 2 + .25, *tri) for i in range(2) for j in range(2)) / 4
-            return tuple(round(BG[c] + (GREEN[c] - BG[c]) * hit) for c in range(3)) + (255,)
-        return BG + (255,)
-
-    return png(1920, 1080, pixel)
+    """The app's icon (the green play mark on dark), made from the logo by hand: static/web/brand/icon-<size>.png."""
+    return (BRAND / f"icon-{size}.png").read_bytes()
 
 
 def tar_gz(files: dict[str, bytes], dirs: list[str]) -> bytes:
@@ -240,7 +180,8 @@ def build(server: str, dist: Path | None = None) -> Path:
         "index.html": LAUNCHER.replace("__SERVER__", server).encode("utf-8"),
         "icon.png": icon(80),
         "largeIcon.png": icon(130),
-        "splash.png": splash(),
+        "splash.png": (BRAND / "splash.png").read_bytes(),
+        "logo.png": (BRAND / "logo.png").read_bytes(),
     }
     base = f"./usr/palm/applications/{APP_ID}/"
     files = {base + k: v for k, v in app.items()}

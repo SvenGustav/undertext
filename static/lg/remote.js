@@ -318,7 +318,7 @@
         return;
       }
       exitArmed = Date.now();
-      toast('Tryck Tillbaka igen för att stänga svengustav');
+      toast('Tryck Tillbaka igen för att stänga sven play');
       return;
     }
     history.back();
