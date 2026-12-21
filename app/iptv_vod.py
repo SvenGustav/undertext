@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+import functools
+import gzip
 import json
 import logging
 import math
@@ -28,10 +30,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from . import net
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from . import catalog, config, iptv, trailers
+from . import catalog, config, iptv, kept, lock, quick, trailers
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("iptv.vod")
@@ -47,6 +50,7 @@ series: dict[str, dict] = {}   # series id -> series
 cats: dict[str, dict] = {}     # "m:Movies: Swedish" -> {"key", "name", "kind", "count"}
 by_tmdb: dict[tuple, str] = {} # ("m" or "s", TMDB id) -> film or series id, for "more like this"
 by_name: dict[tuple, str] = {} # ("m" or "s", name in lower case) -> TMDB id of the copies that have one ("" if they differ)
+id_year: dict[tuple, int] = {} # ("m" or "s", TMDB id) -> the year its copies give, to borrow an id only for the same film
 _info: dict[str, tuple[float, dict]] = {}  # film / series id -> (when, details from the account)
 
 
@@ -61,11 +65,21 @@ _TAG = re.compile(r"\s*[\(\[](?:SE|NO|DK|FI|SV|NOR|SWE|MULTI[- ]?SUB|4K|UHD)[\)\
 _EP = re.compile(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b")
 
 
+_LAND = re.compile(r"^\s*[A-Z]{2,3}\s*-\s+")
+_QUAL = re.compile(r"^\s*(?:4K|UHD|HD|FHD|NF|MULTI|NC)(?:-[A-Z0-9]{1,4})*\s*[:|]\s*")  # "4K-NC:Gremlins"
+# A name with nothing to take away: no mark of a prefix (: | -) anywhere, no space at its ends, and no year or tag
+# closing it. Most names are such once they have been cleaned and kept, and 300 000 of them are read at each start:
+# asking this one question of each, and not the seven below, takes five seconds off the start.
+_PLAIN = re.compile(r"[^\s:|\-][^:|\-]*[^\s:|\-)\]\d]")
+
+
 def clean(name: str) -> tuple[str, int | None]:
     """"SE:Trespasses (2025)" -> ("Trespasses", 2025)."""
+    if name and _PLAIN.fullmatch(name):
+        return name, None
     n = iptv.clean_name(name or "")
-    n = re.sub(r"^\s*[A-Z]{2,3}\s*-\s+", "", n)
-    n = re.sub(r"^\s*(?:4K|UHD|HD|FHD|NF|MULTI|NC)(?:-[A-Z0-9]{1,4})*\s*[:|]\s*", "", n)  # "4K-NC:Gremlins"
+    n = _LAND.sub("", n)
+    n = _QUAL.sub("", n)
     n = _TAG.sub("", n)
     m = _YEAR.search(n)
     year = int(m.group(1) or m.group(2)) if m else None
@@ -85,10 +99,54 @@ GENRE = {"Action": "Action", "Adventure": "Äventyr", "Comedy": "Komedi", "Crime
 SPECIAL = {"Julkalender (SE)": "Julkalendrar", "Nordic Kids (Multi-Audio)": "Nordiska barnserier"}
 
 
+_SAYS = {"LATINO": "Latinamerikansk", "AFRICA": "Afrikansk", "NOLLYWOOD": "Nigeriansk", "SOMALI": "Somalisk"}  # (a list's word over its code: "[LT] LATINO", "[AF] NOLLYWOOD")
+_SAME_AGAIN = re.compile(r"(?i)\b(?:polish|romanian|iranian|china|chinese|philippine|hebrew|turkish|greek|german|french|spanish|italian|"
+                         r"arabic|indian|korean|japanese|dutch|english|swedish|danish|norwegian|finnish|latino|africa|somali|astro)\b")
+_NEW = re.compile(r"(?i)^(?:new releases?|nieuw|nuevos lanzamientos|novos lançamentos|recement ajouter|νεες ταινιες|new)$")
+
+
+def _coded(cat_name: str):
+    """(code, the rest) of a category a list marks with its country or language: "[NL] FILMS", "|EN| ACTION",
+    "Movies: NL - Films" (the code as _CODES knows it), else None."""
+    m = (re.match(r"\s*[\[|(]\s*([A-Za-z-]{2,10})\s*[\]|)]\s*(.*)$", cat_name)
+         or re.match(r"(?:Movies|Series)\s*:\s*([A-Z]{2})\s+-\s+(.*)$", cat_name))
+    if not m:
+        return None
+    code, rest = m.group(1).upper().replace("-", ""), m.group(2)
+    said = next((w for w in _SAYS if re.search(rf"(?i)\b{w}\b", rest)), None)
+    return (said, rest) if said else (code, rest) if code in _CODES or code.startswith("MULTI") else None
+
+
+def _adj_of(code: str) -> str:
+    return _SAYS.get(code) or _CODES.get(code) or code
+
+
 def label(cat_name: str, kind: str) -> str:
-    """"Movies: Swedish" -> "Svenska filmer", "Series: Nordic HBO" -> "Nordiska serier: HBO"."""
+    """"Movies: Swedish" -> "Svenska filmer", "Series: Nordic HBO" -> "Nordiska serier: HBO", "[NL] FILMS" ->
+    "Nederländska filmer", "[IT] DRAMMA" -> "Italienska filmer: Dramma"."""
     noun = "filmer" if kind == "m" else "serier"
+    coded = _coded(cat_name)
+    if coded:
+        code, rest = coded
+        more = re.sub(r"(?i)\b(?:films?|filmer|filme|filmes|filmet|filmovi|movies?|cinema|peliculas|películas|series|serier|serie|tv shows?)\b", " ", rest)
+        more = re.sub(r"\s{2,}", " ", _SAME_AGAIN.sub(" ", more)).strip(" -:/|")
+        if code.startswith("MULTI"):
+            head = f"{noun.capitalize()} på flera språk"
+        else:
+            adj = _adj_of(code)
+            adj = adj if adj.endswith("a") else adj + "a"
+            if more[:4].casefold() == adj[:4].casefold():
+                more = ""  # ("[MT] MALTA MOVIES": the country once is enough)
+            if re.fullmatch(r"(?i)kids?|kinder|barn|enfants", more):
+                return f"{adj} barn{noun}"
+            head = f"{adj} {noun}"
+        if re.fullmatch(r"(?i)sub|subs|subbed|vostfr", more):
+            return f"{head}, textade"
+        if _NEW.match(more):
+            return f"Nya {head[0].lower()}{head[1:]}"
+        return head + (f": {more.title() if more.isupper() else more}" if more else "")
     rest = re.sub(r"^(Movies|Series)\s*:\s*", "", cat_name).strip()
+    rest = re.sub(r"\s*\[Multi[- ]?Sub\]", " (flera textspråk)", rest, flags=re.I)
     if rest in SPECIAL:
         return SPECIAL[rest]
     words = rest.split()
@@ -96,9 +154,14 @@ def label(cat_name: str, kind: str) -> str:
         adj, more = ADJ[words[0]], " ".join(words[1:])
         if more.lower() == "kids":
             return f"{adj} barn{noun}"
-        return f"{adj} {noun}" + (f": {more}" if more else "")
+        return f"{adj} {noun}" + ((f" {more}" if more.startswith("(") else f": {more}") if more else "")
+    if rest == "Kids":
+        return f"Barn{noun}"
     if rest in GENRE:
         return f"{GENRE[rest]} – {noun}"
+    if rest.split() and rest.split()[0] in _OTHER_WORDS:  # ("Movies: Kids", "Movies: Bollywood", "Movies: Ex-Yu")
+        w = _OTHER_WORDS[rest.split()[0]]
+        return "Barnfilmer" if w == "Barnfilm" else f"{w}a {noun}"
     return f"{rest} – {noun}"
 
 
@@ -106,8 +169,12 @@ def label(cat_name: str, kind: str) -> str:
 
 def _api(src: dict, action: str, timeout: float = 180, **kw):
     base = iptv._xtream_base(src)
-    r = iptv._get(f"{base}/player_api.php", params={"username": src["username"], "password": src["password"],
-                                                     "action": action, **kw}, timeout=timeout)
+    try:
+        r = iptv._get(f"{base}/player_api.php", params={"username": src["username"], "password": src["password"],
+                                                         "action": action, **kw}, timeout=timeout)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        iptv.note_list(src["id"], "catalogue", False, hard=True)  # no connection at all, twice: iptv.down (a stream answering ends it)
+        raise
     return r.json()
 
 
@@ -141,10 +208,8 @@ def refresh(src: dict) -> None:
                    "a": int(v.get("last_modified") or 0), "r": _num(v.get("rating")),
                    "p": (v.get("plot") or "")[:400], "g": v.get("genre") or ""})
     data = {"movies": ms, "series": ss}
-    tmp = _file(src["id"]).with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(_file(src["id"]))
     _load(src["id"], data)
+    _save_cleaned(src["id"], data)  # (with its names as _load left them, so the next start needn't clean them)
     log.info("%s: %d films, %d series (%.0f s)", src.get("name"), len(ms), len(ss), time.time() - t)
 
 
@@ -160,14 +225,69 @@ def _year(s) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _load(sid: str, data: dict) -> None:
+# A list that names its categories "[SW] SWEDISH MOVIES" gets the Nordic ones as "Movies: Swedish": they are
+# then the same rows another list fills ("Svenska filmer"), each title once.
+_CAT_FORM = re.compile(r"^\s*\[([A-Z]{2,3})\]\s*(.*?)\s*$")
+_CAT_CODE = {"SW": "Swedish", "SE": "Swedish", "SC": "Nordic", "DK": "Danish", "NO": "Norwegian", "FI": "Finnish"}
+_CAT_DROP = {"MOVIES", "MOVIE", "FILMS", "FILM", "SERIES", "SERIE", "SWEDISH", "SWEED", "NORDIC", "DANISH", "NORWEGIAN", "FINNISH"}
+
+
+def tidy_cat(name: str, kind: str) -> str:
+    """"[SW] SWEDISH MOVIES" -> "Movies: Swedish", "[SW] NETFLIX" (series) -> "Series: Swedish Netflix"."""
+    m = _CAT_FORM.match(name or "")
+    if not m or m.group(1) not in _CAT_CODE:
+        return name
+    rest = [w.capitalize() if w.isupper() else w for w in m.group(2).split() if w.upper() not in _CAT_DROP]
+    return f"{'Movies' if kind == 'm' else 'Series'}: {_CAT_CODE[m.group(1)]}" + (" " + " ".join(rest) if rest else "")
+
+
+def _clean_mark() -> str:
+    """Which clean-up a file's names went through: this one, as long as its patterns are these."""
+    import hashlib
+    pats = (_YEAR, _TAG, _LAND, _QUAL, _PLAIN, iptv._PREFIX)
+    return hashlib.md5("|".join(p.pattern + str(p.flags) for p in pats).encode()).hexdigest()[:10]
+
+
+_saving = threading.Lock()
+
+
+def _save_cleaned(sid: str, data: dict) -> None:
+    """Write a list's file with its names as they are after the clean-up, and say so in it (see _load)."""
+    try:
+        # only what the file holds: not where it is from, nor what the lock hides. (No lock held: 300 000 entries
+        # take half a second, nothing adds to an entry once it is loaded, and every page would wait meanwhile.)
+        out = {part: [{k: v for k, v in m.items() if k not in ("src", "x18")} for m in data.get(part, [])]
+               for part in ("movies", "series")}
+        out["clean"] = _clean_mark()
+        with _saving:
+            tmp = _file(sid).with_suffix(".tmp")
+            tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(_file(sid))
+    except Exception as e:  # (the file stays as it was: its names are cleaned again at the next start)
+        log.info("%s: not kept with its names cleaned (%s)", _file(sid).name, type(e).__name__)
+
+
+def _load(sid: str, data: dict) -> bool:
+    """Whether the names came cleaned already. A file written by _save_cleaned holds them as the clean-up left
+    them: the 300 000 of them aren't put through it again at each start (a third of the eight seconds the film
+    lists take)."""
+    cleaned = data.get("clean") == _clean_mark()
     with _lock:
         for d in (movies, series):
             for k in [k for k, v in d.items() if v["src"] == sid]:
                 del d[k]
-        for m in data.get("movies", []) + data.get("series", []):
-            n, y = clean(m["n"])  # names kept from an older version of the clean-up
-            m["n"], m["y"] = n, m.get("y") or y
+        for kind, part in (("m", "movies"), ("s", "series")):
+            tidy: dict[str, tuple[str, bool]] = {}  # a category as the list names it -> (tidied, for adults): a few hundred, asked of each title
+            marked = _adult["movie" if kind == "m" else "tv"]
+            for m in data.get(part, []):
+                n, y = (m["n"], None) if cleaned else clean(m["n"])  # (names kept from an older version of the clean-up)
+                c = tidy.get(m["c"])
+                if c is None:
+                    c = tidy_cat(m["c"], kind)
+                    c = tidy[m["c"]] = (c, lock.adult_group(c))
+                m["n"], m["y"], m["c"] = n, m.get("y") or y, c[0]
+                # a category for adults, or a title TMDB lists as for adults: behind the parental lock
+                m["x18"] = c[1] or str(m.get("t") or "-") in marked
         for m in data.get("movies", []):
             m["src"] = sid
             movies[f"vod-{sid}-m{m['s']}"] = m
@@ -177,25 +297,187 @@ def _load(sid: str, data: dict) -> None:
         cats.clear()
         by_tmdb.clear()
         by_name.clear()
+        id_year.clear()
         for kind, d in (("m", movies), ("s", series)):
             for k, v in d.items():
-                if v.get("t") and v["t"].isdigit() and int(v["t"]):  # (0: none)
+                if v.get("t") and v["t"].isdigit() and int(v["t"]) and not v["x18"]:  # (0: none)
                     by_tmdb.setdefault((kind, int(v["t"])), k)
-                    name = (kind, v["n"].casefold())
-                    by_name[name] = v["t"] if by_name.get(name, v["t"]) == v["t"] else ""  # "": the name is two titles
+                    if v["y"]:
+                        id_year.setdefault((kind, int(v["t"])), v["y"])
+                    for name in ((kind, v["n"].casefold()), (kind, "~" + _core(v["n"]))):
+                        by_name[name] = v["t"] if by_name.get(name, v["t"]) == v["t"] else ""  # "": the name is two titles
         for kind, d in (("m", movies), ("s", series)):
             for v in d.values():
                 k = f"{kind}:{v['c']}"
                 c = cats.get(k)
                 if not c:
-                    c = cats[k] = {"key": k, "name": v["c"], "kind": kind, "label": label(v["c"], kind), "count": 0}
+                    c = cats[k] = {"key": k, "name": v["c"], "kind": kind, "label": label(v["c"], kind), "count": 0, "x18": lock.adult_group(v["c"])}
                 c["count"] += 1
+        _gen[0] += 1
+    return cleaned
+
+
+# ---------------------------------------------------------------- what TMDB lists as for adults
+# A list puts most of its adult titles in a category that says so, but not all. TMDB publishes, each morning, the
+# numbers of every film and series it marks as for adults (one file each, a few MB; nothing is sent to get them).
+# They are fetched once a week and kept; a title of the lists with such a number is behind the parental lock.
+
+_ADULT = {"movie": ("adult_movie_ids", config.DATA_DIR / "iptv" / "tmdb_adult_movie.json.gz"),
+          "tv": ("adult_tv_series_ids", config.DATA_DIR / "iptv" / "tmdb_adult_tv.json.gz")}
+_adult: dict[str, set] = {"movie": set(), "tv": set()}
+
+
+def _adult_load() -> None:
+    for kind, (_, f) in _ADULT.items():
+        try:
+            with gzip.open(f, "rb") as z:
+                _adult[kind] = {m.decode("ascii") for m in re.findall(rb'"id":\s*(\d+)', z.read())}
+        except Exception:  # (a damaged file, zlib's own error too: fetched again, and never a reason not to start)
+            pass
+
+
+def _adult_fetch() -> bool:
+    """Whether a newer list was fetched (the ones kept are a week old, or missing)."""
+    got = False
+    for kind, (name, f) in _ADULT.items():
+        if f.exists() and time.time() - f.stat().st_mtime < 7 * 86400:
+            continue
+        for back in (0, 1, 2):  # (today's is made in the morning)
+            day = time.strftime("%m_%d_%Y", time.gmtime(time.time() - back * 86400))
+            try:
+                r = net.get(f"https://files.tmdb.org/p/exports/{name}_{day}.json.gz", timeout=60, follow_redirects=True)
+                r.raise_for_status()
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_suffix(".tmp")
+                tmp.write_bytes(r.content)
+                tmp.replace(f)
+                got = True
+                break
+            except (httpx.HTTPError, OSError) as e:
+                log.info("TMDB's list of adult titles (%s, %s): %s", kind, day, type(e).__name__)
+    return got
+
+
+def _adult_mark() -> int:
+    n = 0
+    with _lock:
+        for kind, d in (("movie", movies), ("tv", series)):
+            ids = _adult[kind]
+            for v in d.values() if ids else ():
+                if not v.get("x18") and str(v.get("t") or "-") in ids:
+                    v["x18"] = True
+                    n += 1
+        if n:
+            _gen[0] += 1
+    return n
+
+
+def _adult_keep_up() -> None:
+    while True:
+        try:
+            if tmdb.enabled and _adult_fetch():
+                _adult_load()
+                n = _adult_mark()
+                if n:
+                    quick.forget()
+                log.info("TMDB's list of titles for adults read: %d films, %d series; %d more of the lists' titles are behind the lock",
+                         len(_adult["movie"]), len(_adult["tv"]), n)
+        except Exception:
+            log.exception("TMDB's list of adult titles")
+        time.sleep(86400)
+
+
+_gen = [0]  # how many times a list's films and series were read: what is kept ready is made from one reading
+
+
+def _ver() -> tuple:
+    """What the rows are made from: the lists as read, their order, what is chosen, the titles found by name."""
+    return (_gen[0], tuple(s["id"] for s in iptv.sources), json.dumps(iptv.prefs.get("vod")), len(_found) // 50,
+            (lock.age_limit(), len(_ages) // 200) if lock.age_limit() and not lock.is_open() else 0)
+
+
+def _stamp() -> tuple:
+    """Which reading of the lists the catalogue is."""
+    return (_gen[0], id(movies), id(series), len(movies), len(series))
+
+
+def _other_catalogue(stamp) -> bool:
+    """Not the same catalogue read again (a list's twelve-hourly reading) but another one altogether."""
+    return not isinstance(stamp, tuple) or stamp[1:3] != _stamp()[1:3]
+
+
+_names = {"gen": -1, "rows": [], "index": None}
+
+
+def _names_make() -> None:
+    with _lock:
+        gen = _stamp()
+        rows = [("m", k, v) for k, v in movies.items()] + [("s", k, v) for k, v in series.items()]
+    rows.sort(key=lambda r: -(r[2]["a"] or 0))  # the newest first: a search for one letter is then the newest of them
+    lines = [quick.fold(v["n"]) for _, _, v in rows]
+    index = quick.Index(lines)
+    _names.update(gen=gen, rows=rows, index=index, lines=lines, making=False)
+
+
+def _name_index() -> tuple[quick.Index, list]:
+    """Every film's and series' name, folded, to search in. Made for each reading of the lists; while a new
+    reading's is being made, the one before answers."""
+    if _names["gen"] != _stamp():
+        if _names["index"] is None or _other_catalogue(_names["gen"]):
+            _names_make()
+        elif not _names.get("making"):
+            _names["making"] = True
+            quick.later(_names_make)
+    return _names["index"], _names["rows"]
+
+
+_by_choice: dict = {}  # the chosen categories -> (the name index it was made from, those names with the chosen first, their rows)
+
+
+def _chosen_first_make(index: quick.Index, chosen: frozenset) -> None:
+    rows, lines = _names["rows"], _names["lines"]
+    if _names["index"] is not index:
+        _by_choice.pop(chosen, None)
+        return  # (the lists were read again meanwhile)
+    order = sorted(range(len(rows)), key=lambda i: rows[i][2]["c"] not in chosen)  # (each part stays newest first)
+    made = (index, quick.Index([lines[i] for i in order]), order)
+    for k in [k for k, v in list(_by_choice.items()) if v and v[0] is not index] + list(_by_choice)[:max(0, len(_by_choice) - 4)]:
+        _by_choice.pop(k, None)
+    _by_choice[chosen] = made
+
+
+def _chosen_first(index: quick.Index, chosen: frozenset):
+    """The names with the chosen categories' first, so a search can stop at the first sixty that fit instead of
+    finding all 20,000 with "a" and "b" in them and sorting those (0.09 s). None while it is being made (0.2 s,
+    behind): the search then does it the long way."""
+    hit = _by_choice.get(chosen, 0)
+    if hit == 0 or (hit and hit[0] is not index):
+        _by_choice[chosen] = hit = None
+        quick.later(lambda: _chosen_first_make(index, chosen))
+    return hit
+
+
+def _ready_ahead() -> None:
+    """After a start: what the first search, film page, start page and A–Ö would wait for."""
+    try:
+        _chosen_first(_name_index()[0], frozenset(k.split(":", 1)[1] for k in chosen_cats(shown=True)))
+        _copies_make()
+        quick.prime(("rows", 30, False), _ver(), lambda: api_rows(30))
+        quick.prime(("ao", False), _ver(), api_ao)
+    except Exception:
+        log.exception("could not make the lists ready ahead")
 
 
 def start() -> None:
     iptv.after_refresh.append(refresh)
     iptv.after_refresh.append(lambda src: fill_posters_later())
     _posters_load()
+    _found_load()
+    _ages_load()
+    _adult_load()  # (before the lists are read: they are marked as they are)
+    threading.Thread(target=_adult_keep_up, daemon=True, name="vod-adult").start()
+    lock.age_changed.append(lambda: threading.Thread(target=fill_ages, daemon=True, name="vod-ages").start())
+    lock.age_changed.append(_age_changed)
     try:  # what reading each film found (start() of a film relies on it)
         _probe_cache.update(json.loads(PROBES_FILE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -210,7 +492,9 @@ def start() -> None:
         f = _file(s["id"])
         if f.exists():
             try:
-                _load(s["id"], json.loads(f.read_text(encoding="utf-8")))
+                data = json.loads(f.read_text(encoding="utf-8"))
+                if not _load(s["id"], data):  # written before files said so: this once, behind the start
+                    threading.Thread(target=_save_cleaned, args=(s["id"], data), daemon=True, name="vod-save").start()
             except Exception as e:
                 log.warning("%s: %s", f.name, e)
         elif s.get("kind") == "xtream":  # added before films and series were read
@@ -218,6 +502,7 @@ def start() -> None:
     threading.Thread(target=_upkeep, daemon=True, name="vod-upkeep").start()
     _shelf_start()
     fill_posters_later()
+    _pool.submit(_ready_ahead)
 
 
 def _safe_refresh(src: dict) -> None:
@@ -228,12 +513,149 @@ def _safe_refresh(src: dict) -> None:
 
 
 def all_cats() -> list[dict]:
-    return sorted(cats.values(), key=lambda c: (c["kind"], c["name"]))
+    """The categories there are to choose from (those for adults only for a device that entered the code)."""
+    return sorted((c for c in cats.values() if not lock.hidden(c["x18"])), key=lambda c: (c["kind"], c["name"]))
 
 
-def chosen_cats() -> list[str]:
+def chosen_cats(shown: bool = False) -> list[str]:
+    """The chosen categories. One for adults is among them only where rows are drawn for a device that entered
+    the code (shown): never in what runs by itself or is kept for everyone (the banner, Kategorier, posters)."""
     v = iptv.prefs.get("vod")
-    return [k for k in (DEFAULT_CATS if v is None else v) if k in cats or v is not None]
+    return [k for k in (DEFAULT_CATS if v is None else v)
+            if (k in cats or v is not None) and (not lock.adult_group(k) or (shown and lock.is_open()))]
+
+
+def _x18(key: str) -> bool:
+    """Whether a film, series or episode is in a category for adults."""
+    m = VID_RE.match(key or "")
+    with _lock:
+        v = (movies.get(key) if m.group(2) else series.get(f"ser-{m.group(1)}-{m.group(4)}")) if m else series.get(key)
+    return bool(v and v.get("x18"))
+
+
+def _guard(request: Request) -> None:
+    """What is for adults, or for older viewers than the age limit, isn't there for a device that hasn't entered
+    the code: not its page, not its video. (/iptv/raw/ is the PC's own ffmpeg reading a film, and answers no
+    other machine.)"""
+    if lock.is_open() or request.url.path.startswith("/iptv/raw/"):
+        return
+    for name in ("vid", "serid", "key"):
+        key = request.path_params.get(name) or ""
+        if _x18(key) or (lock.age_limit() and _too_old(key)):
+            raise HTTPException(404, "No such title.")
+
+
+# ---------------------------------------------------------------- age ratings
+# With an age limit chosen (the parental lock), a locked device is not shown a film or series rated for older
+# viewers. The rating is TMDB's: Sweden's where it has one, else a neighbour's, else Germany's, Britain's or
+# the USA's, as an age in years. Fetched in the background once a limit is chosen (only TMDB ids are sent),
+# kept in data/iptv/ages.json. A title whose rating isn't known is shown.
+AGES_FILE = config.DATA_DIR / "iptv" / "ages.json"
+_ages: dict[str, list] = {}          # "movie:123" / "tv:123" -> [when asked, age in years or None]
+_ages_lock = threading.Lock()
+_AGE_WORDS = {"btl": 0, "barntillåten": 0, "a": 0, "al": 0, "s": 0, "t": 0, "u": 0, "g": 0, "tv-y": 0, "tv-g": 0, "f": 0,
+              "pg": 8, "tv-pg": 8, "tv-y7": 7, "pg-13": 13, "tv-14": 14, "r": 17, "tv-ma": 17, "nc-17": 18, "r18": 18, "x": 18}
+_AGE_FROM = ("SE", "NO", "DK", "FI", "DE", "GB", "US")
+
+
+def _age_in_years(mark: str) -> int | None:
+    m = (mark or "").strip().lower()
+    if m in _AGE_WORDS:
+        return _AGE_WORDS[m]
+    d = re.search(r"\d{1,2}", m)
+    return int(d.group(0)) if d else None
+
+
+def _age_from(kind: str, d: dict) -> int | None:
+    """The age in years from TMDB's answer (a film's release_dates, a series' content_ratings)."""
+    by = {}
+    for r in d.get("results") or []:
+        marks = [x.get("certification") for x in r.get("release_dates") or []] if kind == "movie" else [r.get("rating")]
+        age = next((a for a in (_age_in_years(x) for x in marks if x) if a is not None), None)
+        if age is not None:
+            by.setdefault(r.get("iso_3166_1"), age)
+    return next((by[c] for c in _AGE_FROM if c in by), None)
+
+
+def age_of(kind: str, v: dict) -> int | None:
+    t = tmdb_id(kind, v)
+    hit = _ages.get(f"{'movie' if kind == 'm' else 'tv'}:{int(t)}") if t else None
+    return hit[1] if hit else None
+
+
+def _too_old(key: str) -> bool:
+    """Whether a film, series or episode is rated for older viewers than a locked device is shown."""
+    m = VID_RE.match(key or "")
+    with _lock:
+        v = (movies.get(key) if m.group(2) else series.get(f"ser-{m.group(1)}-{m.group(4)}")) if m else series.get(key)
+    return bool(v) and lock.too_old(age_of("m" if m and m.group(2) else "s", v))
+
+
+def _ages_load() -> None:
+    try:
+        _ages.update(json.loads(AGES_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+
+
+def _ages_save() -> None:
+    try:
+        with _ages_lock:
+            tmp = AGES_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_ages), encoding="utf-8")
+            tmp.replace(AGES_FILE)
+    except OSError as e:
+        log.info("age ratings: could not save: %s", e)
+
+
+_ages_busy = threading.Lock()
+
+
+def fill_ages() -> None:
+    """In the background, unhurried: the age rating of every title in the chosen and the Nordic categories
+    (and the titles found by a search are few). Nothing while no age limit is chosen."""
+    if not lock.age_limit() or not tmdb.enabled or not _ages_busy.acquire(blocking=False):
+        return
+    try:
+        keys = list(chosen_cats()) + [k for k in cats if re.search(r"Swedish|Nordic|Norw|Danish|Julkalender", k) and k not in chosen_cats()]
+        n = 0
+        for ck in keys:
+            kind, name = ck.split(":", 1)
+            with _lock:
+                todo = sorted((v for v in (movies if kind == "m" else series).values() if v["c"] == name and not v.get("x18")), key=lambda v: -(v["a"] or 0))
+            for v in todo:  # (newest first: what the rows show first)
+                t = tmdb_id(kind, v)
+                k = f"{'movie' if kind == 'm' else 'tv'}:{int(t)}" if t else ""
+                if not k or (k in _ages and time.time() - _ages[k][0] < 180 * 86400):
+                    continue
+                if _stop.wait(0.3) or not lock.age_limit():
+                    return
+                try:
+                    d = tmdb.get(f"/movie/{int(t)}/release_dates") if kind == "m" else tmdb.get(f"/tv/{int(t)}/content_ratings")
+                except TmdbError as e:
+                    log.info("age ratings: %s", e)
+                    return
+                _ages[k] = [int(time.time()), _age_from("movie" if kind == "m" else "tv", d or {})]
+                n += 1
+                if n % 100 == 0:
+                    _ages_save()
+        if n:
+            _ages_save()
+            log.info("age ratings: %d titles asked, %d of all %d have one", n, sum(1 for a in _ages.values() if a[1] is not None), len(_ages))
+    except Exception:
+        log.exception("age ratings: background fill failed")
+    finally:
+        _ages_busy.release()
+
+
+def name_of(key: str) -> str:
+    """A film's name, or "series – episode" as far as it is known, for telling what plays on another screen."""
+    m = VID_RE.match(key or "")
+    if not m:
+        return ""
+    with _lock:
+        v = movies.get(key) if m.group(2) else series.get(f"ser-{m.group(1)}-{m.group(4)}")
+    return v["n"] if v else ""
 
 
 # ---------------------------------------------------------------- cards and pages
@@ -268,25 +690,199 @@ def _poster(key: str, v: dict) -> tuple[str, str]:
 
 def tmdb_id(kind: str, v: dict) -> str:
     """The title's TMDB id: its own, else that of another copy in the list with the same name (a category's copy
-    can come without one), when the name is only ever that one title."""
-    return v["t"] if v["t"].isdigit() and int(v["t"]) else by_name.get((kind, v["n"].casefold())) or ""
+    can come without one), when the name is only ever that one title, else the one found by its title (find_id)."""
+    if v["t"].isdigit() and int(v["t"]):
+        return v["t"]
+    y = v.get("y")
+    for tid in (by_name.get((kind, v["n"].casefold())), (_found.get(_found_key(kind, v["n"], y)) or (0, ""))[1],
+                by_name.get((kind, "~" + _core(v["n"]))), _found_core(kind, v["n"], y)):
+        if tid and not (y and abs(id_year.get((kind, int(tid)), y) - y) > 1):  # ("Mortal Kombat" 1995 isn't the one of 2021)
+            return tid
+    return ""
+
+
+_TAIL = re.compile(r"(?:\s+(?:4k|uhd|fhd|hdr|hd|multi|multisub|sub|subs|dub|dubbed|extended|remastered))+$")
+# A language a copy is dubbed into, after its title: "Breaking Bad (ES)" is Breaking Bad. (A country's own version,
+# "The Office (US)" and "(UK)", is another show: those codes stay.)
+_DUBBED = re.compile(r"\s*[\(\[{](?:es|fr|ar|de|it|pt|br|tr|nl|pl|se|sv|no|dk|fi|gr|ru|al|alb|bg|ro|hu|lat|exyu|ku|ir|hi|cz|hr|rs|vf|vostfr)[\)\]}]\s*$", re.I)
+
+
+def shown(name: str) -> str:
+    """A list's name as it is shown: without the tags the version row says instead ("About A Boy  (SUB)" ->
+    "About A Boy"), and with spaces in a name that has dots for them ("Olafs_Frozen_Adventure_Multi_2017")."""
+    n = name or ""
+    if " " not in n.strip() and re.search(r"[._]", n):
+        n = re.sub(r"[._]+", " ", n).strip()
+        n = re.sub(r"(?i)(?:\s+(?:4k|uhd|fhd|hdr|hd|multi|sub|dub|(?:19|20)\d\d))+$", "", n)
+    n = _DUBBED.sub("", n)  # (the version row says the language)
+    n = re.sub(r"\s*[\[{](?:[^\]}]*?(?:cam|ts|hd|4k|1080|720|multi|sub|dub|vost|vf|vo)[^\]}]*)(?:[\]}]|$)", " ", n, flags=re.I)  # ("[HDCAM]", "{4K]")
+    n = re.sub(r"\s{2,}", " ", _JUNK.sub(" ", n)).strip(" -:[")
+    n = re.sub(r"\s+-\s+(?:19|20)\d\d$", "", n)  # ("Dune: Part Three - 2026": the year is shown beside it)
+    return n or name
+
+
+@functools.lru_cache(maxsize=400_000)
+def _core(name: str) -> str:
+    """A title without what a list adds to it, to know two copies are the same film: "About A Boy  (SUB)",
+    "About a Boy" -> "about a boy"; "Olafs_Frozen_Adventure_Multi_2017", "Olaf's Frozen Adventure" -> "olafs frozen
+    adventure"; "The Matrix Revolutions 4K" -> "the matrix revolutions". (A year at the end is the title's own,
+    "Blade Runner 2049", but in a name without spaces: "Titanic.En.Couleur.2024".)"""
+    n = shown(name)  # (its tags, a dubbed language, dots for spaces, "- 2026" in a name that has its year apart)
+    n = re.sub(r"['’`´]", "", n).casefold()
+    n = re.sub(r"[\W_]+", " ", n).strip()
+    return _TAIL.sub("", n).strip() or n
+
+
+_fcore: dict = {"n": -1, "by": {}}
+
+
+def _found_core(kind: str, name: str, year) -> str:
+    """The id found by title for another copy with the same title (without its tags), of the same year or of none:
+    found when one copy's page was opened, it counts for the copies that look the same."""
+    if _fcore["n"] != len(_found):
+        by: dict = {}
+        for key, hit in list(_found.items()):
+            if hit and len(hit) > 1 and hit[1]:
+                k, _, rest = key.partition("|")
+                n, _, y = rest.rpartition("|")
+                by.setdefault((k, _core(n)), set()).add((y, str(hit[1])))
+        _fcore.update(n=len(_found), by=by)
+    y = str(year or "")
+    ids = {t for yy, t in _fcore["by"].get((kind, _core(name)), ()) if not y or not yy or yy == y}
+    return ids.pop() if len(ids) == 1 else ""
+
+
+def remember_id(kind: str, v: dict, tid: str, key: str = "") -> None:
+    """An id found for a copy the list gives none for (its page asked the list or TMDB): kept, so the copy is
+    the same film as its others in search and rows, and not only on its own page. (With its key it joins its
+    others at once: all the copies are grouped again only every ten minutes or so.)"""
+    tid = str(tid or "")
+    if not tid.isdigit() or not int(tid) or (v["t"].isdigit() and int(v["t"])) or tmdb_id(kind, v) == tid:
+        return
+    with _found_lock:
+        _found[_found_key(kind, v["n"], v.get("y"))] = [int(time.time()), str(tid)]
+    if key:  # (it joins its film's copies now: grouping them all again takes seconds, and waits for a new reading)
+        group = _same["by"].get((kind, "t", int(tid)))
+        other = by_tmdb.get((kind, int(tid)))
+        if group is None and other and other != key:
+            _same["by"][(kind, "t", int(tid))] = [other, key]
+        elif group is not None and key not in group:
+            group.append(key)
+    quick.later(_found_save)
+
+
+# ---------------------------------------------------------------- titles a list gives no TMDB number
+
+FOUND_FILE = config.DATA_DIR / "iptv" / "found.json"
+_found: dict[str, list] = {}   # "m|i rymden finns inga känslor|" -> [when asked, TMDB id or ""]
+_found_lock = threading.Lock()
+_LANG_OF = (("Swedish", {"sv"}), ("Danish", {"da"}), ("Norw", {"no", "nb", "nn"}), ("Finnish", {"fi"}), ("Nordic", {"sv", "da", "no", "nb", "fi", "is"}),
+            ("Julkalender", {"sv"}))
+
+
+def _found_key(kind: str, name: str, year) -> str:
+    return f"{kind}|{name.casefold()}|{year or ''}"
+
+
+def _found_load() -> None:
+    try:
+        _found.update(json.loads(FOUND_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+
+
+def _found_save() -> None:
+    try:
+        with _found_lock:  # (one save at a time: a page and the background can both have found something)
+            tmp = FOUND_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_found), encoding="utf-8")
+            tmp.replace(FOUND_FILE)
+    except OSError as e:
+        log.info("found ids: could not save: %s", e)
+
+
+def _plain_title(s: str) -> str:
+    return re.sub(r"[\W_]+", " ", (s or "").casefold()).strip()
+
+
+def find_id(kind: str, name: str, year, cat: str = "", save: bool = True) -> str:
+    """The TMDB id of a title its list gives none for, asked for by title (only the title is sent) and kept:
+    found for good, not found for a month. Only a title TMDB has under exactly this name counts; of several,
+    the one of that year, else the one in the category's language, else the best known."""
+    key = _found_key(kind, name, year)
+    hit = _found.get(key)
+    if hit and (hit[1] or time.time() - hit[0] < 30 * 86400):
+        return hit[1]
+    if not tmdb.enabled or not re.search(r"[A-Za-zÅÄÖåäöÆØæø]{2}", name):
+        return ""
+    names = [name]
+    bare = re.sub(r"\s{2,}", " ", _JUNK.sub(" ", name)).strip(" -:")
+    if bare and bare not in names:
+        names.append(bare)
+    langs = next((l for word, l in _LANG_OF if word in cat), set())
+    tid = ""
+    try:
+        for n in names:
+            res = tmdb.search("movie" if kind == "m" else "tv", n)
+            same = [r for r in res if _plain_title(n) in (_plain_title(r.get("title") or r.get("name")), _plain_title(r.get("original_title") or r.get("original_name")))]
+            if year:
+                same = [r for r in same if abs((_year(r.get("release_date") or r.get("first_air_date")) or year) - year) <= 1]
+            pick = [r for r in same if r.get("original_language") in langs] or same
+            if pick:
+                tid = str(pick[0]["id"])
+                break
+    except TmdbError as e:
+        log.info("find id %s: %s", name, e)
+        return ""  # (asked again next time)
+    with _found_lock:
+        _found[key] = [int(time.time()), tid]
+    if save:
+        _found_save()
+    return tid
+
+
+_FOR_KIDS = {16, 10751, 10762}  # TMDB's genres: animation, family, kids
+# ...and many a children's film TMDB calls neither ("Scooby-Doo": mystery, adventure, comedy; a Disney Channel film:
+# comedy, music, TV movie). Adventure, fantasy, music or a TV movie, with nothing dark in it, is left with the
+# children's films too: of 55 films moved out of them, half were children's films.
+_SOFT = {12, 14, 10402, 10770, 10759, 10765}   # adventure, fantasy, music, TV movie (and TV's two of the kind)
+_DARK = {27, 53, 80, 10752, 10768}             # horror, thriller, crime, war
+_KIDS = re.compile(r"\s*\bKids\b")
+
+
+def shown_cat(kind: str, v: dict, genre_ids: list | None = None) -> str:
+    """The category a title is shown in: its list's own, but a film the list files under "… Kids" that TMDB
+    knows as neither family nor animation is shown with the others ("Movies: Swedish")."""
+    c = v["c"]
+    if "Kids" not in c:
+        return c
+    if genre_ids is None:
+        tid = tmdb_id(kind, v)
+        if not tid:
+            return c
+        from . import genres  # noqa: it reads this module's catalogue
+        genre_ids = (genres._facts.get(f"{'movie' if kind == 'm' else 'tv'}:{tid}") or {}).get("g")
+    if not genre_ids or _FOR_KIDS & set(genre_ids) or (_SOFT & set(genre_ids) and not _DARK & set(genre_ids)):
+        return c
+    plain = _KIDS.sub("", c).strip()
+    return plain if f"{kind}:{plain}" in cats else c
 
 
 def _card_movie(vid: str, m: dict) -> dict:
     pic, alt = _poster(vid, m)
     t = tmdb_id("m", m)
-    return _svt_first({"id": vid, "title": m["n"], "sub": str(m["y"] or ""), "year": m["y"], "portrait": pic, "alt": alt,
+    return _svt_first({"id": vid, "title": shown(m["n"]), "sub": str(m["y"] or ""), "year": m["y"], "portrait": pic, "alt": alt,
                        "img": pic, "href": f"#/iptv/film/{vid}", "rating": _rating(m["r"]), "kind": "film", "src": "iptv",
-                       "k": f"movie:{int(t)}" if t else f"iptv:{m['n'].casefold()}:{m['y']}",
+                       "k": f"movie:{int(t)}" if t else f"iptv:{_core(m['n'])}:{m['y']}",
                        "preview": f"/api/iptv/preview/{vid}" if m["t"].isdigit() else ""})
 
 
 def _card_series(serid: str, v: dict) -> dict:
     pic, alt = _poster(serid, v)
     t = tmdb_id("s", v)
-    return _svt_first({"id": serid, "title": v["n"], "sub": str(v["y"] or ""), "year": v["y"], "portrait": pic, "alt": alt,
+    return _svt_first({"id": serid, "title": shown(v["n"]), "sub": str(v["y"] or ""), "year": v["y"], "portrait": pic, "alt": alt,
                        "img": pic, "href": f"#/iptv/serie/{serid}", "rating": _rating(v["r"]), "kind": "serie", "src": "iptv",
-                       "k": f"tv:{int(t)}" if t else f"iptv:{v['n'].casefold()}:{v['y']}",
+                       "k": f"tv:{int(t)}" if t else f"iptv:{_core(v['n'])}:{v['y']}",
                        "preview": f"/api/iptv/preview/{serid}" if v["t"].isdigit() else ""})
 
 
@@ -313,11 +909,26 @@ def _sv(path: str, **params) -> dict:
     """TMDB in Swedish (plots, genres, episode names), kept for a day; {} when TMDB can't be asked."""
     key = (path, tuple(sorted(params.items())))
     hit = _sv_cache.get(key)
-    if hit and time.time() < hit[0]:
+    now = time.time()
+    if hit and now < hit[0]:
         return hit[1]
+    name = "tmdb:" + path + "?" + "&".join(f"{k}={v}" for k, v in key[1])
+    disk = None if hit else kept.get(name)  # from before a restart: a title's facts hardly change
+    if disk and disk[1] and now - disk[0] < 30 * 86400:
+        old = now - disk[0] > 86400
+        _sv_cache[key] = (now + (600 if old else 86400 - (now - disk[0])), disk[1])
+        if old and tmdb.enabled:  # (shown as it was, and asked again behind that)
+            quick.later(_sv_ask, path, params, key, name, _sv_cache[key])
+        return disk[1]
+    return _sv_ask(path, params, key, name, hit)
+
+
+def _sv_ask(path: str, params: dict, key: tuple, name: str, hit) -> dict:
     try:
         d = tmdb.get(path, language="sv-SE", **params) if tmdb.enabled else {}
         until = time.time() + 86400
+        if d:
+            kept.put(name, d)
     except TmdbError as e:  # asked again in five minutes; meanwhile what was known before, if anything
         log.info("TMDB %s: %s", path, e)
         d, until = (hit[1] if hit else {}), time.time() + 300
@@ -335,7 +946,7 @@ def _more(kind: str, own: str, t: dict, cat: str) -> list[dict]:
     d = movies if kind == "m" else series
     for r in ((t.get("recommendations") or {}).get("results") or []) + ((t.get("similar") or {}).get("results") or []):
         k = by_tmdb.get((kind, r.get("id")))
-        if k and k not in seen and d[k]["c"] == cat:
+        if k and k not in seen and shown_cat(kind, d[k]) == cat and not lock.hidden(d[k].get("x18")) and not lock.too_old(age_of(kind, d[k])):
             seen.add(k)
             out.append(_card(k))
     for c in _items(f"{kind}:{cat}"):
@@ -376,19 +987,251 @@ _NAMED = re.compile(r"[^\W\d_]{2}")
 def _items(key: str) -> list[dict]:
     kind, name = key.split(":", 1)
     d = movies if kind == "m" else series
+    if lock.hidden(lock.adult_group(name)):
+        return []
     with _lock:
-        rows = [(k, v) for k, v in d.items() if v["c"] == name and _NAMED.search(v["n"])]  # not "?" (a name lost in the list)
+        own = {name} | {c["name"] for c in cats.values() if c["kind"] == kind and "Kids" in c["name"] and _KIDS.sub("", c["name"]).strip() == name}
+        rows = [(k, v) for k, v in d.items() if v["c"] in own and _NAMED.search(v["n"])  # not "?" (a name lost in the list)
+                and shown_cat(kind, v) == name and not lock.hidden(v.get("x18"))]  # (one for adults in an ordinary category)
+    if lock.age_limit() and not lock.is_open():
+        rows = [(k, v) for k, v in rows if not lock.too_old(age_of(kind, v))]
     rows.sort(key=lambda kv: -kv[1]["a"])  # newest first
-    if kind == "m":  # a film the list has twice (two copies of the same TMDB film): shown once, the newest copy
-        seen, keep = set(), []
-        for k, v in rows:
-            same = ("t", v["t"]) if str(v.get("t") or "").isdigit() else ("n", v["n"].casefold(), v.get("y"))
-            if same not in seen:
-                seen.add(same)
-                keep.append((k, v))
-        rows = keep
+    # A title once: a film its list has twice is its newest copy, and one that two lists have is the first list's
+    # copy (where the newest stands): what was begun on it is still begun. A list's own two entries of a series
+    # stay two (they can be two halves of it).
+    order = {s["id"]: i for i, s in enumerate(iptv.sources)}
+    seen, keep = {}, []
+    for k, v in rows:
+        t = tmdb_id(kind, v)
+        same = ("t", int(t)) if t else ("n", v["n"].casefold(), v.get("y"))
+        at = seen.get(same)
+        if at is None or (kind == "s" and all(x[1]["src"] == v["src"] for x in at)):
+            seen.setdefault(same, []).append([k, v])
+            keep.append(seen[same][-1])
+        else:
+            other = next((x for x in at if x[1]["src"] != v["src"]), at[0])
+            if order.get(v["src"], 99) < order.get(other[1]["src"], 99):
+                other[:] = [k, v]
+    rows = [(k, v) for k, v in keep]
     make = _card_movie if kind == "m" else _card_series
     return [make(k, v) for k, v in rows]
+
+
+def twin(key: str) -> str | None:
+    """The same film, series or episode in another list that is answering, for when this one's list isn't
+    (iptv.down). A film or series is the same by its TMDB id, else by name and year; an episode by its number."""
+    m = VID_RE.match(key or "")
+    if m and not m.group(2):  # an episode: the same series there, then the same number
+        own = f"ser-{m.group(1)}-{m.group(4)}"
+        hit = _info.get(own)  # (only what is known already: its list is the one not answering)
+        e = next((x for x in [x for s in hit[1]["seasons"] for x in s["episodes"]] + hit[1]["also"] if x["video"] == key), None) if hit else None
+        other = twin(own) if e and not e.get("loose") else None
+        if not other:
+            return None
+        try:
+            d = series_info(other)
+        except (HTTPException, httpx.HTTPError):
+            return None
+        return next((x["video"] for s in d["seasons"] for x in s["episodes"]
+                     if (x["sn"], x["en"]) == (e["sn"], e["en"]) and not x.get("loose")), None)
+    kind, d = ("m", movies) if m else ("s", series)
+    v = d.get(key)
+    if not v:
+        return None
+    hits = [(k, d[k]) for k in _copies(kind, v) if k in d and d[k]["src"] != v["src"]]
+    hits = [(k, o) for k, o in hits if not iptv.down(o["src"])]
+    return max(hits, key=lambda ko: ko[1]["a"])[0] if hits else None  # (the newest copy, as in the rows)
+
+
+_same = {"gen": -1, "by": {}}
+_same_lock = threading.Lock()
+
+
+def _same_key(kind: str, v: dict) -> tuple:
+    t = tmdb_id(kind, v)
+    return (kind, "t", int(t)) if t else (kind, "n", _core(v["n"]), v["y"])
+
+
+def _copies_make() -> None:
+    """Which films and series are the same title (looked up for every film page: not a search through them all)."""
+    with _lock:
+        gen = _stamp()
+        items = [("m", k, v) for k, v in movies.items()] + [("s", k, v) for k, v in series.items()]
+    found = len(_found)
+    by: dict = {}
+    for kind, k, v in items:
+        by.setdefault(_same_key(kind, v), []).append(k)
+    with _same_lock:  # (never held together with the catalogue's own lock)
+        _same.update(gen=gen, by={k: x for k, x in by.items() if len(x) > 1}, making=False, found=found, at=time.time(),
+                     tm={(k[0], k[2]): x for k, x in by.items() if k[1] == "t"})
+
+
+def _copies_fresh() -> None:
+    if _same["gen"] != _stamp():  # (while a new reading's is being made, the one before answers)
+        if _same["gen"] == -1 or _other_catalogue(_same["gen"]):
+            _copies_make()
+        elif not _same.get("making"):
+            _same["making"] = True
+            quick.later(_copies_make)
+    elif _same.get("found") != len(_found) and not _same.get("making") and time.time() - _same.get("at", 0) > 600:  # (ids found since: more copies are one title)
+        _same["making"] = True
+        quick.later(_copies_make)
+
+
+def _copies(kind: str, v: dict) -> list[str]:
+    _copies_fresh()
+    return _same["by"].get(_same_key(kind, v), [])
+
+
+def copy_of(kind: str, tid) -> dict | None:
+    """A film in the lists that is the TMDB title `kind:tid` ("movie:245"), from a list that is answering, the
+    newest copy: what plays when SVT Play has the film on its pages but no stream for it (not out yet, or gone)."""
+    if kind != "movie":
+        return None
+    try:
+        tid = int(tid)
+    except (TypeError, ValueError):
+        return None
+    _copies_fresh()
+    keys = [k for k in (_same.get("tm") or {}).get(("m", tid), []) if k in movies and not iptv.down(movies[k]["src"])]
+    if not keys:
+        return None
+    k = max(keys, key=lambda k: movies[k]["a"])
+    m = movies[k]
+    return {"id": k, "title": shown(m["n"]), "year": m["y"], "poster": _poster(k, m)[0]}
+
+
+_CODES = {"SE": "Svensk", "SV": "Svensk", "NO": "Norsk", "DK": "Dansk", "DA": "Dansk", "FI": "Finsk", "IS": "Isländsk",
+          "NORDIC": "Nordisk", "EN": "Engelsk", "UK": "Engelsk", "GB": "Engelsk", "US": "Amerikansk", "IE": "Irländsk",
+          "CA": "Kanadensisk", "AU": "Australisk", "NL": "Nederländsk", "BE": "Belgisk", "DE": "Tysk", "AT": "Österrikisk",
+          "CH": "Kinesisk", "FR": "Fransk", "IT": "Italiensk", "ES": "Spansk", "PT": "Portugisisk", "BR": "Brasiliansk",
+          "MX": "Mexikansk", "LAT": "Latinamerikansk", "LA": "Latinamerikansk", "PL": "Polsk", "TR": "Turkisk",
+          "AR": "Arabisk", "ARAB": "Arabisk", "MT": "Maltesisk", "GR": "Grekisk", "CY": "Cypriotisk", "RU": "Rysk",
+          "UA": "Ukrainsk", "IN": "Indisk", "PK": "Pakistansk", "BD": "Bangladeshisk", "HU": "Ungersk", "RO": "Rumänsk",
+          "BG": "Bulgarisk", "CZ": "Tjeckisk", "SK": "Slovakisk", "SI": "Slovensk", "HR": "Kroatisk", "RS": "Serbisk",
+          "BA": "Bosnisk", "MK": "Makedonsk", "EXYU": "Ex-jugoslavisk", "AL": "Albansk", "ALB": "Albansk",
+          "LT": "Litauisk", "LV": "Lettisk", "EE": "Estnisk", "IR": "Persisk", "AF": "Afghansk", "KU": "Kurdisk",
+          "KURD": "Kurdisk", "IL": "Israelisk", "JP": "Japansk", "KR": "Koreansk", "CN": "Kinesisk", "TH": "Thailändsk",
+          "VN": "Vietnamesisk", "PH": "Filippinsk", "ID": "Indonesisk", "SO": "Somalisk", "AFR": "Afrikansk",
+          "KO": "Koreansk", "MY": "Malaysisk", "MULTILANG": "Flera ljudspår", "MULTI": "Flera ljudspår", "LT": "Litauisk", "AF": "Afrikansk"}
+_OTHER_WORDS = {"Bollywood": "Indisk", "Ex-Yu": "Ex-jugoslavisk", "Czeck": "Tjeckisk", "Czech": "Tjeckisk", "Kids": "Barnfilm"}
+_SING = {"Svenska": "Svensk", "Norska": "Norsk", "Danska": "Dansk", "Finska": "Finsk", "Nordiska": "Nordisk", "Tyska": "Tysk",
+         "Spanska": "Spansk", "Turkiska": "Turkisk", "Arabiska": "Arabisk", "Polska": "Polsk", "Franska": "Fransk",
+         "Portugisiska": "Portugisisk", "Nederländska": "Nederländsk"}
+_SPOKEN = re.compile(r"\b(Hindi|Telugu|Tamil|Malayalam|Kannada|Punjabi|Bengali|Marathi|Gujarati|Urdu|Flamand|Vlaams|Quebec|Québec|Catalan)\b", re.I)
+_TAGS = ((re.compile(r"\b(?:hd)?cam\b|\bhdts\b|\[ts\]|telesync", re.I), "filmad på bio"),
+         (re.compile(r"svenskt tal|\bswe(?:dish)?[ -]?dub", re.I), "svenskt tal"), (re.compile(r"\b(?:sub|subs|subbed|textad|vostfr|vost)\b", re.I), "textad"), (re.compile(r"\b(?:dub|dubbed|dubbad)\b", re.I), "dubbad"),
+         (re.compile(r"multi[- ]?sub", re.I), "flera textspråk"), (re.compile(r"multi[- ]?audio|\bmulti\b(?![- ]?sub)", re.I), "flera ljudspår"))
+
+
+def _version_where(kind: str, c: str) -> tuple[str, int]:
+    """(the copy's country or language as its category gives it, how near it is to us: 0 Swedish, 1 Nordic,
+    2 English or no country (the film as it was made, most often), 3 any other)."""
+    rest = re.sub(r"\s*\[[^\]]*\]", "", re.sub(r"^(Movies|Series)\s*:\s*", "", c)).strip()
+    coded = _coded(c)
+    if coded:
+        code = coded[0]
+        where = _adj_of(code)
+        spoken = _SPOKEN.search(coded[1])
+        if spoken:
+            where += " (" + spoken.group(1).title() + ")"
+        near = 0 if code in ("SE", "SV") else 1 if code in ("NO", "DK", "DA", "FI", "IS", "NORDIC") else 2 if code in ("EN", "UK", "GB", "US", "MULTILANG", "MULTI") else 3
+        return where, near
+    word = rest.split()[0] if rest.split() else ""
+    if word in ADJ:
+        adj = _SING.get(ADJ[word], ADJ[word])
+        return adj, 0 if adj == "Svensk" else 1 if adj in ("Norsk", "Dansk", "Finsk", "Nordisk") else 3
+    if word in ("English", "British", "American"):
+        return "Engelsk", 2
+    if word in _OTHER_WORDS:
+        return _OTHER_WORDS[word], 2 if word == "Kids" else 3
+    return "Originalspråk", 2  # (a genre's or a studio's category: the film as it was made, most often)
+
+
+def _version_label(kind: str, v: dict, title: str) -> tuple[str, int]:
+    """What sets this copy apart from the others of the same title: where the list files it (its country or
+    language), what its name or category says (subtitled, dubbed), and its own title when that is another one."""
+    c = (v["c"] or "").strip()
+    where, near = _version_where(kind, c)
+    tags = [t for rx, t in _TAGS if rx.search(v["n"]) or rx.search(c)]
+    if "flera textspråk" in tags and "textad" in tags:
+        tags.remove("textad")
+    if where == "Flera ljudspår" and "flera ljudspår" in tags:
+        tags.remove("flera ljudspår")
+    if "svenskt tal" in tags:
+        near = 0
+    if re.search(r"\b(?:4k|uhd)\b", v["n"] + " " + c, re.I):
+        tags.append("4K")
+    if "textad" in tags and near == 3:
+        near = 2  # (with the film's own sound)
+    own, title = shown(v["n"]), shown(title)
+    bare = lambda t: _core(re.sub(r"\s*[\[(][A-Za-z]{2,3}[\])]\s*$", "", t))  # ("… (AR)": the same title)
+    parts = [where] + tags + ([own] if bare(own) != bare(title) else [])
+    return " · ".join(p for p in parts if p), near
+
+
+def versions(vid: str, every: bool = False) -> list[dict]:
+    """The copies of a film in the lists (the same TMDB title, or the same title once its tags are taken off):
+    {"id", "label", "list", "down", "refused"}, Swedish first, then the Nordic ones, then the film as it was made,
+    then the rest; within each, the chosen categories' first and then the newest. One of each kind in a list
+    (every: all of them, to pass a refused copy over for the next). The film's page offers them."""
+    kind, d = ("m", movies) if vid in movies else ("s", series)
+    m = d.get(vid)
+    if not m:
+        return []
+    keys = [k for k in dict.fromkeys([vid] + _copies(kind, m)) if k in d]
+    if not lock.is_open():
+        keys = [k for k in keys if not d[k].get("x18") or k == vid]
+    chosen = {c.split(":", 1)[1] for c in chosen_cats()}
+    names = {x["id"]: f"lista {i + 1}" for i, x in enumerate(iptv.sources)}  # (as Inställningar counts them)
+    now = time.time()
+    rows = []
+    for k in keys:
+        v = d[k]
+        lab, near = _version_label(kind, v, m["n"])
+        rows.append(((near, v["c"] not in chosen, -(v["a"] or 0)), {"id": k, "label": lab, "list": names.get(v["src"], ""),
+                     "down": iptv.down(v["src"]), "refused": _refused.get(k, 0) > now - REFUSED_FOR}))
+    rows.sort(key=lambda r: r[0])
+    out = [r[1] for r in rows]
+    if every:
+        return out
+    seen: dict = {}
+    for x in out:  # one of each: the working one, else this page's own
+        same = seen.get((x["label"], x["list"]))
+        bad = lambda y: y["down"] or y["refused"]
+        if same is None or (bad(same) and not bad(x)) or (x["id"] == vid and bad(same) == bad(x)):
+            seen[(x["label"], x["list"])] = x
+    out = [x for x in out if seen.get((x["label"], x["list"])) is x]
+    twice = {lab for lab in (x["label"] for x in out) if sum(y["label"] == lab for y in out) > 1}
+    for x in out:  # the list is named only where two of them would look the same
+        if x["label"] not in twice:
+            x["list"] = ""
+    return out
+
+
+def best_copy(vid: str) -> str:
+    """The copy of a film or series a card opens: the first of its versions whose list answers (and that wasn't
+    refused)."""
+    if not _copies("m" if vid in movies else "s", movies.get(vid) or series[vid]):
+        return vid
+    return next((x["id"] for x in versions(vid, every=True) if not x["down"] and not x["refused"]), vid)
+
+
+_refused: dict[str, float] = {}  # film -> when its list last wouldn't give it (403 and the like)
+REFUSED_FOR = 15 * 60
+
+
+def _other_version(vid: str) -> str | None:
+    """Another copy of a film its list just wouldn't give: one whose list answers, and not refused itself."""
+    if _refused.get(vid, 0) < time.time() - REFUSED_FOR:
+        return None
+    return next((x["id"] for x in versions(vid, every=True) if x["id"] != vid and not x["down"] and not x["refused"]), None)
+
+
+def _instead(key: str) -> str | None:
+    """The copy to use in place of `key` while its list is down."""
+    m = VID_RE.match(key) or SER_RE.match(key)
+    return twin(key) if m and iptv.down(m.group(1)) else None
 
 
 def _src(sid: str) -> dict:
@@ -396,6 +1239,37 @@ def _src(sid: str) -> dict:
     if not s or s.get("kind") != "xtream":
         raise HTTPException(404, "The list is gone.")
     return s
+
+
+_LIST_SAYS = ("backdrop_path", "tmdb_id", "releasedate", "cover_big", "plot", "description", "genre", "cast", "actors",
+              "director", "duration_secs", "rating", "youtube_trailer")
+
+
+def _ser_key(serid: str) -> str:
+    return f"ser2:{lock.age_limit()}:{serid}"  # (its "more like this" is the one for that age limit)
+
+
+def _mine(out: dict) -> dict:
+    """A title's page for the device asking. The page is kept for every device with the "more like this" a locked
+    one may see; a device that entered the code gets its own (put together once, kept beside it)."""
+    if out.get("brief") or "more" not in out:
+        return out
+    if not lock.is_open():
+        return {k: v for k, v in out.items() if k != "more_open"} if "more_open" in out else out
+    if "more_open" not in out:
+        kind = "m" if out["id"] in movies else "s"
+        try:
+            out["more_open"] = _more(kind, out["id"], _details("movie" if kind == "m" else "tv", out.get("tmdb") or ""), out["category"])
+        except Exception:
+            out["more_open"] = out["more"]
+    return {**{k: v for k, v in out.items() if k != "more_open"}, "more": out["more_open"]}
+
+
+def _age_changed() -> None:
+    """Another age limit: what was kept for locked devices was chosen by the old one."""
+    _info.clear()
+    _featured[:] = [0.0, []]
+    quick.forget()
 
 
 def film_info(vid: str) -> dict:
@@ -406,29 +1280,40 @@ def film_info(vid: str) -> dict:
     if hit and time.time() - hit[0] < 6 * 3600:
         return hit[1]
     early = _leaf.submit(_details, "movie", m["t"]) if m["t"] else None  # TMDB while the list is asked
+    had = kept.get("vod:" + vid)  # what its list said, kept a month: a film's facts don't change, and it opens at once
+    asked = bool(had and time.time() - had[0] < 30 * 86400) or not iptv.down(m["src"])
     try:
-        i = (_api(_src(m["src"]), "get_vod_info", timeout=30, vod_id=m["s"]) or {}).get("info") or {}
+        if had and time.time() - had[0] < 30 * 86400:
+            i = had[1]
+        elif not asked:
+            raise RuntimeError("its list isn't answering")  # (not half a minute's wait for it)
+        else:
+            i = (_api(_src(m["src"]), "get_vod_info", timeout=30, vod_id=m["s"]) or {}).get("info") or {}
+            kept.put("vod:" + vid, {k: i[k] for k in _LIST_SAYS if i.get(k)})
     except Exception as e:  # the details are a nicety: the film plays without them
         log.info("film details %s: %s", vid, e)
         i = {}
     back = i.get("backdrop_path")
     if isinstance(back, str) and back.startswith("["):
         back = re.findall(r"https?://[^'\"\]]+", back)
-    tid = m["t"] or str(i.get("tmdb_id") or "") or tmdb_id("m", m)
+    tid = m["t"] or str(i.get("tmdb_id") or "") or tmdb_id("m", m) or find_id("m", m["n"], m["y"] or _year(i.get("releasedate")), m["c"])
+    remember_id("m", m, tid, vid)
     t = early.result() if early and tid == m["t"] else _details("movie", tid)
+    cat = shown_cat("m", m, [g["id"] for g in t.get("genres") or [] if g.get("id")] or None)
     back = (back[0] if isinstance(back, list) and back else back) or ""
     if t.get("backdrop_path"):
         back = f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}"
-    out = {"id": vid, "title": m["n"], "year": m["y"] or _year(i.get("releasedate")),
+    out = {"id": vid, "title": shown(m["n"]), "year": m["y"] or _year(i.get("releasedate")) or _year(t.get("release_date")),
            "poster": img(i.get("cover_big") or m["i"], "w500") or img(m["i"], "w500") or _tmdb_poster(t) or img(find_poster(vid), "w500"),
            "backdrop": img(back, "w1280"),
            "plot": t.get("overview") or i.get("plot") or i.get("description") or "", "tagline": t.get("tagline") or "",
            "genre": _genres(t, i.get("genre") or ""), "cast": i.get("cast") or i.get("actors") or "", "director": i.get("director") or "",
            "duration": _num(i.get("duration_secs")) or (t.get("runtime") or 0) * 60 or None,
            "exact": _num(i.get("duration_secs")) or None,
-           "rating": _rating(_num(i.get("rating")) or m["r"]), "tmdb": tid, "svt": (catalog.svt_twin("movie", tid) or {}).get("path"), "category": m["c"], "category_label": label(m["c"], "m"),
-           "trailer": _trailer(t) or i.get("youtube_trailer") or "", "more": _more("m", vid, t, m["c"])}
-    _info[vid] = (time.time(), out)
+           "rating": _rating(_num(i.get("rating")) or m["r"]), "tmdb": tid, "svt": (catalog.svt_twin("movie", tid) or {}).get("path"), "category": cat, "category_label": label(cat, "m"),
+           "trailer": _trailer(t) or i.get("youtube_trailer") or "", "more": lock.as_locked(_more, "m", vid, t, cat), "twin": twin(vid) or ""}
+    if asked:  # (else asked again once its list answers)
+        _info[vid] = (time.time(), out)
     return out
 
 
@@ -509,6 +1394,10 @@ def series_info(serid: str) -> dict:
     hit = _info.get(serid)
     if hit and time.time() - hit[0] < 3600:
         return hit[1]
+    had = kept.get(_ser_key(serid))  # (an hour, as above, but through a restart)
+    if had and time.time() - had[0] < 3600 and (had[1] or {}).get("id") == serid:
+        _info[serid] = (had[0], had[1])
+        return had[1]
     if v.get("t"):
         _leaf.submit(_details, "tv", v["t"])  # TMDB while the list is asked (kept, so asked once)
     d = _api(_src(v["src"]), "get_series_info", timeout=60, series_id=v["s"]) or {}
@@ -541,7 +1430,8 @@ def series_info(serid: str) -> dict:
         items.sort(key=lambda x: x["en"])
         if items:
             seasons.append({"n": items[0]["sn"], "name": f"Säsong {items[0]['sn']}", "episodes": items})
-    tid = v["t"] or str(i.get("tmdb") or "") or tmdb_id("s", v)
+    tid = v["t"] or str(i.get("tmdb") or "") or tmdb_id("s", v) or find_id("s", v["n"], v["y"], v["c"])
+    remember_id("s", v, tid, serid)
     t = _details("tv", tid)
     if t.get("backdrop_path"):
         back = f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}"
@@ -558,15 +1448,16 @@ def series_info(serid: str) -> dict:
             if te.get("still_path"):
                 e["img"] = f"https://image.tmdb.org/t/p/w400{te['still_path']}"
             e["duration"] = e["duration"] or (te.get("runtime") or 0) * 60 or None
-    out = {"id": serid, "title": v["n"], "year": v["y"] or _year(t.get("first_air_date")),
+    out = {"id": serid, "title": shown(v["n"]), "year": v["y"] or _year(t.get("first_air_date")),
            "poster": img(i.get("cover") or v["i"], "w500") or _tmdb_poster(t) or img(find_poster(serid), "w500"),
            "backdrop": img(back or "", "w1280"),
            "plot": t.get("overview") or i.get("plot") or v["p"], "tagline": t.get("tagline") or "",
            "genre": _genres(t, i.get("genre") or v["g"]), "cast": i.get("cast") or "",
            "rating": _rating(_num(i.get("rating")) or v["r"]), "tmdb": tid, "svt": (catalog.svt_twin("tv", tid) or {}).get("path"), "category": v["c"],
-           "category_label": label(v["c"], "s"), "seasons": seasons, "also": also, "more": _more("s", serid, t, v["c"]),
+           "category_label": label(v["c"], "s"), "seasons": seasons, "also": also, "more": lock.as_locked(_more, "s", serid, t, v["c"]), "twin": twin(serid) or "",
            "trailer": _trailer(t) or i.get("youtube_trailer") or ""}
     _info[serid] = (time.time(), out)
+    kept.put(_ser_key(serid), out)
     return out
 
 
@@ -678,12 +1569,17 @@ def vod_raw(vid: str, request: Request):
     def upstream_from(at: int):
         if _raw_gen.get(vid) != gen:
             return None  # a newer read of this film has begun: this one is over
-        c = httpx.Client(headers={"User-Agent": iptv.UA}, follow_redirects=True, timeout=30)
+        c = net.client(headers={"User-Agent": iptv.UA}, follow_redirects=True, timeout=30)
         try:
             r = c.send(c.build_request("GET", url, headers={"Range": f"bytes={at}-" + (str(end) if end is not None else "")}), stream=True)
-        except httpx.HTTPError:
+        except httpx.HTTPError as e:
             c.close()
+            iptv.note_list(src["id"], vid, False, hard=isinstance(e, httpx.TransportError))
             raise
+        if r.status_code < 400:
+            iptv.note_list(src["id"], vid, True)
+        elif r.status_code >= 500:
+            iptv.note_list(src["id"], vid, False)
         return c, r
 
     if part:  # kept: from here, then the list only if more is read
@@ -767,6 +1663,7 @@ LANG3 = {"swe": "sv", "sv": "sv", "nor": "no", "nob": "no", "nno": "no", "no": "
 
 
 _probing: dict[str, threading.Lock] = {}
+_starting: dict[str, float] = {}  # film -> when its player asked to start it (its encoder opens it next)
 
 
 def probe(vid: str) -> dict:
@@ -775,6 +1672,14 @@ def probe(vid: str) -> dict:
     hit = _probe_cache.get(vid)
     if hit:
         return hit
+    t0 = time.time()
+    while time.time() - _starting.get(vid, 0) < 3 and time.time() - t0 < 3:
+        # Its player asked for it this instant and its encoder is about to open it: two opens at once and the
+        # list lets neither in (the encoder then started on the CPU, taking that for the graphics card's fault).
+        r = _runs.get(vid)
+        if r and (r.running() or time.time() - r.started < 5):
+            break
+        time.sleep(0.05)
     r = _runs.get(vid)
     if r and (r.running() or time.time() - r.started < 5):
         # Being made: ffmpeg reports the tracks as it starts. A read of our own would cut it off (one connection).
@@ -814,6 +1719,8 @@ def _probe(vid: str, again: bool = False) -> dict:
             break
         time.sleep(0.5)
     if p.returncode:
+        if re.search(r"\b(?:403|404|410)\b|Forbidden|Not Found", err):
+            _refused[vid] = time.time()  # (its list won't give this copy: the player is given another, api_play)
         raise HTTPException(502, "The film couldn't be opened: " + iptv._scrub(err.strip()[-200:], src))
     j = json.loads(out or "{}")
     st = [{"index": s["index"], "type": s.get("codec_type"), "codec": s.get("codec_name"), "height": s.get("height") or 0,
@@ -929,6 +1836,7 @@ def play_info(vid: str, wait: bool = False) -> dict:
     elif not pr and not exact:  # the list doesn't say how long it is: it has to be read
         pr = _length_later(vid)
     out["duration"] = (pr or {}).get("duration") or exact or out["duration"]
+    out["measured"] = bool((pr or {}).get("duration") or exact)  # (not what the list or TMDB says a film is about)
     out["language"] = (pr or {}).get("language")
     out["stream"] = f"/iptv/v/{vid}/index.m3u8"
     return out
@@ -947,7 +1855,7 @@ def job_info(vid: str) -> dict:
     url, _ = upstream(vid)
     return {"svt_id": vid, "url": "", "title": i["show"], "episode_name": i["episode_name"], "is_series": i["is_series"],
             "season": i["season"], "episode": i["episode"], "year": i["year"], "duration": i["duration"], "drm": False,
-            "hls_url": i["stream"], "audio_url": f"http://127.0.0.1:{config.PORT}/iptv/v/{vid}/audio.m3u8", "sv_subtitle_urls": [], "sv_open_urls": [], "thumbnail": i["img"],
+            "measured": bool(i.get("measured")), "hls_url": i["stream"], "audio_url": f"http://127.0.0.1:{config.PORT}/iptv/v/{vid}/audio.m3u8", "sv_subtitle_urls": [], "sv_open_urls": [], "thumbnail": i["img"],
             "description": i["plot"], "tmdb": i["tmdb"], "language": i["language"] or "sv"}
 
 
@@ -986,6 +1894,7 @@ class _Run:
         self.made = time.time()  # (the transcriber may ask before the player's first piece)
         self.at: int | None = None  # the piece the player last asked for
         self.stolen = False     # stopped because another film started
+        self.reopened = 0.0     # when it was last started again because the film could not be opened
         self.lock = threading.Lock()
         self.encoder = "h264_nvenc"
         self.started = 0.0
@@ -1089,15 +1998,28 @@ class _Run:
 
 _runs: dict[str, _Run] = {}
 _runs_lock = threading.Lock()
+_NOT_OPENED = re.compile(r"Error opening input|Server returned|HTTP error|Connection (?:refused|reset|timed out)|End of file|I/O error")
 
 
 def stop_others(vid: str) -> None:
-    """A new film is starting: stop making pieces of any other, so the list's server lets it in."""
+    """A new film is starting: stop making pieces of any other from the same list, so the list's server lets it
+    in. A film from another list goes on: each list has a connection of its own, for a viewer of its own."""
+    sid = iptv.list_of(vid)
     with _runs_lock:
         for other in list(_runs.values()):
-            if other.vid != vid and other.running():
+            if other.vid != vid and other.running() and iptv.list_of(other.vid) == sid:
                 other.stolen = True
                 other.proc.kill()
+
+
+def _taken(vid: str) -> str | None:
+    """The other list's copy of a film or episode, when another screen is playing something from its own list
+    just now (a channel, another film) and the other list is free: two lists serve two viewers."""
+    sid = iptv.list_of(vid)
+    if not sid or not iptv.in_use(sid, but={vid}):
+        return None
+    other = twin(vid)
+    return other if other and not iptv.in_use(iptv.list_of(other)) else None
 
 
 def warm(vid: str, at: float) -> None:
@@ -1130,15 +2052,17 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
     """Piece n of a film, made if need be. wait=False: only begin making it (read ahead), and not at all
     while anything else is being watched, so that keeps the provider's one connection."""
     if wait:
-        iptv.using(vid)
+        iptv.using(vid)  # (409 when another screen has its list's turn)
+        if _other_version(vid):  # refused a moment ago, and there is another copy: the player opens that one
+            raise HTTPException(502, "Its list won't give this copy.")
     with _runs_lock:
         r = _runs.get(vid)
-        if not wait and iptv.busy(but=vid):
-            return None
+        if not wait and (iptv.busy(but=vid) or iptv.lost(vid) or (r and time.time() - r.asked < 15)):
+            return None  # (a read ahead never moves the encoder of a film that is being watched, here or elsewhere)
         if not r:
             r = _runs[vid] = _Run(vid)
-        for other in list(_runs.values()):  # one film at a time: the GPU and the connection are shared
-            if other is not r and other.running():
+        for other in list(_runs.values()):  # one film at a time from each list: its connection is one
+            if other is not r and other.running() and iptv.list_of(other.vid) == iptv.list_of(vid):
                 other.stolen = True
                 other.proc.kill()
     r.seen = time.time()
@@ -1168,8 +2092,19 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
                 if r.stolen:  # another film took the connection: that's no fault of the encoder
                     raise HTTPException(503, "Another film is playing.")
                 err = r.failed()
-                if r.encoder == "h264_nvenc" and time.time() - r.started < 20:
-                    log.warning("%s: NVENC failed (%s); trying the CPU", vid, err[-120:])
+                if _NOT_OPENED.search(err) and re.search(r"\b(?:403|404|410)\b|Forbidden|Not Found", err):
+                    _refused[vid] = time.time()  # (the next ask for it gets another copy: api_play)
+                    if _other_version(vid):  # (at once: tried again, the same copy kept the player waiting 30 s)
+                        log.warning("%s: its list won't give it (%s); another copy is played", vid, " / ".join(err.splitlines()[-2:])[-200:])
+                        raise HTTPException(502, "Its list won't give this copy.")
+                if _NOT_OPENED.search(err) and time.time() - r.reopened > 30:
+                    r.reopened = time.time()  # the list didn't let the read in: that's no fault of the encoder either
+                    log.warning("%s: could not be opened (%s); once more", vid, " / ".join(err.splitlines()[-3:])[-260:])
+                    time.sleep(0.5)
+                    r.start(n)
+                    continue
+                if r.encoder == "h264_nvenc" and time.time() - r.started < 20 and not _NOT_OPENED.search(err):  # (not opened: no fault of the encoder)
+                    log.warning("%s: NVENC failed (%s); trying the CPU", vid, " / ".join(err.splitlines()[-3:])[-260:])
                     r.encoder = "libx264"
                     r.start(n)
                     continue
@@ -1228,6 +2163,20 @@ def from_shelf(r: _Run, n: int) -> int | None:
     return last
 
 
+def film_yield(what: str = "") -> None:
+    """A channel is wanted from a list whose connection a film still holds, though no player has asked for that
+    film for a while (paused, or left open on another tab): the film stops reading, or the list's server would
+    go on cutting off one for the other. The film starts again where it is when its player asks."""
+    if what not in iptv.channels:
+        return
+    sid, now = iptv.channels[what]["source"], time.time()
+    with _runs_lock:
+        for r in list(_runs.values()):
+            if r.running() and iptv.list_of(r.vid) == sid and now - iptv._using.get(r.vid, 0) > 15:
+                r.proc.kill()
+                log.info("%s: stopped reading, a channel of its list is wanted", r.vid)
+
+
 def shelf_yield(_what: str = "") -> None:
     """Something needs the connection: stop making pieces ahead at once."""
     with _shelf_lock:
@@ -1236,13 +2185,16 @@ def shelf_yield(_what: str = "") -> None:
             p.kill()
 
 
+_wish_by: dict[str, tuple[float, list]] = {}  # device -> (when it last said, its wishes)
+
+
 def wish(items: list[dict]) -> None:
     """The app's "Fortsätt titta" (most recent first): {id, at (where Spela starts), done}."""
     out, seen = [], set()
     for it in items[:8]:
         vid = str(it.get("id") or "")
         m = VID_RE.match(vid)
-        if not m or vid in seen:
+        if not m or vid in seen or _x18(vid):
             continue
         seen.add(vid)
         if it.get("done"):
@@ -1250,6 +2202,19 @@ def wish(items: list[dict]) -> None:
                 out.append([vid, -1])
             continue
         out.append([vid, int(max(0.0, float(it.get("at") or 0)) // SEG)])
+    # Each device has a list of its own (one that keeps its watching to itself, a new one with nothing watched):
+    # the newest word of each, taken in turn. Before, the last device to show its start page replaced the others'.
+    now = time.time()
+    _wish_by[lock.who.get()] = (now, out)
+    for d in [d for d, (t, _) in _wish_by.items() if now - t > 3 * 86400]:
+        del _wish_by[d]
+    lists, out, seen = [w for _, w in sorted(_wish_by.values(), key=lambda x: -x[0])], [], set()
+    for i in range(8):
+        for w in lists:
+            if i < len(w) and w[i][0] not in seen:
+                seen.add(w[i][0])
+                out.append(w[i])
+    out = out[:8]
     _wishes[:] = out
     try:
         SHELF_FILE.write_text(json.dumps(out), encoding="utf-8")
@@ -1298,17 +2263,31 @@ def _shelf_round() -> None:
             if not vid:
                 continue
         want.append((vid, n))
+    now = time.time()
+    for k in [k for k, t in _shelf_failed.items() if now - t > 3600]:
+        del _shelf_failed[k]
     for vid, n in want:
         got = _shelf_has(vid)
-        if got and got[0] == n:
+        if (got and got[0] == n) or (vid, n) in _shelf_failed:
             continue
         if not _idle() or not _nobody_on_account(vid):
             return
-        _make_ahead(vid, n)
+        try:
+            if _make_ahead(vid, n) is False:
+                _shelf_failed[(vid, n)] = time.time()
+        except Exception as e:  # (its own failure: the wishes after it are still made)
+            _shelf_failed[(vid, n)] = time.time()
+            log.info("%s: its first pieces couldn't be made ahead (%s)", vid, str(e)[:120])
     _shelf_trim({v for v, _ in want})
 
 
-def _make_ahead(vid: str, n: int) -> None:
+# A wish that can't be made (too near the film's end, gone from the list, no NVENC): not tried again for an hour.
+# Before, it was tried every 20 s all night, each try a question to the account and an opening of the film there.
+_shelf_failed: dict[tuple[str, int], float] = {}
+
+
+def _make_ahead(vid: str, n: int) -> bool | None:
+    """False: it couldn't be made, and not because it gave way to something."""
     if vid not in _probe_cache:
         _probe(vid, again=True)  # (its index is kept too)
     pr = _probe_cache.get(vid)
@@ -1316,15 +2295,17 @@ def _make_ahead(vid: str, n: int) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     t = time.time()
+    gave_way = False
     with _shelf_lock:
         if not _idle():
-            return
+            return None
         p = _shelf["proc"] = subprocess.Popen(_ffmpeg(vid, n, pr, "h264_nvenc", tmp, "x.m3u8", SHELF_N * SEG),
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         while p.poll() is None:
             if time.time() - t > 120 or iptv.idle_for() < 5 or any(r.running() for r in list(_runs.values())):
+                gave_way = gave_way or time.time() - t <= 120
                 p.kill()
             time.sleep(0.3)
     finally:
@@ -1335,8 +2316,8 @@ def _make_ahead(vid: str, n: int) -> None:
         count += 1
     if p.returncode != 0 or count < SHELF_N:
         shutil.rmtree(tmp, ignore_errors=True)
-        log.info("%s: making its first pieces ahead stopped (it gave way)", vid)
-        return
+        log.info("%s: making its first pieces ahead stopped (%s)", vid, "it gave way" if gave_way else "it couldn't be made; not tried again for an hour")
+        return None if gave_way else False
     (tmp / "ready.json").write_text(json.dumps({"n": n, "count": count}), encoding="utf-8")
     shutil.rmtree(d, ignore_errors=True)
     os.replace(tmp, d)
@@ -1371,6 +2352,8 @@ def _shelf_start() -> None:
     for x in SHELF_DIR.glob("*.part"):  # left by a server that was stopped meanwhile
         shutil.rmtree(x, ignore_errors=True)
     iptv.claims.append(shelf_yield)
+    iptv.claims.append(film_yield)
+    iptv.taken_hooks.append(stop_others)  # a screen took the list over: no film of it goes on being read
     threading.Thread(target=_shelf_loop, daemon=True, name="vod-ahead").start()
 
 
@@ -1410,14 +2393,20 @@ _posters_lock = threading.Lock()
 _posters_dirty = 0
 
 
+_posters_read: list = []  # (set once the posters kept on disk have been read)
+
+
 def _posters_load() -> None:
     try:
         _posters.update(json.loads(POSTERS_FILE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    _posters_read.append(True)
 
 
 def _posters_save() -> None:
+    if not _posters_read:
+        return  # (a stop in the middle of a start: what is on disk was never read, and isn't written over)
     try:
         tmp = POSTERS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(_posters), encoding="utf-8")
@@ -1435,7 +2424,7 @@ def find_poster(key: str) -> str:
         return hit[1]
     with _lock:
         v = movies.get(key) or series.get(key)
-    if not v or not tmdb.enabled:
+    if not v or not tmdb.enabled or v.get("x18"):  # (titles for adults aren't asked about anywhere)
         return ""
     kind = "movie" if key in movies else "tv"
     url = ""
@@ -1506,8 +2495,38 @@ def _fill_posters() -> None:
             _posters_save()
         if n:
             log.info("posters: found %d missing posters on TMDB", n)
+        _find_ids(keys)
+        fill_ages()
     except Exception:
         log.exception("posters: background fill failed")
+
+
+def _find_ids(keys: list[str]) -> None:
+    """In the background, unhurried: the TMDB id of every title in these categories that its list gives none
+    for, and what TMDB knows of it (its genres settle whether a "Kids" film is one)."""
+    from . import genres  # noqa
+    n = asked = 0
+    for ck in keys:
+        kind, name = ck.split(":", 1)
+        with _lock:
+            todo = [dict(v) for v in (movies if kind == "m" else series).values() if v["c"] == name and not v.get("x18") and not tmdb_id(kind, v)]
+        for v in todo:
+            hit = _found.get(_found_key(kind, v["n"], v.get("y")))
+            if hit and time.time() - hit[0] < 30 * 86400:
+                continue
+            if _stop.wait(0.5):
+                break
+            tid = find_id(kind, v["n"], v.get("y"), v["c"], save=False)
+            asked += 1
+            if tid:
+                n += 1
+                genres.ensure("movie" if kind == "m" else "tv", int(tid))
+            if asked % 50 == 0:
+                _found_save()
+    if asked:
+        _found_save()
+        _copies_make()  # (a title found by its name can now be the same as another list's)
+        log.info("found ids: %d of %d titles without one found on TMDB by title", n, asked)
 
 
 _stop = threading.Event()
@@ -1517,17 +2536,21 @@ def fill_posters_later() -> None:
     threading.Thread(target=_fill_posters, name="iptv-posters", daemon=True).start()
 
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(_guard)])
 
 
 router.add_api_route("/iptv/raw/{vid}", vod_raw, methods=["GET"])
 
 
 @router.get("/api/iptv/vod/rows")
+def _rows(request: Request, per: int = 30):
+    return quick.answer(request, ("rows", per, lock.is_open()), _ver(), lambda: api_rows(per), keep=6 * 3600)
+
+
 def api_rows(per: int = 30):
     """The chosen categories as start-page rows, newest first."""
     out = []
-    for k in chosen_cats():
+    for k in chosen_cats(shown=True):
         c = cats.get(k)
         if not c:
             continue
@@ -1538,6 +2561,10 @@ def api_rows(per: int = 30):
 
 
 @router.get("/api/iptv/vod/ao")
+def _ao(request: Request):
+    return quick.answer(request, ("ao", lock.is_open()), _ver(), api_ao, keep=6 * 3600)
+
+
 def api_ao():
     """The chosen categories' films and series that SVT Play doesn't have, once each, for the A–Ö list."""
     out, seen = [], set()
@@ -1551,49 +2578,152 @@ def api_ao():
 
 
 @router.get("/api/iptv/vod/cat")
+def _cat(request: Request, key: str):
+    return quick.answer(request, ("cat", key, lock.is_open()), _ver(), lambda: api_cat(key), keep=6 * 3600)
+
+
 def api_cat(key: str):
     c = cats.get(key)
-    if not c:
+    if not c or lock.hidden(c["x18"]):
         raise HTTPException(404, "No such category.")
     return {"key": key, "title": c["label"], "items": _items(key)}
 
 
+_looking: set = set()
+_look_queue: deque = deque(maxlen=60)
+_look_wake = threading.Event()
+
+
+def _look_up_later(todo: list) -> None:
+    """Films and series a search showed that no copy has an id for: looked up behind it, one a second, the way
+    opening each one's page does (the list's own facts for a film, else TMDB by title; both kept), so the next
+    search shows each film once with its versions. Each is looked up once while the server runs."""
+    added = False
+    for kind, k, v in todo:
+        if k not in _looking:
+            _looking.add(k)
+            _look_queue.append((kind, k, v))
+            added = True
+    if added:
+        if not _look_wake.is_set() and not any(t.name == "find-ids" for t in threading.enumerate()):
+            threading.Thread(target=_look_up_loop, daemon=True, name="find-ids").start()
+        _look_wake.set()
+
+
+def _look_up_loop() -> None:
+    while not _stop.is_set():
+        try:
+            kind, k, v = _look_queue.popleft()
+        except IndexError:
+            _look_wake.clear()
+            if not _look_wake.wait(300):
+                return
+            continue
+        try:
+            if kind == "m" and not iptv.down(v["src"]):
+                film_info(k)  # (asks its list and TMDB; the id it finds is kept: remember_id)
+            elif tmdb.enabled:
+                remember_id(kind, v, find_id(kind, v["n"], v.get("y"), v["c"]), k)
+        except Exception as e:
+            log.info("look up %s: %s", k, e)
+        if _stop.wait(1.0):
+            return
+
+
 @router.get("/api/iptv/vod/search")
 def api_search(q: str, limit: int = 60):
-    words = [w for w in q.lower().split() if w]
+    words = quick.fold(q).split()  # ("jonssonligan" finds "Jönssonligan": a TV's keyboard has no ö)
     if not words:
         return []
-    chosen = {k.split(":", 1)[1] for k in chosen_cats()}
-    hits = []
-    with _lock:
-        for d, make in ((movies, _card_movie), (series, _card_series)):
-            for k, v in d.items():
-                if all(w in v["n"].lower() for w in words):
-                    hits.append((v["c"] not in chosen, -(v["a"] or 0), make(k, v)))
-    hits.sort(key=lambda x: (x[0], x[1]))  # the chosen categories first
-    out, seen = [], set()
-    for h in hits:  # the same title can be in several categories
-        key = (h[2]["kind"], h[2]["title"].lower(), h[2]["sub"])
-        if key not in seen:
+    chosen = {k.split(":", 1)[1] for k in chosen_cats(shown=True)}
+    closed, aged = not lock.is_open(), lock.age_limit()
+    index, rows = _name_index()
+
+    def cards(ids) -> list[dict]:
+        out, seen, unknown = [], set(), []
+        for i in ids:
+            kind, k, v = rows[i]
+            if closed and (v.get("x18") or (aged and lock.too_old(age_of(kind, v)))):
+                continue
+            key = (kind, _core(v["n"]), str(v["y"] or ""))  # the same title can be in several categories
+            if key in seen:
+                continue
             seen.add(key)
-            out.append(h[2])
-    return out[:limit]
+            k = best_copy(k)  # the nearest copy: Swedish, Nordic, as it was made (a list answering, not refused)
+            v = (movies if kind == "m" else series)[k]
+            c = (_card_movie if kind == "m" else _card_series)(k, v)  # (a card only for what is shown)
+            if c["k"] in seen:  # the same film or series under another name ("… (SUB)", "… - Un Ragazzo"): its page has them all
+                continue
+            seen.add(c["k"])
+            if c["k"].startswith("iptv:"):
+                unknown.append((kind, k, v))
+            out.append(c)
+            if len(out) >= limit:
+                break
+        if len(q.strip()) >= 3:  # (not for every letter typed)
+            _look_up_later(unknown[:8])
+        return out
+
+    first = _chosen_first(index, frozenset(chosen))
+    if first:  # the chosen categories first, then the newest: it stops when it has enough
+        for most in (limit * 8, limit * 64):
+            ids = first[1].find(words, most=most)
+            out = cards([first[2][i] for i in ids])
+            if len(out) >= limit or len(ids) < most:
+                return out
+    ids = index.find(words, most=20000)  # (the lines are newest first)
+    return cards(sorted(ids, key=lambda i: rows[i][2]["c"] not in chosen))
+
+
+def _at_once(key: str) -> dict:
+    """A film's or series' page from what is here already (name, year, poster, category): no list or TMDB is
+    asked, so it is there in a few ms, and the page shows it while the rest is fetched (0.5 s the first time).
+    The whole answer when that is here already."""
+    film = key in movies
+    v = movies.get(key) if film else series.get(key)
+    if not v:
+        raise HTTPException(404, "No such title.")
+    hit = _info.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    cat = shown_cat("m" if film else "s", v)
+    out = {"id": key, "title": shown(v["n"]), "year": v.get("y") or None, "poster": img(v.get("i"), "w500") or img((_posters.get(key) or [0, ""])[1], "w500"),
+           "rating": _rating(v.get("r") or 0), "category": cat, "category_label": label(cat, "m" if film else "s"), "twin": twin(key) or "", "brief": True}
+    if not film:
+        out["seasons"] = []
+    return out
 
 
 @router.get("/api/iptv/film/{vid}")
-def api_film(vid: str):
+def api_film(vid: str, brief: int = 0):
+    """brief: what is known without asking anyone (see _at_once)."""
     if not VID_RE.match(vid) or "-m" not in vid:
         raise HTTPException(404)
-    return film_info(vid)
+    if brief:
+        return _mine(_at_once(_instead(vid) or vid))
+    out = _mine(film_info(_instead(vid) or vid))  # (its "id" says which copy it is)
+    vs = versions(out["id"])
+    return out | {"versions": vs} if len(vs) > 1 else out
 
 
 @router.get("/api/iptv/serie/{serid}")
-def api_series(serid: str):
+def api_series(serid: str, brief: int = 0):
     if not SER_RE.match(serid):
         raise HTTPException(404)
+    first = _instead(serid) or serid
+    if brief:
+        return _mine(_at_once(first))
     try:
-        return series_info(serid)
+        out = _mine(series_info(first))  # (its "id" says which copy it is)
+        vs = versions(out["id"])
+        return out | {"versions": vs} if len(vs) > 1 else out
     except httpx.HTTPError as e:
+        other = twin(serid)
+        if other and other != first:
+            try:
+                return _mine(series_info(other))
+            except httpx.HTTPError:
+                pass
         raise HTTPException(502, "The list didn't answer.") from e
 
 
@@ -1603,11 +2733,19 @@ def api_featured():
 
 
 @router.get("/api/iptv/vod/{vid}")
-def api_play(vid: str, at: float = -1):
+def api_play(vid: str, at: float = -1, force: int = 0):
     """What the player needs to start a film or episode. at >= 0 (where it starts, in seconds): the pieces from
     there are begun at once, so the first is nearly ready when the player asks for it."""
+    other = _instead(vid) or _taken(vid) or _other_version(vid)
+    if other:
+        return {"instead": other}  # its list isn't answering, is taken, or won't give this copy: the player opens another
+    sid = iptv.list_of(vid)
+    if not force and iptv.in_use(sid, but={vid}):  # only this list has it: playing it here ends what plays there
+        return {"busy": iptv.name_of(iptv.used_by(sid, but={vid})) or "något annat"}
+    iptv.take(vid)  # this device's turn on the list from now (and stop_others, through its hook)
     stop_others(vid)
     if at >= 0:
+        _starting[vid] = time.time()
         _pool.submit(warm, vid, at)  # pieces from there begin while the details are gathered
     return play_info(vid)
 
@@ -1616,12 +2754,14 @@ def api_play(vid: str, at: float = -1):
 def api_stop(vid: str):
     """The player closed: stop making pieces now, so the next film or channel has the list's connection
     (otherwise it is held for up to a minute and a half). The pieces made are kept."""
+    iptv.released(vid)
+    if iptv.watched_by_others(vid):
+        return {"ok": True}  # (another screen is watching the same film: it goes on being made)
     with _runs_lock:
         r = _runs.get(vid)
         if r and r.running():
             r.stolen = True
             r.proc.kill()
-    iptv.released(vid)
     return {"ok": True}
 
 
@@ -1650,15 +2790,19 @@ def api_ready(items: list[dict]):
 
 
 @router.get("/iptv/v/{vid}/index.m3u8")
-def vod_playlist(vid: str):
+def vod_playlist(vid: str, mp4: int = 0):
     d = play_info(vid)["duration"]
     if not d:
         raise HTTPException(502, "The film's length is unknown.")
     n = math.ceil(d / SEG)
     lines = ["#EXTM3U", "#EXT-X-VERSION:6", f"#EXT-X-TARGETDURATION:{math.ceil(SEG)}", "#EXT-X-PLAYLIST-TYPE:VOD",
              "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    q = ""
+    if mp4 and iptv.mp4_wanted(vid):  # for a TV that unpacks MPEG-TS too slowly (iptv.py, "MP4 pieces")
+        q = "?mp4=1"
+        lines.append('#EXT-X-MAP:URI="init.mp4"')
     for k in range(n):
-        lines += [f"#EXTINF:{min(SEG, d - k * SEG):.3f},", f"{k}.ts"]
+        lines += [f"#EXTINF:{min(SEG, d - k * SEG):.3f},", f"{k}.ts{q}"]
     lines.append("#EXT-X-ENDLIST")
     return PlainTextResponse("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl",
                              headers={"Cache-Control": "no-store"})
@@ -1668,7 +2812,7 @@ def vod_playlist(vid: str):
 def vod_audio_playlist(vid: str):
     """For the English transcriber: the same pieces, read without moving the encoder (the account has one
     connection, so it can't read the film from the list beside the player)."""
-    text = vod_playlist(vid).body.decode()
+    text = vod_playlist(vid, 0).body.decode()
     r = _runs.get(vid)
     k = r.stretch() if r else 0
     if k:  # from the stretch the player is in: ffmpeg would try each piece before it, ~6 s for a film's middle
@@ -1680,11 +2824,39 @@ def vod_audio_playlist(vid: str):
                              headers={"Cache-Control": "no-store"})
 
 
+def _piece_key(f: Path) -> str:
+    return f"{f}|{f.stat().st_mtime_ns}"  # (a piece is made again when another sound track is chosen)
+
+
+@router.get("/iptv/v/{vid}/init.mp4")
+def vod_init(vid: str):
+    """The header the film's MP4 pieces share: that of a piece already made, else of the one being made first
+    (asking for any other would move the encoder away from where the player starts)."""
+    if not is_vod(vid):
+        raise HTTPException(404)
+    r = _runs.get(vid)
+    made = sorted(r.dir.glob("s*.ts")) if r else []
+    f = made[0] if made else piece(vid, r.first if r else 0)
+    iptv._mp4_state(vid, "v")["seed"] = (_piece_key(f), f.read_bytes)
+    try:
+        return Response(iptv.mp4_init(vid, "v"), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise iptv._mp4_failed(vid, e)
+
+
 @router.get("/iptv/v/{vid}/{n}.ts")
-def vod_piece(vid: str, n: int, follow: int = 0):
+def vod_piece(vid: str, n: int, follow: int = 0, mp4: int = 0):
     if not is_vod(vid) or n < 0:
         raise HTTPException(404)
     f = follow_piece(vid, n) if follow else piece(vid, n)
+    if mp4:
+        try:
+            return Response(iptv.mp4_piece(vid, "v", _piece_key(f), f.read_bytes), media_type="video/mp4",
+                            headers={"Cache-Control": "no-store"})
+        except Exception as e:
+            raise iptv._mp4_failed(vid, e)
     return FileResponse(f, media_type="video/mp2t", headers={"Cache-Control": "no-store"})
 
 
@@ -1694,8 +2866,24 @@ _featured: list = [0.0, []]
 def featured(n: int = 4) -> list[dict]:
     """A few of the newest titles in the chosen rows that have a wide picture and a trailer, for the start
     page's big banner. Worked out at most every six hours (TMDB answers are kept a day anyway)."""
-    if time.time() - _featured[0] < 6 * 3600 and _featured[1]:
-        return _featured[1]
+    if not _featured[0]:
+        return lock.as_locked(_featured_make, n)  # (kept for every device: nothing a locked one may not see)
+    if time.time() - _featured[0] >= 6 * 3600 and not _featured_making[0]:
+        _featured_making[0] = True  # the one there is, once more, while a new one is put together behind it
+
+        def again() -> None:
+            try:
+                lock.as_locked(_featured_make, n)
+            except Exception as e:
+                log.info("the banner's films were not chosen anew: %s", e)
+                _featured[0] = time.time() - 6 * 3600 + 600
+            finally:
+                _featured_making[0] = False
+        quick.later(again)
+    return _featured[1]
+
+
+def _featured_make(n: int) -> list[dict]:
     out = []
     for ck in chosen_cats():
         got = 0
@@ -1718,8 +2906,11 @@ def featured(n: int = 4) -> list[dict]:
                 break
         if len(out) >= n:
             break
-    _featured[:] = [time.time(), out[:n]]
+    _featured[:] = [time.time() - (0 if out else 6 * 3600 - 600), out[:n]]  # (none found: looked for again in ten minutes, not by every visit)
     return out[:n]
+
+
+_featured_making = [False]
 
 
 @router.get("/api/iptv/poster/{key}")

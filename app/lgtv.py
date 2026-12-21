@@ -15,12 +15,13 @@ The webOS app itself (dist/*.ipk, made by tools/make_lg_ipk.py) only opens this 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import threading
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from . import config
 
@@ -29,6 +30,7 @@ WEB = config.STATIC_DIR / "web"
 LG = config.STATIC_DIR / "lg"
 
 router = APIRouter()
+log = logging.getLogger("lgtv")
 
 # ---------------------------------------------------------------- parsing
 
@@ -365,7 +367,7 @@ def _selectors(sel: str) -> list[str]:
     out = []
     for s in _split_top(sel, ","):
         s = " ".join(s.split())
-        if not s or ":has(" in s or ":is(" in s or ":where(" in s:
+        if not s or ":has(" in s or ":is(" in s or ":where(" in s or ":fullscreen" in s:
             continue
         s = s.replace(":focus-visible", ":focus")
         if s not in out:
@@ -383,6 +385,16 @@ def _weight(v: str) -> str:
     except ValueError:
         return v
     return str(int(min(900, max(100, int(n / 100 + 0.5) * 100))))  # 650 -> 700 (not round(): it rounds half to even)
+
+
+def _tv_text(size: str) -> str:
+    """Text a step bigger than on a computer: the TV is read from across the room. Small text grows most;
+    the big headings are big enough."""
+    m = re.fullmatch(r"(\d*\.?\d+)px", size.strip())
+    if not m:
+        return size
+    px = float(m.group(1))
+    return f"{round(px * (1.2 if px <= 24 else 1.12 if px <= 34 else 1.06 if px <= 46 else 1.0), 1):g}px"
 
 
 def convert_css(css: str) -> str:
@@ -475,6 +487,8 @@ def convert_css(css: str) -> str:
                 continue
             if p == "font-weight":
                 v = _weight(v)
+            if p == "font-size" and not any("subs" in x for x in sels):  # (the subtitles have their own three sizes)
+                v = _tv_text(v)
             if p == "overflow-wrap" and "anywhere" in low:
                 p, v = "word-wrap", "break-word"
             if p in ("animation", "animation-name", "animation-duration", "columns", "filter", "user-select",
@@ -543,16 +557,24 @@ def index_html() -> str:
     html = (WEB / "index.html").read_text(encoding="utf-8")
     v = {name: _stamp(LG / name) for name in ("compat.js", "remote.js", "tv.css")}
     v["app.js"] = _stamp(WEB / "app.js")
-    v["app.css"] = _stamp(WEB / "app.css")
+    v["app.css"] = hashlib.md5(app_css()).hexdigest()[:10]  # (of what the TV is given: a change in the conversion counts too)
     html = re.sub(r'<meta name="viewport"[^>]*>', '<meta name="viewport" content="width=1920, user-scalable=no">', html)
     html = re.sub(r'<link rel="stylesheet" href="app\.css[^"]*">',
                   f'<link rel="stylesheet" href="app.css?v={v["app.css"]}">\n'
                   f'<link rel="stylesheet" href="tv.css?v={v["tv.css"]}">', html)
     html = re.sub(r'<link rel="(?:preconnect|icon|alternate icon)"[^>]*>\n?', "", html)
-    head = ('<script>window.LG_TV = 1;</script>\n'
-            '<script src="/tv/lib/core-js.min.js"></script>\n'
+    # hls.js (0.6 MB) is fetched when something is first played, not at every start (app.js: needHls)
+    html = html.replace('<script src="/tv/lib/hls.min.js"></script>\n', "", 1)
+    # core-js (274 KB) comes with the video library (app.js: needHls), not at every start: running it held the
+    # start page back ~0.85 s on the simulated TV, and the page's own code needs none of it (static/lg/compat.js).
+    head = (f'<script>window.LG_TV = 1; window.LG_HLS = "/tv/lib/hls.min.js"; window.LG_CORE = "/tv/lib/core-js.min.js?v={_worker_stamp()}"; '
+            f'window.LG_HLS_WORKER = "/lg/hls-worker.js?v={_worker_stamp()}";</script>\n'
             f'<script src="compat.js?v={v["compat.js"]}"></script>\n')
     html = html.replace("<title>", head + "<title>", 1)
+    # The start page's first rows only, and fewer films in each row: the TV reads 1 KB in about 15 ms (app.js: homePage)
+    early = "'/api/browse/home': fetch('/api/browse/home'), '/api/iptv/vod/rows': fetch('/api/iptv/vod/rows')"
+    html = html.replace(early, "'/api/browse/home?rows=3': fetch('/api/browse/home?rows=3'), "
+                               "'/api/iptv/vod/rows?per=12': fetch('/api/iptv/vod/rows?per=12')", 1)
     html = re.sub(r'<script src="app\.js[^"]*"></script>',
                   f'<script src="app.js?v={v["app.js"]}"></script>\n'
                   f'<script src="remote.js?v={v["remote.js"]}"></script>', html)
@@ -560,10 +582,30 @@ def index_html() -> str:
 
 
 @router.get("/lg", include_in_schema=False)
+def lg_bare():
+    return RedirectResponse("/lg/")  # (without the slash the page's own files would be asked for beside it, not in it)
+
+
 @router.get("/lg/", include_in_schema=False)
 @router.get("/lg/index.html", include_in_schema=False)
 def lg_index():
     return HTMLResponse(index_html())
+
+
+@router.get("/api/lg/version", include_in_schema=False)
+def lg_version():
+    """A fingerprint of the TV's page and so of every file in it: the app asks now and then, and starts again
+    when it changes (static/web/app.js: lookForUpdate)."""
+    return {"v": hashlib.sha1(index_html().encode("utf-8")).hexdigest()[:16]}
+
+
+@router.post("/api/lg/report", include_in_schema=False)
+async def lg_report(request: Request):
+    """What the TV says about itself and how long its key presses took (static/lg/remote.js): into the log,
+    since nobody can look inside the TV."""
+    text = (await request.body())[:12000].decode("utf-8", "replace")
+    log.info("tv: %s", " ".join(text.split()))
+    return {"ok": True}
 
 
 @router.get("/lg/app.css", include_in_schema=False)
@@ -571,10 +613,51 @@ def lg_css():
     return Response(app_css(), media_type="text/css; charset=utf-8")
 
 
+TVLIB = config.STATIC_DIR / "tv" / "lib"
+_worker = {"stamp": "", "body": ""}
+
+
+def _worker_stamp() -> str:
+    return hashlib.md5((_stamp(TVLIB / "hls.min.js") + _stamp(TVLIB / "core-js.min.js") + "2").encode()).hexdigest()[:10]
+
+
+def hls_worker() -> str:
+    """hls.js's own worker, as it would build it itself, with core-js in front. The video library unpacks every
+    piece of an IPTV stream in script; on the TV's one page thread that took 2 s of every 6 for a 720p film and
+    5-8 s of every 10 for a 1080p channel, which never caught up. Its worker does that on another thread, but in the
+    TV's browser (Chromium 38) the worker stopped with "undefined is not a function": newer functions the library
+    uses are added to the page by core-js, and nothing added them in the worker."""
+    stamp = _worker_stamp()
+    if _worker["stamp"] != stamp:
+        core = (TVLIB / "core-js.min.js").read_text(encoding="utf-8")
+        hls = re.sub(r"\s*//# sourceMappingURL=\S+\s*$", "", (TVLIB / "hls.min.js").read_text(encoding="utf-8")).strip()
+        if not (hls.startswith("!function e(t){") and hls.endswith("}(!1);")):
+            raise ValueError("hls.min.js isn't built the way the worker is made from")
+        _worker.update(stamp=stamp, body="var LG_JSON=[JSON.parse,JSON.stringify];\n" + core + "\n;JSON.parse=LG_JSON[0];JSON.stringify=LG_JSON[1];"
+                                         "var exports={};var module={exports:exports};function define(f){f()};define.amd=true;("
+                                         + hls[1:-len("(!1);")] + ")(true);\n")
+    return _worker["body"]
+
+
+@router.get("/lg/hls-worker.js", include_in_schema=False)
+def lg_hls_worker():
+    return Response(hls_worker(), media_type="application/javascript; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@router.get("/api/lg/probe", include_in_schema=False)
+def lg_probe():
+    """About 10 KB of the kind of text the app reads, for the TV to time itself on (static/lg/remote.js: runProbe)."""
+    return [{"title": f"Programmet {i} på hösten", "sub": "Säsong 2 · Avsnitt 7", "path": f"/video/x{i:05d}/programmet-{i}",
+             "img": f"https://example.invalid/bild/{i * 7919:08d}/wide.jpg", "rating": 7.1, "k": f"tv:{i}"} for i in range(60)]
+
+
 @router.get("/lg/{name}", include_in_schema=False)
 def lg_file(name: str):
-    if name in ("compat.js", "remote.js", "tv.css"):
+    if name in ("compat.js", "remote.js", "tv.css", "probe.js"):
         return FileResponse(LG / name)
-    if "/" not in name and (WEB / name).is_file():  # app.js … from the web app
+    # (A plain file name and nothing else: with a backslash in it, Windows walks out of the folder, and any
+    #  device at home could read any file on this PC.)
+    if re.fullmatch(r"[\w-][\w.-]*", name) and ".." not in name and (WEB / name).is_file():  # app.js … from the web app
         return FileResponse(WEB / name)
     raise HTTPException(404)

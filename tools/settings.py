@@ -36,6 +36,9 @@ FIELDS = [
     ("TMDB_API_KEY", "TMDB key", False,
      "TMDB (free), for ratings, themed rows and better subtitle searches: sign up at themoviedb.org,\n"
      "then https://www.themoviedb.org/settings/api (either the API Key or the Read Access Token)."),
+    ("YOUTUBE_API_KEY", "YouTube API key", False,
+     "YouTube (free), for searching YouTube: at https://console.cloud.google.com make a project, turn on\n"
+     "\"YouTube Data API v3\", then Credentials -> Create credentials -> API key."),
 ]
 NAMES = [f[0] for f in FIELDS]
 
@@ -99,6 +102,15 @@ def check(values: dict[str, str]) -> list[tuple[str, bool | None, str]]:
             out.append(("TMDB", True, "works"))
         except Exception as e:
             out.append(("TMDB", False, f"didn't accept the key ({str(e)[:80]})"))
+    if not getattr(config, "YOUTUBE_API_KEY", ""):
+        out.append(("YouTube", None, "not set up"))
+    else:
+        from app import youtube
+        try:
+            youtube._get("videos", part="id", id="jNQXAC9IVRw")
+            out.append(("YouTube", True, "works"))
+        except Exception as e:
+            out.append(("YouTube", False, f"didn't accept the key ({str(e)[:80]})"))
     return out
 
 

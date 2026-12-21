@@ -9,6 +9,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 import httpx
+from . import net
 
 VIDEO_API = "https://api.svt.se/video/"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -82,7 +83,7 @@ def resolve(url: str = "", svt_id: str | None = None, hints: dict | None = None)
     elif not svt_id:
         raise SvtError("Nothing to look up.")
 
-    with httpx.Client(headers=UA, follow_redirects=True, timeout=20) as client:
+    with net.client(headers=UA, follow_redirects=True, timeout=20) as client:
         if url:
             try:
                 page = _details_from_page(url, client)
@@ -145,6 +146,6 @@ def resolve(url: str = "", svt_id: str | None = None, hints: dict | None = None)
 
 
 def fetch_text(url: str) -> str:
-    r = httpx.get(url, headers=UA, timeout=30, follow_redirects=True)
+    r = net.get(url, headers=UA, timeout=30, follow_redirects=True)
     r.raise_for_status()
     return r.content.decode("utf-8", errors="replace")

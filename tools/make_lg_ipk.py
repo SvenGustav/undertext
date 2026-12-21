@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "se.hemma.svengustav"
-VERSION = "1.0.0"
+VERSION = "1.1.2"  # (a new version makes the TV show a new icon)
 TITLE = "sven play"
 BRAND = ROOT / "static" / "web" / "brand"
 
@@ -137,7 +137,7 @@ def lan_server() -> str:
 
 
 def icon(size: int) -> bytes:
-    """The app's icon (the green play mark on dark), made from the logo by hand: static/web/brand/icon-<size>.png."""
+    """The app's icon (the red play mark on dark), made from the logo by hand: static/web/brand/icon-<size>.png."""
     return (BRAND / f"icon-{size}.png").read_bytes()
 
 

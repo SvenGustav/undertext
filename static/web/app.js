@@ -13,6 +13,52 @@
   var VIDEO_API = 'https://api.svt.se/video/';
   var IS_XBOX = /Xbox/i.test(navigator.userAgent);
   var IS_TV = !!window.LG_TV;  // /lg/: an old LG TV and its remote (static/lg/remote.js)
+  /* The TV adds to a page (more rows, more tiles) while the remote rests: drawing three rows takes it 150 ms and
+     more, which was felt as a slow key press when it fell in the middle of one. Only when the end of what is
+     drawn is about to come on screen does it draw at once. */
+  var lastKeyAt = 0, lastTypeAt = 0;  // (the TV's keyboard types without key presses: lastTypeAt is the search box's last letter)
+  function typing() { return IS_TV && Date.now() - lastTypeAt < 900; }
+  if (IS_TV) { window.addEventListener('keydown', function () { lastKeyAt = Date.now(); }, true); }
+  function roomBelow(el, screens) {  // true when `el` ends within that many screens below the top of the screen
+    return el.getBoundingClientRect().bottom < window.innerHeight * screens;
+  }
+  function mayDraw(el) { return !typing() && (roomBelow(el, 1.4) || (Date.now() - lastKeyAt > 350 && roomBelow(el, 4))); }
+  // How far down the page is. On the TV nothing scrolls: static/lg/compat.js moves the page itself (TVPAGE),
+  // and window.scrollTo there moves it the same way.
+  function pageY() { return window.TVPAGE ? window.TVPAGE.y : window.scrollY; }
+  /* The TV lays out and paints close to a millisecond an element, and a page of rows has a thousand: showing it
+     again (Back from a film) took over a second. Rows well outside the screen keep their place and height but
+     are not laid out at all (`far`, static/lg/tv.css); they come back before the page reaches them. */
+  function cull(only) {  // only: just bring back what is near (while the remote is moving); else also put away what is far
+    if (!IS_TV) { return; }
+    var rows = $('view').querySelectorAll('.row'), vh = window.innerHeight || 1080, box = [], i, r, far;
+    for (i = 0; i < rows.length; i++) { box.push(rows[i].getBoundingClientRect()); }  // (all read first, then written: one layout)
+    for (i = 0; i < rows.length; i++) {
+      r = rows[i]; far = box[i].bottom < -0.7 * vh || box[i].top > 1.8 * vh;
+      if (far === !!r._far || (far && only) || (far && !box[i].height) || (far && r.contains(document.activeElement))) { continue; }
+      r._far = far;
+      if (far) { r.style.height = box[i].height + 'px'; r.classList.add('far'); }
+      else { r.classList.remove('far'); r.style.height = ''; }
+    }
+  }
+  if (IS_TV) {
+    window.addEventListener('scroll', function () { cull(true); }, true);
+    setInterval(function () { if (Date.now() - lastKeyAt > 600 && !document.hidden) { cull(false); } }, 1000);
+  }
+  function tvFocus(el) { if (window.TV_FOCUS) { window.TV_FOCUS(el); } else if (IS_TV && el && el.focus) { el.focus(); } }  // (the remote's marker, put back on something drawn again)
+  /* Kanaler on the TV: the list of groups on the left stays on the screen while the channels move past it (on a
+     computer the browser does that itself: "sticky", which the TV doesn't know). */
+  var tvSide = null;
+  function sideStay() {
+    var el = tvSide;
+    if (!el || !document.body.contains(el) || !el.offsetHeight) { return; }
+    var was = el._ty || 0, home = el.getBoundingClientRect().top - was;  // where it would be if it moved with the page
+    var ty = Math.max(0, Math.round(92 - home));
+    if (ty === was) { return; }
+    el._ty = ty;
+    el.style.webkitTransform = el.style.transform = ty ? 'translate3d(0,' + ty + 'px,0)' : '';
+  }
+  if (window.TVPAGE) { window.addEventListener('scroll', sideStay); }
 
   /* ================================================================ helpers */
   function $(id) { return document.getElementById(id); }
@@ -43,21 +89,56 @@
     down: '<svg viewBox="0 0 24 24"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>',
     sound: '<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>'
   };
+  // The TV gets pictures at the size it shows them: far fewer points to unpack and no shrinking, which is most of
+  // what its slow processor does while one moves around. (SVT's picture service makes any width.)
+  var TV_W = { 640: 352, 960: 600, 400: 220 };
   function img(ref, w, kind) {
-    if (typeof ref === 'string') { return ref; }  // a whole address (e.g. from the server)
+    var want = IS_TV ? (w < 1280 ? TV_W[w] || w : 1280) : 0;
+    if (typeof ref === 'string') {  // a whole address (e.g. from the server)
+      if (!want) { return ref; }
+      // (the addresses SVT's own lists carry ask for 720 to 1144 points across, for a tile 210 to 290 wide)
+      var tmdb = want <= 230 ? 185 : want <= 352 ? 300 : want <= 600 ? 500 : 0;
+      return ref.replace(/(svtstatic\.se\/image\/[a-z]+\/)(\d+)\//, function (m, a, n) { return +n > want ? a + want + '/' : m; })
+                .replace(/(image\.tmdb\.org\/t\/p\/w)(\d+)\//, function (m, a, n) { return tmdb && +n > tmdb ? a + tmdb + '/' : m; });
+    }
+    if (want) { w = want; }
     return ref ? 'https://www.svtstatic.se/image/' + (kind || 'wide') + '/' + w + '/' + ref[0] + '/' + ref[1] : '';
   }
   function picture(ref, w, kind, alt, fallback) {  // fallback: a second address to try when the first doesn't load
     // On the TV the row pictures wait (data-src) until remote.js sees them near the screen: it has no lazy loading.
     var later = IS_TV && w < 1280;
     var i = h('img', { alt: alt || '', loading: w >= 1280 ? 'eager' : 'lazy', decoding: 'async', src: later ? null : img(ref, w, kind), 'data-src': later ? img(ref, w, kind) : null });
-    i.addEventListener('load', function () { i.classList.add('ok'); });
+    i.addEventListener('load', function () {
+      i.classList.add('ok');
+      if (IS_TV) { var ph = i.parentNode && i.parentNode.querySelector('.ph'); if (ph) { ph.style.display = 'none'; } }  // (covered now: one thing less to draw)
+    });
     i.addEventListener('error', function () { if (fallback) { i.src = img(fallback, w, kind); fallback = null; } else { i.remove(); } });
     return i;
   }
+  /* Asked ahead (the TV): a page's data is fetched before the page is opened, the tabs' when the app is idle
+     and a title's while the focus rests on its tile, so opening the page doesn't wait for the network. Only
+     fetched, though: the TV takes about 15 ms to read 1 KB of an answer, with everything else stopped meanwhile,
+     so it is read when the page is opened (reading every answer ahead made moving around stop and start).
+     An answer is used for as long as it was asked to be kept. */
+  var PRE = {};
+  function ahead(path, ttl) {
+    var now = Date.now(), p = PRE[path];
+    if (p && p.until - now > ttl / 2) { return; }
+    var keys = Object.keys(PRE);
+    if (keys.length > 24) { keys.sort(function (a, b) { return PRE[a].until - PRE[b].until; }); delete PRE[keys[0]]; }
+    delete PRE[path];
+    var raw = fetchIn(path, null, 20000);
+    raw.catch(function () { if (PRE[path] && PRE[path].raw === raw) { delete PRE[path]; } });
+    PRE[path] = { until: now + ttl, raw: raw, p: null };
+  }
   function api(path, opts) {
-    var early = !opts && window.EARLY && window.EARLY[path];  // asked by index.html before this file arrived
-    if (early) { delete window.EARLY[path]; }
+    var kept = null;
+    if (!opts && PRE[path]) {
+      if (PRE[path].until > Date.now()) { kept = PRE[path]; if (kept.p) { return kept.p; } }
+      else { delete PRE[path]; }
+    }
+    var early = kept ? kept.raw : !opts && window.EARLY && window.EARLY[path];  // asked ahead, or by index.html before this file arrived
+    if (early && !kept) { delete window.EARLY[path]; }
     var read = !opts || !opts.method || opts.method === 'GET', tries = 0;
     function once() {
       var f = early || fetchIn(path, opts, read ? 20000 : 45000); early = null;
@@ -72,17 +153,20 @@
     // even an error, is final: the server says what went wrong.
     function attempt() {
       return once().catch(function (e) {
-        if (!read || e.status || tries >= 2) { throw e; }
+        if (!read || e.status || tries >= 2 || (opts && opts.once)) { throw e; }
         tries++;
         return new Promise(function (ok) { setTimeout(ok, tries * 1500); }).then(attempt);
       });
     }
-    return attempt();
+    var out = attempt();
+    if (kept) { kept.p = out; out.catch(function () { if (PRE[path] === kept) { delete PRE[path]; } }); }
+    return out;
   }
   function fetchIn(path, opts, ms) {  // fetch, given up after ms: a lost connection can otherwise leave it hanging
-    if (!window.AbortController) { return fetch(path, opts); }
-    var c = new AbortController(), o = {}, k, t = setTimeout(function () { c.abort(); }, ms);
+    var o = { credentials: 'same-origin' }, k;  // (the parental lock knows the device by its cookie; older browsers leave it out unasked)
     for (k in opts || {}) { o[k] = opts[k]; }
+    if (!window.AbortController) { return fetch(path, o); }
+    var c = new AbortController(), t = setTimeout(function () { c.abort(); }, ms);
     o.signal = c.signal;
     return fetch(path, o).then(function (r) { clearTimeout(t); return r; },
       function (e) { clearTimeout(t); throw e && e.name === 'AbortError' ? new Error('ingen kontakt med servern') : e; });
@@ -117,16 +201,108 @@
     } catch (e) { return null; }
   }
 
+  /* Swedish order (å ä ö last). The collator is made once: with localeCompare an old browser makes one for every
+     comparison, and sorting A–Ö took the TV's browser seconds, in which nothing answered. */
+  var SV = window.Intl && Intl.Collator ? new Intl.Collator('sv') : null;
+  function bySv(a, b) { return SV ? SV.compare(a, b) : a.localeCompare(b); }
+  /* The TV says what took long (static/lg/remote.js sends it to the server's log): `spent('rows', t0)`. */
+  function spent(label, t0) { if (window.TV_SPENT) { window.TV_SPENT(label, Date.now() - t0); } }
+  /* The layout a drawing causes, timed apart: from the drawing's end to the first moment after the next frame. (It was
+     forced at once to time it, el.offsetHeight: a second layout of the whole page whenever more was drawn after it,
+     0.6 s of the TV's 1.6 s opening Kanaler.) */
+  function laid(el, t0) {
+    if (!window.TV_SPENT) { return; }
+    spent('add', t0);
+    var t1 = Date.now();
+    requestAnimationFrame(function () { setTimeout(function () { spent('layout', t1); }, 0); });
+  }
+
   /* ================================================================ watch progress */
   function progressAll() { return store('progress') || {}; }
-  function progressOf(id) { return id ? progressAll()[id] : null; }
+  /* A film that two lists have is one film: what was watched of either copy counts for both (the newest). */
+  function twins() { return store('twins') || {}; }
+  function noteTwin(a, b) {
+    var t = twins(), keys;
+    if (!a || !b || a === b || t[a] === b) { return; }
+    t[a] = b; t[b] = a;
+    keys = Object.keys(t); keys.slice(0, Math.max(0, keys.length - 600)).forEach(function (k) { delete t[k]; });
+    store('twins', t);
+  }
+  function progressOf(id) {
+    if (!id) { return null; }
+    var all = progressAll(), p = all[id], t = twins()[id], q = t ? all[t] : null;
+    return q && (!p || q.at > p.at) ? q : p;
+  }
+  function carryProgress(from, to) {  // the same film in another list (the first one's isn't answering, or is in use): on from where it was
+    var all = progressAll(), p = all[from];
+    noteTwin(from, to);
+    if (p && !all[to]) { saveProgress(to, p); }
+  }
   function saveProgress(id, data) {
     var all = progressAll(), keys;
     all[id] = data;
     keys = Object.keys(all).sort(function (a, b) { return all[b].at - all[a].at; });
     keys.slice(200).forEach(function (k) { delete all[k]; });
     store('progress', all);
+    pushSoon(id, P.open ? 30000 : 2000);
   }
+  /* "Fortsätt titta" follows from one device to the next: what is watched here is sent to the server (while
+     playing, every half minute; at once when the player closes), and what the other devices have sent since is
+     asked for when the start page or Min lista shows. The newest note of a title counts. A device can keep to
+     itself (Min lista): it then neither sends nor asks. */
+  var SYNC = { dirty: {}, gone: {}, timer: 0, pulling: false, pulled: 0 };
+  function shares() { return store('share') !== false; }
+  function pushSoon(id, wait) {
+    if (!shares()) { return; }
+    SYNC.dirty[id] = 1;
+    if (!SYNC.timer) { SYNC.timer = setTimeout(pushNow, wait); }
+  }
+  function dropShared(id) {  // a note taken away here (its title is under another id now) is taken away on the other devices too
+    SYNC.gone[id] = Date.now();
+    pushSoon(id, 2000);
+  }
+  function pushNow(leaving) {
+    clearTimeout(SYNC.timer); SYNC.timer = 0;
+    var ids = Object.keys(SYNC.dirty), all = progressAll(), items = {}, n = 0, body;
+    SYNC.dirty = {};
+    if (!shares()) { return; }
+    ids.forEach(function (k) {
+      if (all[k]) { items[k] = all[k]; n++; } else if (SYNC.gone[k]) { items[k] = { at: SYNC.gone[k], gone: 1 }; n++; }
+    });
+    if (!n) { return; }
+    body = JSON.stringify({ now: Date.now(), items: items });
+    if (leaving === true && navigator.sendBeacon && window.Blob) {
+      try { if (navigator.sendBeacon('/api/progress', new Blob([body], { type: 'application/json' }))) { return; } } catch (e) {}
+    }
+    fetchIn('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }, 15000)
+      .catch(function () { ids.forEach(function (k) { SYNC.dirty[k] = 1; }); });  // (sent with the next one)
+  }
+  function pullProgress(then) {
+    if (!shares() || SYNC.pulling || Date.now() - SYNC.pulled < 60000) { return; }
+    SYNC.pulling = true; SYNC.pulled = Date.now();
+    var since = store('progSince') || 0;
+    if (!since) { Object.keys(progressAll()).forEach(function (k) { SYNC.dirty[k] = 1; }); pushNow(); }  // the first time: what this device has
+    fetchIn('/api/progress?gone=1&since=' + since + '&now=' + Date.now() + '&limit=' + (IS_TV ? 40 : 200), null, 15000).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (d) {
+      SYNC.pulling = false;
+      if (!d || !d.items) { return; }
+      var all = progressAll(), changed = 0, k, keys;
+      for (k in d.items) {
+        if (d.items[k].gone) {  // taken away on another device since it was watched here
+          if (all[k] && d.items[k].at >= all[k].at && !(P.open && P.id === k)) { delete all[k]; changed++; }
+        } else if ((!all[k] || d.items[k].at > all[k].at + 1000) && !(P.open && P.id === k)) { all[k] = d.items[k]; changed++; }
+      }
+      if (changed) {
+        keys = Object.keys(all).sort(function (a, b) { return all[b].at - all[a].at; });
+        keys.slice(200).forEach(function (x) { delete all[x]; });
+        store('progress', all);
+      }
+      store('progSince', d.now);
+      if (changed && then) { then(); }
+    }).catch(function () { SYNC.pulling = false; });
+  }
+  window.addEventListener('pagehide', function () { pushNow(true); });
   function watchedShows(n) {  // programmes watched most recently, newest first (finished ones too)
     var all = progressAll(), out = [];
     Object.keys(all).map(function (k) { return all[k]; }).sort(function (a, b) { return b.at - a.at; }).forEach(function (p) {
@@ -158,18 +334,69 @@
     show();
     return b;
   }
+  /* "Fortsätt titta": for each series the episode watched last decides. Half seen: that one. Seen to the end: the
+     episode after it (a series left at the credits used to fall out of the row, and had to be searched for again). */
   function continueItems() {
-    var all = progressAll(), seen = {}, out = [];
+    var all = progressAll(), seen = {}, out = [], tw = twins();
     Object.keys(all).map(function (k) { all[k].video = k; return all[k]; })
       .sort(function (a, b) { return b.at - a.at; })
       .forEach(function (p) {
-        var key = p.showPath || p.video;
-        if (p.done || seen[key] || !p.d) { return; }
-        seen[key] = true;
+        var key = p.showPath || p.video, n = p.next, q;
+        if (seen[key] || !p.d || (tw[p.video] && seen['v ' + tw[p.video]])) { return; }  // (the other list's copy of it is there already)
+        seen[key] = true; seen['v ' + p.video] = true;
+        if (p.done) {
+          q = n && n.video ? all[n.video] : null;
+          if (!n || !n.video || (q && q.done)) { return; }  // a film, the last episode, or the next one seen already
+          if (!q) { q = { title: n.title, show: n.show || p.show, sub: n.sub, img: n.img || p.img, path: n.path, showPath: n.showPath || p.showPath, sn: n.sn, en: n.en, next: n.next }; }
+          p = q; p.video = n.video;
+        }
         out.push({ title: p.show || p.title, sub: p.show && p.title !== p.show ? p.title : (p.sub || ''), img: p.img, video: p.video,
                    path: p.path, type: 'Episode', resume: p });
       });
     return out;
+  }
+  /* The episode after `id` in its series (null when there is none). A tile knows only one step ahead, so the second
+     episode played in a row had no next one: the player and "Fortsätt titta" ask here. */
+  function nextOf(id, showPath) {
+    var m = /^\/iptv\/serie\/(.+)$/.exec(showPath || '');
+    if (m) {
+      return api('/api/iptv/serie/' + m[1]).then(function (d) {
+        var eps = [], i, n;
+        d.seasons.forEach(function (s) { s.episodes.forEach(function (e) { eps.push(e); }); });
+        for (i = 0; i < eps.length && eps[i].video !== id; i++) {}
+        n = eps[i + 1];
+        return n ? { video: n.video, show: d.title, title: 'S' + n.sn + ' E' + n.en + ' · ' + n.title, img: n.img || d.poster, sn: n.sn, en: n.en, showPath: showPath } : null;
+      }).catch(function () { return null; });
+    }
+    if (!showPath || /^\/(iptv|yt)\//.test(showPath)) { return Promise.resolve(null); }
+    return api('/api/browse/title?path=' + encodeURIComponent(showPath)).then(function (d) {
+      var eps = [], i, n;
+      (d.groups || []).forEach(function (g) { if (g.type !== 'related' && g.type !== 'upcoming') { eps = eps.concat(g.items); } });
+      for (i = 0; i < eps.length && eps[i].video !== id; i++) {}
+      n = eps[i + 1];
+      if (!n || !isPlayable(n)) { return null; }
+      n = metaOf(n); n.show = d.show || d.title; n.showPath = d.path;
+      return n;
+    }).catch(function () { return null; });
+  }
+  /* Series finished with before the next episode was kept: looked up now (at most six, and each at most twice a day). */
+  function mendNext(then) {
+    var all = progressAll(), seen = {}, n = 0;
+    Object.keys(all).sort(function (a, b) { return all[b].at - all[a].at; }).forEach(function (k) {
+      var p = all[k], key = p.showPath || k;
+      if (seen[key]) { return; }
+      seen[key] = true;
+      if (!p.done || p.next || !p.showPath || /^\/iptv\/film\//.test(p.showPath) || n >= 6 || Date.now() - (p.nextAt || 0) < 12 * 3600000) { return; }
+      n++;
+      nextOf(k, p.showPath).then(function (nx) {
+        var now = progressAll();
+        if (!now[k] || now[k].next) { return; }
+        now[k].nextAt = Date.now();
+        if (nx) { now[k].next = nx; }
+        store('progress', now);
+        if (nx) { then(); }
+      });
+    });
   }
 
   /* ================================================================ cards & rows */
@@ -215,10 +442,11 @@
   function keyOf(t) { return t.k || t.path || t.href || t.video || t.id || null; }  // the same title, wherever it is from
   /* Where a card is from, said only where it differs from what is around it: "IPTV" among SVT's programmes,
      "SVT Play" in a row of the IPTV list (a title SVT has too, which plays from SVT). */
-  function sourceTag(t, ctx) { return t.src && t.src !== (ctx || 'svt') ? (t.src === 'iptv' ? 'IPTV' : 'SVT Play') : ''; }
+  var SOURCES = { svt: 'SVT Play', iptv: 'IPTV', youtube: 'YouTube' };
+  function sourceTag(t, ctx) { return t.src && t.src !== (ctx || 'svt') ? SOURCES[t.src] || '' : ''; }
   function posterWide(t) {  // an IPTV poster in a wide box: whole, on a blurred copy of itself
     var u = t.portrait || t.img;
-    return h('div', { class: 'pw' }, [picture(u, 400, 'portrait', '', t.alt), picture(u, 400, 'portrait', t.title, t.alt)]);
+    return h('div', { class: 'pw' }, [IS_TV ? null : picture(u, 400, 'portrait', '', t.alt), picture(u, 400, 'portrait', t.title, t.alt)]);  // (no blur on the TV: no copy)
   }
   function card(t, opts, list) {
     opts = opts || {};
@@ -231,7 +459,7 @@
       t.live ? h('span', { class: 'badge live', text: 'DIREKT' }) : (tag ? h('span', { class: 'badge', text: tag }) : null),
       t.duration && !portrait ? h('span', { class: 'dur', text: t.duration }) : null,
       t.rating && !t.live ? h('span', { class: 'rate', title: 'Betyg på TMDB', text: '★ ' + t.rating.toFixed(1) }) : null,
-      h('span', { class: 'playicon', html: ICON.play }),
+      IS_TV ? null : h('span', { class: 'playicon', html: ICON.play }),  // (a hover mark: the TV has no pointer)
       p && p.d && !p.done ? h('div', { class: 'prog' }, [h('i', { style: 'width:' + Math.min(100, 100 * p.t / p.d).toFixed(1) + '%' })]) : null
     ]);
     if (t.blur) { th.style.background = 'linear-gradient(135deg,#23262a,#2d3136)'; }
@@ -424,6 +652,24 @@
     media.insertBefore(y.f, media.querySelector('.pv-shade') || media.querySelector('.pv-mute'));  // under the name and buttons
     return y;
   }
+  /* What Spela asks SVT first (where the video lies) is asked while the title's page is read, and the list of
+     its versions fetched once from where it lies, so the connection there is open: the picture starts a few
+     tenths of a second sooner. (An old TV plays another way, and is spared the second step.) */
+  var VOD_FORMATS = ['hls-cmaf-avc', 'hls', 'hls-ts-avc', 'hls-cmaf-full'];
+  function aheadPlay(id) {
+    if (!id || /^(vod|iptv|ch|yt)-/.test(id) || P.open || looking()) { return; }
+    var path = VIDEO_API + id, p;
+    ahead(path, 3 * 60000);
+    p = PRE[path];
+    if (IS_TV || !p || p.warmed || !p.raw) { return; }
+    p.warmed = true;
+    p.raw.then(function (r) { return r.clone().json(); }).then(function (j) {
+      var refs = j.videoReferences || [], ref = null;
+      if (j.live) { return; }
+      VOD_FORMATS.forEach(function (f) { if (!ref) { ref = refs.filter(function (r) { return r.format === f; })[0]; } });
+      if (ref && ref.url) { fetch(ref.url).catch(function () {}); }
+    }).catch(function () {});
+  }
   function streamOf(id) {
     return fetch(VIDEO_API + id).then(function (r) { return r.json(); }).then(function (j) {
       if (j.live) { throw new Error('live'); }  // a live broadcast: no preview of that
@@ -480,7 +726,7 @@
       streamOf(inf.video).then(function (st) {
         if (stopped) { return; }
         var start = inf.start != null ? inf.start : st.secs > 300 ? Math.round(Math.min(900, Math.max(60, st.secs * 0.2))) : 0;
-        hls = new window.Hls({ startPosition: start, maxBufferLength: 20, enableCEA708Captions: false, enableWebVTT: false, enableIMSC1: false, capLevelToPlayerSize: true, startLevel: -1, enableWorker: true,
+        hls = new window.Hls({ startPosition: start, maxBufferLength: 20, enableCEA708Captions: false, enableWebVTT: false, enableIMSC1: false, capLevelToPlayerSize: true, startLevel: -1, enableWorker: !IS_TV,
                                manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 2 });
         hls.on(window.Hls.Events.MANIFEST_PARSED, function () { hls.subtitleDisplay = false; vid.play().catch(youtube); });
         hls.on(window.Hls.Events.ERROR, function (ev, d) { if (d.fatal) { youtube(); } });
@@ -625,7 +871,7 @@
           return trailer();
         }
         var hls = PV.hls = new window.Hls({ startPosition: inf.start || 0, maxBufferLength: 10, enableCEA708Captions: false, enableWebVTT: false, enableIMSC1: false, maxMaxBufferLength: 20, capLevelToPlayerSize: true,
-                                            startLevel: 0, enableWorker: true, manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 2 });
+                                            startLevel: 0, enableWorker: !IS_TV, manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 2 });
         hls.on(window.Hls.Events.MANIFEST_PARSED, function () { hls.subtitleDisplay = false; vid.play().catch(function () {}); });
         hls.on(window.Hls.Events.ERROR, function (ev, d) { if (d.fatal && PV.hls === hls) { trailer(); } });
         hls.loadSource(url);
@@ -650,15 +896,41 @@
   function row(r, opts) {
     var strip = h('div', { class: 'strip' + (r.big ? ' big' : '') }), portrait = r.style === 'portrait';
     var ctx = (opts && opts.ctx) || (r.badge === 'IPTV' ? 'iptv' : 'svt');
-    r.items.forEach(function (t) { strip.appendChild(opts && opts.card ? opts.card(t, r.items) : card(t, { portrait: portrait, ctx: ctx }, r.items)); });
+    // The TV (old and slow) draws a row's first tiles, and the next ones as the remote moves along it.
+    var drawn = 0;
+    function draw(n) {
+      r.items.slice(drawn, n).forEach(function (t) { strip.appendChild(opts && opts.card ? opts.card(t, r.items) : card(t, { portrait: portrait, ctx: ctx }, r.items)); });
+      drawn = Math.min(n, r.items.length);
+    }
+    // Elsewhere: what fits across twice over, and the rest of the row once it is moved along or pointed at (a start
+    // page of forty rows is 1 200 tiles, most of them never looked at).
+    draw(IS_TV ? TV_TILES : window.innerWidth < 700 ? 6 : portrait ? 16 : 12);
+    if (!IS_TV && drawn < r.items.length) {
+      var rest = function () {
+        strip.removeEventListener('scroll', rest); strip.removeEventListener('mouseenter', rest); strip.removeEventListener('touchstart', rest);
+        draw(r.items.length);
+      };
+      strip.addEventListener('scroll', rest, { passive: true });
+      strip.addEventListener('mouseenter', rest);
+      strip.addEventListener('touchstart', rest, { passive: true });
+    }
+    if (IS_TV && drawn < r.items.length) {
+      strip._more = function (el) {  // (static/lg/remote.js asks before it moves along the row)
+        var after = 0, x = el;  // tiles still to come that are shown (one already in a row above is hidden: uniqueCards)
+        while (after < 3 && (x = x.nextElementSibling)) { if (!x.classList.contains('dup')) { after++; } }
+        if (drawn < r.items.length && after < 3) { var t0 = Date.now(); draw(drawn + 5); laid(strip, t0); }
+      };
+      strip.addEventListener('focusin', function (e) { strip._more(e.target); });
+    }
     var l = h('button', { class: 'arrow l off', 'aria-label': 'Bakåt', html: ICON.left, onclick: function () { strip.scrollBy({ left: -strip.clientWidth * 0.9 }); } });
     var rr = h('button', { class: 'arrow r', 'aria-label': 'Framåt', html: ICON.right, onclick: function () { strip.scrollBy({ left: strip.clientWidth * 0.9 }); } });
     function arrows() {
+      if (IS_TV) { return; }  // (hidden there: reading the row's size laid the whole page out, 0.23 s of the TV's start)
       l.classList.toggle('off', strip.scrollLeft < 10);
       rr.classList.toggle('off', strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 10);
     }
     strip.addEventListener('scroll', function () { arrows(); if (PV.el && strip.contains(PV.el._card)) { followCard(); } }, { passive: true });
-    setTimeout(arrows, 50);
+    if (!IS_TV) { setTimeout(arrows, 50); }
     return h('section', { class: 'row' }, [
       h('div', { class: 'row-head' }, [h('h2', { class: 'row-title', text: r.title }),
         r.badge ? h('span', { class: 'row-badge', title: 'Från din IPTV-lista', text: r.badge }) : null,
@@ -667,9 +939,79 @@
       h('div', { class: 'strip-wrap' }, [l, strip, rr])
     ]);
   }
+  var TV_TILES = 8;  // (six fit the screen; five more each time the remote comes within three of the last)
+  /* A page's rows, one after the other. On the TV only the first few, and the next ones as the page is moved towards
+     them (20 rows at once take an old TV seconds); everywhere else all of them at once. */
+  function inSteps(box, list, draw) {
+    var n = 0;
+    function more(k) { for (var end = Math.min(list.length, n + k); n < end; n++) { draw(list[n]); } }
+    function all() { more(list.length); }
+    if (!IS_TV) { all(); return all; }
+    more(5);
+    if (n >= list.length) { return all; }
+    var away = 0, timer = 0;
+    var check = function () {
+      if (!document.body.contains(box)) {  // its page is left: kept for Back (ten minutes), so it goes on when it returns
+        if (!away) { away = Date.now(); }
+        if (Date.now() - away > 900000) { window.removeEventListener('scroll', check, true); clearInterval(timer); }
+        return;
+      }
+      away = 0;
+      var last = box.lastElementChild;
+      if (!box.offsetWidth || !last || !mayDraw(last)) { return; }  // hidden, enough below, or the remote is busy
+      var t0 = Date.now();
+      more(1);
+      laid(box, t0);
+      if (n >= list.length) { window.removeEventListener('scroll', check, true); clearInterval(timer); }
+    };
+    window.addEventListener('scroll', check, true);
+    timer = setInterval(check, 400);
+    return all;
+  }
+  var TV_GRID = 36;
   function grid(items, portrait, ctx) {
-    var g = h('div', { class: 'grid' + (portrait ? ' portrait-grid' : '') });
-    items.forEach(function (t) { g.appendChild(card(t, { portrait: portrait, ctx: ctx }, items)); });
+    var g = h('div', { class: 'grid' + (portrait ? ' portrait-grid' : '') }), n = 0;
+    function more() {  // the TV: some screens' worth, more as the page nears their end (250 tiles at once take it seconds)
+      var end = IS_TV ? Math.min(items.length, n + (typing() ? 18 : TV_GRID)) : items.length;  // (a screen's worth while letters still come: the next letter waited for 36)
+      for (; n < end; n++) { g.appendChild(card(items[n], { portrait: portrait, ctx: ctx }, items)); }
+    }
+    more();
+    var watching = false;
+    function watch() {
+      if (watching || n >= items.length) { return; }
+      watching = true;
+      var away = 0, timer = 0;
+      var check = function () {
+        if (!document.body.contains(g)) {  // (as in inSteps: its page comes back on Back)
+          if (!away) { away = Date.now(); }
+          if (Date.now() - away > 900000) { window.removeEventListener('scroll', check, true); clearInterval(timer); watching = false; }
+          return;
+        }
+        away = 0;
+        if (!g.offsetWidth || !mayDraw(g)) { return; }  // hidden, enough below, or the remote is busy
+        var t0 = Date.now();
+        more();
+        laid(g, t0);
+        if (n >= items.length) { window.removeEventListener('scroll', check, true); clearInterval(timer); watching = false; }
+      };
+      window.addEventListener('scroll', check, true);
+      timer = setInterval(check, 1000);
+    }
+    watch();
+    // The list changed (a search's later hits): the tiles drawn so far stay where they are, and what is new comes
+    // after them, drawn as the rest is. False when a tile drawn is no longer in the list (a title now shown from
+    // elsewhere): then the caller draws the grid anew, or the title would be there twice.
+    g._rest = function (list) {
+      var inList = {}, drawn = {}, i;
+      for (i = 0; i < list.length; i++) { inList[keyOf(list[i])] = 1; }
+      for (i = 0; i < n; i++) { if (!inList[keyOf(items[i])]) { return false; } drawn[keyOf(items[i])] = 1; }
+      var all = n >= items.length;
+      items.length = n;
+      Array.prototype.push.apply(items, list.filter(function (t) { return !drawn[keyOf(t)]; }));
+      if (all && (!IS_TV || n < TV_GRID)) { more(); }
+      watch();
+      return true;
+    };
     return g;
   }
   /* The same title is never on screen twice: a row leaves out what is already further up the page (the banner,
@@ -678,7 +1020,7 @@
   var uniqTimer = 0;
   function uniqueCards() {
     uniqTimer = 0;
-    var seen = {}, view = $('view');
+    var seen = {}, view = $('view'), t0 = Date.now();
     [].forEach.call(view.querySelectorAll('[data-k]'), function (el) {
       var k = el.getAttribute('data-k');
       if (el.parentNode && el.parentNode.classList.contains('strip')) { el.classList.toggle('dup', !!seen[k]); }
@@ -688,9 +1030,10 @@
       var all = r.querySelectorAll('.strip > [data-k]').length, left = all - r.querySelectorAll('.strip > .dup').length;
       r.classList.toggle('dup', all > 0 && (left === 0 || all >= 6 && left < Math.max(3, all * 0.3)));  // (mostly what was above)
     });
+    spent('unique', t0);
   }
   if (window.MutationObserver) {
-    new MutationObserver(function () { if (!uniqTimer) { uniqTimer = setTimeout(uniqueCards, 60); } }).observe($('view'), { childList: true, subtree: true });
+    new MutationObserver(function () { if (!uniqTimer) { uniqTimer = setTimeout(uniqueCards, IS_TV ? 250 : 60); } }).observe($('view'), { childList: true, subtree: true });
   }
   function skeletonRows(n) {
     var wrap = h('div', { class: 'page-pad' }), i, s;
@@ -710,6 +1053,7 @@
   function heroCarousel(items) {
     function single(t) { return !t.iptv && /^\/video\//.test(t.path || ''); }  // one clip or episode: news, a magazine
     items = items.filter(function (t) { return !single(t); }).concat(items.filter(single));  // whole programmes first
+    if (IS_TV) { items = items.slice(0, 1); }  // the TV: one banner (ten full-screen pictures fill its memory, and it doesn't turn them)
     var hero = h('section', { class: 'hero' }), dots = h('div', { class: 'hero-dots' }), slides = [], cur = 0, timer, info = h('div', { class: 'hero-info' });
     var bd = null, bdTimer = null, hovering = false, mute = muteButton(function () { return bd; });
     function makeSlide(t) {
@@ -717,6 +1061,7 @@
     }
     function makeDots() {
       dots.innerHTML = '';
+      if (items.length < 2) { return; }  // (one banner: nothing to choose between, and the TV's remote stopped on the lone dot)
       items.forEach(function (t, i) { dots.appendChild(h('button', { class: i === cur ? 'on' : '', 'aria-label': t.title, onclick: function () { show(i); restart(); } })); });
     }
     function fill(t) {
@@ -750,6 +1095,7 @@
       }, 2500);
     }
     function show(i) {
+      if (slides.length < 2) { return; }  // (one banner: it stays, and there are no dots)
       slides[cur].classList.remove('on'); dots.children[cur].classList.remove('on');
       cur = (i + slides.length) % slides.length;
       slides[cur].classList.add('on'); dots.children[cur].classList.add('on');
@@ -757,6 +1103,7 @@
     }
     function restart() {  // the next slide after 9 s, or after its video when one plays
       clearInterval(timer);
+      if (IS_TV) { return; }  // the TV: the banner stays (a new big picture every 9 s is a lot of drawing for it)
       timer = setInterval(function () {
         if (document.body.contains(hero) && $('player').classList.contains('hidden') && !(bd && slides[cur].classList.contains('live'))) { show(cur + 1); }
       }, 9000);
@@ -770,6 +1117,7 @@
     fill(items[0]); startVideo();
     restart();
     hero.addFeatured = function (extra) {  // IPTV films join the banner when they're known: after SVT's first two
+      if (IS_TV) { return; }  // (the TV keeps its one banner)
       var now = items[cur], shows = items.filter(function (t) { return !single(t); }).length;  // the slide on screen, and its video, stay as they are
       extra.forEach(function (t, k) {  // between SVT's programmes, before its single clips
         var at = Math.min(items.length, 1 + k * 2, shows + k), s = makeSlide(t);
@@ -789,41 +1137,78 @@
   function quickPlay(t) {
     if (t.video && /^\/video\//.test(t.path || '')) { return play(t.video, metaOf(t)); }
     toast('Startar…', 1200);
+    var from = location.hash;  // (an answer that comes after the viewer went elsewhere starts nothing)
     api('/api/browse/title?path=' + encodeURIComponent(t.path)).then(function (d) {
+      if (location.hash !== from) { return; }
       var r = resumeFor(d);
       if (r) { play(r.video, r.meta); } else { location.hash = '#/titel' + t.path; }
-    }).catch(function () { location.hash = '#/titel' + t.path; });
+    }).catch(function () { if (location.hash === from) { location.hash = '#/titel' + t.path; } });
   }
 
   function homePage(root) {
     root.appendChild(skeletonRows(4));
-    return api('/api/browse/home').then(function (d) {
+    // The TV reads 1 KB of an answer in about 15 ms: the whole page (350 KB) stopped it for five seconds. It asks
+    // for the first rows only, and for the next ones two at a time as the page is moved towards them.
+    return api(IS_TV ? '/api/browse/home?rows=3' : '/api/browse/home').then(function (d) {
       root.innerHTML = '';
       var heroEl = null;
       if (d.hero && d.hero.length) { root.appendChild(heroEl = heroCarousel(d.hero)); }
       if (heroEl) { api('/api/iptv/vod/featured').then(function (f) { if (f && f.length && document.body.contains(heroEl)) { heroEl.addFeatured(f); } }).catch(function () {}); }
       var rows = h('div', { class: d.hero && d.hero.length ? 'rows' : 'rows page-pad' });
-      var cont = h('div'), recs = h('div'), recsKey = null, vod = h('div'), vodVer = -1, sport = h('div');
+      var cont = h('div'), recs = h('div'), recsKey = null, vod = h('div'), vodVer = -1, sport = h('div'), mendDraw = 0;
+      function dropped() { return !document.body.contains(root) && !(cache['/'] && cache['/'].node === root); }  // drawn anew since: this one's timers end
       rows.appendChild(sport);
       rows.appendChild(cont);
       rows.appendChild(recs);
       rows.appendChild(vod);
+      var yt = h('div');
+      rows.appendChild(yt);
+      ytStatus().then(function (st) {
+        if (st.search) { api('/api/youtube/films').then(function (items) { if (items.length) { yt.appendChild(row({ title: 'Hela filmer på YouTube', style: 'wide', items: items }, { ctx: 'youtube' })); } }).catch(function () {}); }
+      });
       // The rows on screen at once; the other ~40 just after the first paint, a few at a time, so the page shows sooner.
-      var rest = d.rows.slice();
+      var rest = d.rows.slice(), got = d.rows.length, left = d.more || 0, asking = false, had = {};
+      d.rows.forEach(function (r) { had[r.id || r.title] = 1; });
+      function fetchRows() {
+        if (asking || !left || rest.length > 1) { return; }
+        asking = true;
+        api('/api/browse/home?rows=2&start=' + got).then(function (m) {
+          got += m.rows.length; left = m.rows.length ? m.more : 0; asking = false;
+          m.rows.forEach(function (r) { if (!had[r.id || r.title]) { had[r.id || r.title] = 1; rest.push(r); } });  // (the page is built anew now and then: no row twice)
+        }).catch(function () { setTimeout(function () { asking = false; }, 5000); });
+      }
       function addRows(n) { rest.splice(0, n).forEach(function (r) { rows.appendChild(row(r, r.theme ? { more: '#/tema/' + r.theme } : r.more ? { more: r.more } : null)); }); }
       function more() { if (rest.length) { addRows(6); setTimeout(more, 30); } }
       addRows(5);
-      requestAnimationFrame(function () { setTimeout(more, 0); });
+      if (IS_TV) {  // the TV: the next rows only as the page is scrolled towards them (an old TV has little to spare)
+        var near = function () {
+          if (!document.body.contains(rows) || !rows.offsetWidth) { return; }
+          fetchRows();
+          if (!rest.length) { return; }
+          if (mayDraw(rows)) { var t0 = Date.now(); addRows(1); laid(rows, t0); }
+        };
+        window.addEventListener('scroll', near, true);
+        var nearT = setInterval(function () {
+          if (dropped()) { clearInterval(nearT); window.removeEventListener('scroll', near, true); return; }
+          near();
+        }, 400);
+      } else { requestAnimationFrame(function () { setTimeout(more, 0); }); }
       root.appendChild(rows);
-      setInterval(function () { if (document.body.contains(sport) && !P.open && !document.hidden) { sportRows(sport); } }, 60000);
+      var sportT = setInterval(function () {
+        if (dropped()) { clearInterval(sportT); return; }
+        if (document.body.contains(sport) && !P.open && !document.hidden) { sportRows(sport); }
+      }, 60000);
       root._onShow = function () {     // "Fortsätt titta" is local, so refresh it whenever the page shows
         sportRows(sport);
         if (vodVer !== IPTV.ver) { vodVer = IPTV.ver; vodRows(vod); }  // films and series: again when the choice changed
         cont.innerHTML = '';
         var c = continueItems();
         if (c.length) { cont.appendChild(row({ title: 'Fortsätt titta', style: 'wide', items: c.slice(0, 20) }, { more: '#/min-lista' })); }
+        var again = function () { if (!mendDraw) { mendDraw = setTimeout(function () { mendDraw = 0; if (curKey === '/' && !P.open) { root._onShow(); } }, 600); } };
+        mendNext(again);
+        pullProgress(again);  // what was watched on the other devices since
         c.slice(0, 4).forEach(function (t) {  // the server reads these ahead (one at a time, never while anything plays)
-          if (/^vod-/.test(t.video || '')) { fetch('/api/iptv/warm/' + encodeURIComponent(t.video), { method: 'POST' }).catch(function () {}); }
+          if (/^vod-/.test(t.video || '') && !looking()) { fetch('/api/iptv/warm/' + encodeURIComponent(t.video), { method: 'POST' }).catch(function () {}); }
           prepEnglish(t.video, t.resume);
         });
         readyAhead();
@@ -885,7 +1270,10 @@
       function fillPlay() {      // redone each time the page shows: progress changes while you watch
         r = resumeFor(d);
         playBtns.innerHTML = '';
-        if (r) { playBtns.appendChild(h('button', { class: 'btn btn-play', html: ICON.play + escapeHtml(r.label), onclick: function () { play(r.video, r.meta); } })); prepEnglish(r.video, r.meta); }
+        var alt = d.iptv ? { id: d.iptv.id, meta: { show: d.title, title: d.title, sub: d.iptv.year ? String(d.iptv.year) : '', img: d.iptv.poster, showPath: '/iptv/film/' + d.iptv.id } } : null;
+        if (r && alt) { r.meta.alt = alt; }  // (SVT has no stream for it after all: the player goes on to the list's copy)
+        if (!r && alt) { r = { video: alt.id, label: 'Spela', meta: alt.meta }; }  // not out on SVT Play yet: the list's copy
+        if (r) { playBtns.appendChild(h('button', { class: 'btn btn-play', html: ICON.play + escapeHtml(r.label), onclick: function () { play(r.video, r.meta); } })); prepEnglish(r.video, r.meta); aheadPlay(r.video); }
         var p = r && progressOf(r.video);
         if (p && !p.done) { playBtns.appendChild(h('button', { class: 'btn btn-ghost', text: 'Från början', onclick: function () { r.meta.fromStart = true; play(r.video, r.meta); } })); }
         playBtns.appendChild(listButton({ title: d.title, path: path, img: d.img, sub: d.byline || '', rating: d.rating || null }));
@@ -897,7 +1285,8 @@
           h('h1', { text: d.title }), meta,
           d.description ? h('p', { class: 'desc', text: d.description, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } }) : null,
           playBtns,
-          d.availability ? h('p', { class: 'ep-when', style: 'margin-top:18px', text: d.availability }) : null
+          d.upcoming ? h('p', { class: 'ep-when', style: 'margin-top:18px', text: d.iptv ? 'På SVT Play först senare (' + (d.sub.split('•').pop().trim() || 'inte än') + '): spelas från IPTV-listan.' : d.sub || 'Kommer snart på SVT Play.' }) : null,
+          d.availability && !(d.upcoming && d.iptv) ? h('p', { class: 'ep-when', style: 'margin-top:18px', text: d.availability }) : null
         ])
       ]));
       heroTrailer(root.lastChild, function () { return previewInfo({ path: path }); });
@@ -943,7 +1332,7 @@
           t.sub ? h('p', { class: 'ep-when', text: t.sub }) : null
         ])
       ]);
-      list.appendChild(playable ? restWarm(row, function () { prepEnglish(t.video, metaFor(t, g.items, d)); }, 500) : row);
+      list.appendChild(playable ? restWarm(row, function () { prepEnglish(t.video, metaFor(t, g.items, d)); aheadPlay(t.video); }, 500) : row);
     });
   }
 
@@ -1040,7 +1429,7 @@
     root.className = 'page-pad cats-page';
     var head = h('div', { class: 'cats-head' }, [h('h1', { class: 'page-title', text: 'Kategorier' })]);
     root.appendChild(head);
-    var themes = api('/api/browse/themes').catch(function () { return []; });
+    var themes = api(IS_TV ? '/api/browse/themes?lean=1' : '/api/browse/themes').catch(function () { return []; });
     var gen = api('/api/genres').catch(function () { return { categories: [] }; });
     var vod = api('/api/iptv/vod/rows?per=1').catch(function () { return []; });
     return Promise.all([api('/api/browse/categories'), themes, gen, vod]).then(function (res) {
@@ -1066,15 +1455,15 @@
         var find = h('input', { type: 'search', class: 'cats-find', placeholder: 'Sök bland ' + gs.length + ' kategorier: deckare, 80-talet, böcker …', 'aria-label': 'Sök kategori' });
         head.appendChild(find);
         var wrap = h('div', { class: 'genre-groups' }), none = h('p', { class: 'cats-none hidden', text: 'Ingen kategori med de orden.' });
-        GENRE_GROUPS.concat(gs.map(function (c) { return c.group; })).forEach(function (g, i, all) {
-          if (all.indexOf(g) !== i) { return; }
+        var groups = GENRE_GROUPS.concat(gs.map(function (c) { return c.group; })).filter(function (g, i, all) { return all.indexOf(g) === i; });
+        var allGroups = inSteps(wrap, groups, function (g) {
           var mine = gs.filter(function (c) { return c.group === g; });
-          if (!mine.length) { return; }
-          wrap.appendChild(row({ title: g, items: mine }, { card: genreTile }));
+          if (mine.length) { wrap.appendChild(row({ title: g, items: mine }, { card: genreTile })); }
         });
         root.appendChild(wrap); root.appendChild(none);
         find.addEventListener('input', function () {
           var words = find.value.toLowerCase().split(/\s+/).filter(Boolean), any = false;
+          allGroups();  // (the TV draws the groups a few at a time: the search is over all of them)
           faces.classList.toggle('hidden', !!words.length);
           root.classList.toggle('finding', !!words.length);  // hits are shown all at once instead of in rows to scroll
           [bar].concat([].slice.call(wrap.children)).forEach(function (sec) {
@@ -1090,11 +1479,11 @@
       }
       var rows = h('div', { class: 'cat-rows' });
       if (th.length) { rows.appendChild(h('h2', { class: 'cats-sub', text: 'Mest hyllat på SVT Play' })); }
-      th.forEach(function (t) {
+      inSteps(rows, th, function (t) {
         var r = { title: t.title, style: 'wide', items: t.items || [] }, slot = h('div');
         rows.appendChild(slot);
         if (r.items.length) { slot.appendChild(row(r, { more: '#/tema/' + t.id })); return; }
-        api('/api/browse/theme/' + encodeURIComponent(t.id)).then(function (d) {  // a server from before rows came with the list
+        api('/api/browse/theme/' + encodeURIComponent(t.id) + '?n=24').then(function (d) {  // the TV, which asks for the names first (or a server from before rows came with the list)
           r.items = (d.items || []).slice(0, 24);
           if (r.items.length) { slot.appendChild(row(r, { more: '#/tema/' + t.id })); }
         }).catch(function () {});
@@ -1141,7 +1530,7 @@
     return api('/api/browse/category/' + encodeURIComponent(id)).then(function (d) {
       root.innerHTML = '';
       root.appendChild(pageHead(d.title, d.description));
-      d.rows.forEach(function (r) {
+      inSteps(root, d.rows, function (r) {
         if (r.style === 'grid' || r.items.length > 60) {
           root.appendChild(h('div', { class: 'row-head', style: 'margin-top:20px' }, [h('h2', { class: 'row-title', text: r.title + ' (' + r.items.length + ')' })]));
           root.appendChild(grid(r.items, false));
@@ -1161,26 +1550,225 @@
     if (!q) { root.appendChild(h('p', { class: 'empty', text: 'Skriv i sökfältet uppe till höger.' })); return Promise.resolve(); }
     var vod = api('/api/iptv/vod/search?q=' + encodeURIComponent(q)).catch(function () { return []; });
     var who = api('/api/people?limit=24&q=' + encodeURIComponent(q)).catch(function () { return { items: [] }; });
-    return Promise.all([api('/api/browse/search?q=' + encodeURIComponent(q)), vod, who]).then(function (res) {
+    var link = /youtu\.?be/i.test(q);
+    // SVT's programmes by name, from what the server knows already (at once); SVT's own search is added below.
+    // (On the TV too: it waited for SVT's own search, 0.2-1.4 s, and showed only its few hits, not the programmes
+    //  whose names match: 3 for "dok" where a computer showed 38. What comes after keeps the marker where it is.)
+    var svt = link ? Promise.resolve([]) : api('/api/browse/search?fast=1&q=' + encodeURIComponent(q)).catch(function () { return []; });
+    var round = Promise.all([svt, vod, who]);
+    searchRound(round);
+    return round.then(function (res) {
       var items = res[0], films = res[1] || [], people = res[2].items;
       if (people.length) { root.appendChild(row({ title: 'Personer', items: people }, { card: personCard })); }
-      if (!items.length && !films.length && !people.length) { root.appendChild(h('p', { class: 'empty', text: 'Inga träffar.' })); return; }
-      // One list: SVT Play's hits, then the IPTV list's (a title SVT has too comes as SVT's, and only once).
-      var seen = {}, all = [];
-      items.forEach(function (t) { t.src = t.src || 'svt'; });
-      items.concat(films.filter(function (t) { return t.src === 'svt'; }), films).forEach(function (t) { var k = keyOf(t); if (!seen[k]) { seen[k] = true; all.push(t); } });
-      var from_ = 'all', body = h('div');
-      function fill() { body.innerHTML = ''; body.appendChild(grid(all.filter(function (t) { return from_ === 'all' || t.src === from_; }), false, from_ === 'iptv' ? 'iptv' : null)); }
-      if (all.some(function (t) { return t.src === 'iptv'; }) && all.some(function (t) { return t.src === 'svt'; })) {
-        var seg = h('div', { class: 'seg search-src' });
-        [['all', 'Allt'], ['svt', 'SVT Play'], ['iptv', 'IPTV']].forEach(function (f) {
-          seg.appendChild(h('button', { class: f[0] === from_ ? 'on' : '', text: f[1], onclick: function () { from_ = f[0]; [].forEach.call(seg.children, function (b) { b.classList.remove('on'); }); this.classList.add('on'); fill(); } }));
+      // One list: SVT Play's hits, then the IPTV list's (a title SVT has too comes as SVT's, and only once), then YouTube's.
+      var seen = {}, all = [], yts = [], from_ = 'all', seg = h('div', { class: 'seg search-src hidden' }), body = h('div'), note = h('p', { class: 'empty hidden' });
+      var svtDone = link, ytDone = false;
+      var names = {};
+      // The same name and kind (film or series) from SVT and from an IPTV list is one title, shown once, from SVT:
+      // unless TMDB knows both and says they are two (a remake).
+      function nameOf(t) { return (t.title || '').toLowerCase().replace(/\s+/g, ' ').trim() + (/Series|Show|\/serie\//.test((t.type || '') + (t.href || '')) ? '|s' : '|f'); }
+      function known(k) { return /^(movie|tv):/.test(k || ''); }
+      function add(list) {
+        list.forEach(function (t) {
+          var k = keyOf(t), n = nameOf(t);
+          if (seen[k]) { return; }
+          if (t.src === 'svt') { names[n] = t.k || ''; } else if (t.src === 'iptv' && names.hasOwnProperty(n) && !(known(names[n]) && known(t.k))) { return; }
+          seen[k] = true; all.push(t);
         });
-        root.appendChild(seg);
       }
-      root.appendChild(body);
+      function build() {
+        seen = {}; all = []; names = {};
+        items.forEach(function (t) { t.src = t.src || 'svt'; });
+        add(items.concat(films.filter(function (t) { return t.src === 'svt'; }), films, yts));
+      }
+      build();
+      var cur = null;
+      function fill(onlyMore) {
+        var shown = all.filter(function (t) { return from_ === 'all' || t.src === from_; });
+        // (later hits: the tiles on the screen stay when they are the same, and only what comes after them changes)
+        if (!(onlyMore && cur && body.contains(cur) && cur._rest(shown))) {
+          body.innerHTML = ''; cur = null;
+          if (shown.length) { body.appendChild(cur = grid(shown.slice(), false, from_ !== 'all' && from_ !== 'svt' ? from_ : null)); }
+        }
+        var srcs = ['svt', 'iptv', 'youtube'].filter(function (s) { return all.some(function (t) { return t.src === s; }); });
+        seg.innerHTML = ''; seg.classList.toggle('hidden', srcs.length < 2);
+        [['all', 'Allt']].concat(srcs.map(function (s) { return [s, SOURCES[s]]; })).forEach(function (f) {
+          seg.appendChild(h('button', { class: f[0] === from_ ? 'on' : '', text: f[1], onclick: function () { from_ = f[0]; fill(); } }));
+        });
+      }
+      root.appendChild(seg); root.appendChild(body); root.appendChild(note);
       fill();
+      var refillT = 0;
+      function refill() {  // more hits came: drawn again, with the TV's marker left on the tile it was on
+        if (typing()) { clearTimeout(refillT); refillT = setTimeout(refill, 300); return; }  // (not between two letters)
+        var a = document.activeElement, k = IS_TV && a && body.contains(a) ? a.getAttribute('data-k') : null, same = null;
+        build(); fill(true);
+        if (k) { [].forEach.call(body.querySelectorAll('[data-k]'), function (el) { if (!same && el.getAttribute('data-k') === k) { same = el; } }); }
+        if (same) { tvFocus(same); }
+      }
+      function gone() {  // the page was left before its later hits came: not kept half made for Back
+        if (document.body.contains(root)) { return false; }
+        Object.keys(cache).forEach(function (key) { if (cache[key].node === root) { delete cache[key]; } });
+        return true;
+      }
+      function none(text) {
+        var empty = svtDone && ytDone && !all.length && !people.length;
+        if (empty) { note.textContent = text; }
+        note.classList.toggle('hidden', !empty);
+      }
+      // SVT's own search finds single episodes too, and takes 0.3 s for each new word: asked once the typing has
+      // stopped, and what it adds comes in after the programmes found by name.
+      if (!svtDone) {
+        setTimeout(function () {
+          if (gone()) { return; }
+          api('/api/browse/search?q=' + encodeURIComponent(q)).then(function (more) {
+            if (gone()) { return; }
+            var had = {};
+            items.forEach(function (t) { had[keyOf(t)] = 1; });
+            more = more.filter(function (t) { return !had[keyOf(t)]; });
+            svtDone = true;
+            if (more.length) { items = items.concat(more); refill(); }
+            none('Inga träffar.');
+          }).catch(function () { svtDone = true; none('Inga träffar.'); });
+        }, IS_TV ? 0 : 300);  // (the TV has already waited for the typing to stop)
+      }
+      return ytStatus().then(function (st) {
+        if (!st.search && !link) { ytDone = true; none('Inga träffar.'); return; }
+        // YouTube's searches are counted (about 100 a day): only once the typing has stopped.
+        setTimeout(function () {
+          if (gone()) { return; }
+          api('/api/youtube/search?q=' + encodeURIComponent(q)).then(function (yt) {
+            if (gone()) { return; }
+            yts = yt; ytDone = true; refill(); none('Inga träffar.');
+          }).catch(function (e) { ytDone = true; none(e && e.status === 503 ? 'Inga träffar här. YouTube: ' + e.message : 'Inga träffar.'); });
+        }, link ? 0 : 900);
+      });
     });
+  }
+  var ytOk = null;
+  function ytStatus() { if (!ytOk) { ytOk = api('/api/youtube/status').catch(function () { return { search: false }; }); } return ytOk; }
+
+  /* ---------------------------------------------------------------- YouTube: its own player, our English on top
+     A full film its rights holder put up gets a real subtitle file (found through TMDB, as for any film), drawn
+     over the picture; any other video gets YouTube's own captions, translated to English by YouTube. The player
+     is driven through its own messages (no extra script). */
+  function ytPage(root, vid) {
+    root.className = 'yt-page';
+    root._onShow = function () { root.innerHTML = ''; ytPage(root, vid); };  // (a cached page's player was unloaded)
+    var origin = 'https://www.youtube-nocookie.com', S = { t: 0, at: 0, playing: false, cues: [], shift: 0, mode: '', job: null, version: '', tracks: null };
+    var f = h('iframe', { class: 'yt-frame', allow: 'autoplay; encrypted-media; picture-in-picture', title: 'YouTube',
+      src: origin + '/embed/' + vid + '?autoplay=1&controls=1&fs=0&rel=0&iv_load_policy=3&modestbranding=1&playsinline=1&enablejsapi=1&hl=en' +
+           '&cc_load_policy=1&cc_lang_pref=en&origin=' + encodeURIComponent(location.origin) });
+    var subs = h('div', { class: 'yt-subs' }), stage = h('div', { class: 'yt-stage' }, [f, subs]);
+    var modeSeg = h('div', { class: 'seg yt-modes' }), shiftBox = h('div', { class: 'yt-shift hidden' }), status = h('span', { class: 'yt-note' });
+    var shiftText = h('span', { class: 'yt-shift-v', text: '0,0 s' });
+    shiftBox.appendChild(h('button', { text: '−0,5 s', title: 'Texten tidigare', onclick: function () { shift(-0.5); } }));
+    shiftBox.appendChild(shiftText);
+    shiftBox.appendChild(h('button', { text: '+0,5 s', title: 'Texten senare', onclick: function () { shift(0.5); } }));
+    var info = h('div', { class: 'yt-info' });
+    // On the TV the remote can't reach into YouTube's player: its own buttons for pausing and winding.
+    function seek(d) { S.t = Math.max(0, now() + d); S.at = Date.now(); send({ event: 'command', func: 'seekTo', args: [S.t, true] }); }
+    function playPause() { send({ event: 'command', func: S.playing ? 'pauseVideo' : 'playVideo', args: [] }); }
+    var tvKeys = IS_TV ? h('div', { class: 'yt-shift' }, [
+      h('button', { text: '−10 s', onclick: function () { seek(-10); } }),
+      h('button', { class: 'yt-pp', text: 'Paus', onclick: playPause }),
+      h('button', { text: '+10 s', onclick: function () { seek(10); } })]) : null;
+    function onKey(e) {
+      if (!alive()) { window.removeEventListener('keydown', onKey); return; }
+      var k = e.key;
+      if (k === 'MediaPlayPause' || k === 'MediaPlay' || k === 'MediaPause') { e.preventDefault(); playPause(); }
+      else if (k === 'MediaRewind') { e.preventDefault(); seek(-10); }
+      else if (k === 'MediaFastForward') { e.preventDefault(); seek(10); }
+    }
+    window.addEventListener('keydown', onKey);
+    root.appendChild(stage);
+    root.appendChild(h('div', { class: 'yt-bar' }, [tvKeys, modeSeg, shiftBox, status,
+      h('button', { class: 'yt-fs', text: 'Helskärm', onclick: function () { if (fsEl()) { fsExit(); } else { fsEnter(stage); } } })]));
+    root.appendChild(info);
+    function send(o) { try { f.contentWindow.postMessage(JSON.stringify(o), origin); } catch (e) {} }
+    function shift(d) { S.shift = Math.round((S.shift + d) * 10) / 10; shiftText.textContent = (S.shift > 0 ? '+' : '') + S.shift.toFixed(1).replace('.', ',') + ' s'; }
+    function alive() { return document.body.contains(root); }
+    // YouTube's captions in English: an English track of its own, else the video's track translated by YouTube.
+    function ytEnglish() {
+      var t = S.tracks || [], own = t.filter(function (x) { return x.languageCode === 'en' && x.kind !== 'asr'; })[0];
+      send({ event: 'command', func: 'loadModule', args: ['captions'] });
+      if (own) { send({ event: 'command', func: 'setOption', args: ['captions', 'track', { languageCode: 'en' }] }); return true; }
+      var src = t.filter(function (x) { return x.kind !== 'asr'; })[0] || t[0];
+      if (!src) { return false; }
+      send({ event: 'command', func: 'setOption', args: ['captions', 'track', src.languageCode === 'en' ? { languageCode: 'en' }
+        : { languageCode: src.languageCode, translationLanguage: { languageCode: 'en', languageName: 'English' } }] });
+      return true;
+    }
+    function ytOff() { send({ event: 'command', func: 'unloadModule', args: ['captions'] }); }
+    function setMode(m) {
+      S.mode = m; subs.innerHTML = ''; S.last = null;
+      if (m === 'yt') { if (!ytEnglish()) { status.textContent = S.tracks ? 'Videon har ingen text.' : ''; } else { status.textContent = 'YouTubes text, på engelska'; } }
+      else { ytOff(); }
+      if (m === 'file') { status.textContent = S.source ? 'Engelsk undertext från ' + (SOURCE_NAME[S.source] || S.source) : ''; }
+      if (m === 'off') { status.textContent = ''; }
+      shiftBox.classList.toggle('hidden', m !== 'file');
+      drawModes();
+    }
+    function drawModes() {
+      modeSeg.innerHTML = '';
+      [['file', 'Engelsk undertext'], ['yt', 'YouTubes text'], ['off', 'Ingen text']].forEach(function (o) {
+        if (o[0] === 'file' && !S.cues.length) { return; }
+        modeSeg.appendChild(h('button', { class: S.mode === o[0] ? 'on' : '', text: o[1], onclick: function () { setMode(o[0]); } }));
+      });
+    }
+    function onMsg(ev) {
+      if (ev.source !== f.contentWindow) { return; }
+      var d; try { d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data; } catch (e) { return; }
+      if (!d || !d.info && d.event !== 'onError') { return; }
+      if (d.event === 'onError') { status.textContent = 'YouTube låter inte videon spelas här (' + d.info + ').'; return; }
+      if (d.event === 'apiInfoDelivery' && d.info.captions && d.info.captions.tracklist) {
+        var first = S.tracks === null; S.tracks = d.info.captions.tracklist;
+        if (first || S.mode === 'yt') { if (S.mode === 'file' || S.mode === 'off') { ytOff(); } else { setMode('yt'); } }
+      }
+      if (typeof d.info.currentTime === 'number') { S.t = d.info.currentTime; S.at = Date.now(); }
+      if (typeof d.info.playerState === 'number') {
+        S.playing = d.info.playerState === 1; S.at = Date.now();
+        var pp = root.querySelector('.yt-pp'); if (pp) { pp.textContent = S.playing ? 'Paus' : 'Spela'; }
+      }
+    }
+    window.addEventListener('message', onMsg);
+    f.addEventListener('load', function () { send({ event: 'listening', id: 1, channel: 'widget' }); });
+    function now() { return S.t + (S.playing ? (Date.now() - S.at) / 1000 : 0); }
+    var tick = setInterval(function () {
+      if (!alive()) { clearInterval(tick); window.removeEventListener('message', onMsg); return; }
+      if (S.mode !== 'file') { return; }
+      var t = now() - S.shift, c = null, i;
+      for (i = 0; i < S.cues.length; i++) { if (S.cues[i].s <= t && t < S.cues[i].e) { c = S.cues[i]; break; } if (S.cues[i].s > t) { break; } }
+      var key = c ? c.s + c.t : '';
+      if (key !== S.last) { S.last = key; subs.innerHTML = ''; if (c) { c.t.split('\n').forEach(function (l, n) { if (n) { subs.appendChild(h('br')); } subs.appendChild(h('span', { text: l })); }); } }
+    }, 100);
+    function poll() {
+      if (!alive() || !S.job) { return; }
+      api('/api/jobs/' + S.job + '/cues?have=' + encodeURIComponent(S.version) + '&pos=' + now().toFixed(1)).then(function (d) {
+        if (!alive()) { return; }
+        if (d.cues && /^(opensubtitles|subdl|subsource)$/.test(d.source || '')) {
+          var had = S.cues.length; S.cues = d.cues; S.version = d.version; S.source = d.source;
+          if (!had) { setMode('file'); }
+        }
+        if (d.status === 'ready' && !S.cues.length) { return; }  // no file for it: YouTube's text stays
+        setTimeout(poll, S.cues.length ? 15000 : 1500);
+      }).catch(function () { setTimeout(poll, 5000); });
+    }
+    return api('/api/youtube/video/' + vid).then(function (d) {
+      document.title = d.title + ' – sven play';
+      info.appendChild(h('h1', { class: 'yt-title', text: d.title }));
+      info.appendChild(h('div', { class: 'meta' }, [h('span', { text: d.channel }), d.duration ? h('span', { text: d.duration }) : null,
+        d.published ? h('span', { text: d.published }) : null, d.film ? h('span', { class: 'chip', text: 'Hela filmen' }) : null]));
+      if (d.svt) { info.appendChild(h('a', { class: 'svt-also', href: '#/titel' + d.svt, text: 'Finns på SVT Play, med bättre bild och SVT:s text ›' })); }
+      if (d.description) { info.appendChild(h('p', { class: 'desc', text: d.description, title: 'Visa hela', onclick: function () { this.classList.toggle('open'); } })); }
+      drawModes();
+      if (d.film) {  // a real subtitle file, found like any film's
+        status.textContent = 'Letar efter engelsk undertext…';
+        api('/api/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ svt_id: 'yt-' + vid, title: d.film.title, position: 0 }) })
+          .then(function (job) { S.job = job.id; poll(); }).catch(function () {});
+      }
+    }).catch(function () { drawModes(); });
   }
   function livePage(root) {
     root.className = 'page-pad live-page';
@@ -1212,9 +1800,61 @@
   function countryOf(g) { var i = g.indexOf(' - '); return i > 0 ? g.slice(0, i) : g; }
   var COUNTRY = { Sweden: 'Sverige', Norway: 'Norge', 'United Kingdom': 'Storbritannien', Denmark: 'Danmark', Finland: 'Finland' };
   function countryLabel(c) { return COUNTRY[c] || c; }
+  function flagImg(code) { return h('img', { class: 'flag', src: '/api/iptv/flag/' + code, alt: '', width: '24', height: '16', onerror: function (e) { e.target.style.visibility = 'hidden'; } }); }
   function groupsOf(c) { return String(c.group || 'Övrigt').split(';').map(function (g) { return g.trim(); }).filter(Boolean); }
   function hhmm(t) { var d = new Date(t * 1000); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }
   function dayTime(t) { return (new Date(t * 1000).getDate() === new Date().getDate() ? '' : 'I morgon ') + hhmm(t); }
+  if (IS_TV) {
+    // The tabs' data, when nobody has pressed anything for a moment (not while one moves around: the TV is slow).
+    var lastKey = Date.now(), MIN = 60000;
+    window.addEventListener('keydown', function () { lastKey = Date.now(); }, true);
+    var TABS = [['/api/browse/categories', 30 * MIN], ['/api/browse/themes?lean=1', 30 * MIN],
+                ['/api/iptv/vod/rows?per=1', 30 * MIN], ['/api/browse/channels', MIN], ['/api/iptv/live-sport?per=6', MIN]];
+    // (only answers of a few KB: the TV reads 1 KB in about 15 ms, with everything else stopped meanwhile. Its own
+    // reports showed the channel list, read ahead here, stopping it for 8.8 s, and the Kategorier rows for 2 s.)
+    var tabAt = 0;
+    setInterval(function () {
+      if (P.open || document.hidden || Date.now() - lastKey < 1500) { return; }
+      if (!window.Hls && !hlsWait && Date.now() - lastKey > 4000 && tabAt >= TABS.length) { needHls(); return; }  // (the video library: read now, not at the first Play)
+      var t = TABS[tabAt % TABS.length]; tabAt++;
+      ahead(t[0], t[1]);
+    }, 1200);
+    // A page's data, while the focus rests on the tile that opens it (static/lg/remote.js tells where the focus
+    // is). Not while one steps past tiles.
+    window.TV_ONFOCUS = function (el) { restOn(el, 200); };
+  } else {
+    // With a mouse: while the pointer rests on the tile. (A finger gives no warning.)
+    document.addEventListener('mouseover', function (e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[href^="#/"]') : null;
+      if (a !== restEl) { restOn(a, 120); }
+    }, true);
+  }
+  // Not a series from the IPTV list: that asks the list's server each time.
+  var AHEAD = [[/^\/titel(\/.+)$/, '/api/browse/title?path='], [/^\/kategori\/(.+)$/, '/api/browse/category/'],
+               [/^\/tema\/([a-z0-9-]+)$/, '/api/browse/theme/'], [/^\/smal\/([a-z0-9-]+)$/, '/api/genres/'],
+               [/^\/person\/([pc][^\/]+)$/, '/api/people/'], [/^\/iptv\/kategori\/(.+)$/, '/api/iptv/vod/cat?key='],
+               [/^\/iptv\/film\/(vod-[0-9a-f]+-m\d+)$/, '/api/iptv/film/']];
+  var restTimer = 0, restEl = null;
+  function restOn(el, wait) {
+    clearTimeout(restTimer); restEl = el;
+    var href = (el && el.getAttribute && el.getAttribute('href')) || '';
+    if (href.charAt(0) !== '#') { return; }
+    restTimer = setTimeout(function () {
+      try {
+        if (P.open) { return; }
+        var hsh = decodeURIComponent(href.slice(1)), i, m;
+        for (i = 0; i < AHEAD.length; i++) {
+          if ((m = AHEAD[i][0].exec(hsh))) { ahead(AHEAD[i][1] + (i === 6 ? m[1] : encodeURIComponent(m[1])), 300000); return; }
+        }
+      } catch (e) {}
+    }, wait);
+  }
+  function iptvChanged() {  // the selection changed: Kanaler is read anew (under the page, if that is where the viewer went meanwhile)
+    IPTV.ver++;
+    var c = cache['/kanaler'];
+    if (curKey === '/kanaler' && c && c.node._again) { c.node._again(); return; }
+    IPTV.data = null; delete cache['/kanaler'];
+  }
   function iptvLoad(force) {
     if (!force && IPTV.data && Date.now() - IPTV.at < 60000) { return Promise.resolve(IPTV.data); }
     var also = iptvFavs().concat(iptvRecent()).join(',');
@@ -1235,14 +1875,18 @@
      SVT's own lines), so the English shows from the first second. At most once a minute for each. */
   var prepped = {};
   function readyAhead() {  // films and episodes to go on with: their first 30 s are made while nothing plays
+    if (looking()) { return; }
     var all = progressAll(), items = Object.keys(all).filter(function (k) { return /^vod-/.test(k); })
       .sort(function (a, b) { return all[b].at - all[a].at; }).slice(0, 6).map(function (k) {
         var p = all[k]; return { id: k, at: p.t > 20 ? Math.max(0, p.t - 3) : 0, done: !!p.done };
       });
     fetch('/api/iptv/ready', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(items) }).catch(function () {});
   }
+  /* tools/browser_check.py opens pages to look at them: with this set in its browser, nothing is made ready for
+     playing on its account (no subtitles prepared, no film read ahead, no video asked for). */
+  function looking() { return store('quiet') === true; }
   function prepEnglish(id, m) {
-    if (!id || /^(ch|iptv)-/.test(id) || (m && m.live) || Date.now() - (prepped[id] || 0) < 60000) { return; }
+    if (!id || /^(ch|iptv)-/.test(id) || (m && m.live) || Date.now() - (prepped[id] || 0) < 60000 || looking()) { return; }
     prepped[id] = Date.now(); m = m || {};
     fetch('/api/prepare', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: m.path ? SITE + m.path : '', svt_id: id, title: m.show || m.title || '', season: m.sn || null, episode: m.en || null }) })
@@ -1253,14 +1897,26 @@
     function go() { if (Date.now() - last > 8000) { last = Date.now(); fn(); } }
     el.addEventListener('mouseenter', function () { clearTimeout(t); t = setTimeout(go, ms || 250); });
     el.addEventListener('mouseleave', function () { clearTimeout(t); });
-    el.addEventListener('focus', go);
+    // (the TV's remote gives every tile it passes the focus: only one it rests on)
+    el.addEventListener('focus', function () { if (!IS_TV) { go(); return; } clearTimeout(t); t = setTimeout(go, Math.max(ms || 250, 400)); });
+    el.addEventListener('blur', function () { clearTimeout(t); });
     return el;
+  }
+  /* The list a channel is opened from, for channel up and down. Kept here, and written down (for a page that
+     starts again in the player) only when it is another list than last time: it can be 3 000 channels, and the TV
+     takes its time to write and to read that at every channel change. */
+  var zapFrom = null, zapIds = null;
+  function zapList(list) {
+    if (list === zapFrom && zapIds) { return; }
+    zapFrom = list; zapIds = [];
+    list.forEach(function (x) { if (zapIds.indexOf(x.id) < 0) { zapIds.push(x.id); } });  // (a channel that is in it twice: once, or the button stays on it)
+    try { sessionStorage.setItem('sg.iptvList', JSON.stringify(zapIds)); } catch (e) {}
   }
   function warmChannel(id) { fetch('/api/iptv/warm-channel/' + encodeURIComponent(id), { method: 'POST' }).catch(function () {}); }
   function playChannel(c, list) {
     var rec = iptvRecent().filter(function (x) { return x !== c.id; });
     rec.unshift(c.id); store('iptvRecent', rec.slice(0, 30));
-    try { sessionStorage.setItem('sg.iptvList', JSON.stringify((list || [c]).map(function (x) { return x.id; }))); } catch (e) {}
+    zapList(list || [c]);
     play(iptvPicks()[c.id] || c.id, { live: true, iptv: true, show: c.name, title: c.now ? c.now.title : '', img: c.logo, family: c.id });
   }
   function chLogo(c) {
@@ -1302,7 +1958,9 @@
   }
   function iptvPage(root) {
     root.className = 'page-pad iptv';
+    var tl = Date.now();
     return iptvLoad(true).then(function (d) {
+      spent('kanaler read', tl);
       if (!d.sources.length) { return iptvSetup(root, true); }
       var st = { view: store('iptvView') || 'all', q: '', shown: 0, list: [] };
       var input = h('input', { type: 'search', class: 'iptv-search', placeholder: 'Sök bland alla kanaler', 'aria-label': 'Sök kanal' });
@@ -1323,7 +1981,8 @@
         h('a', { class: 'iptv-manage', href: '#/kanaler/listor', text: 'Hantera listor' })]));
       var side = h('aside', { class: 'iptv-side' }), list = h('div', { class: 'iptv-list' });
       root.appendChild(h('div', { class: 'iptv-body' }, [side, list]));
-      function all() { return IPTV.data.channels; }
+      tvSide = side;
+      function all() { return (IPTV.data || sideFor || { channels: [] }).channels; }  // (IPTV.data is null for a moment after the selection was changed)
       function chosen() {
         var cs = all(), v = st.view;
         if (st.q) { return found; }  // a search covers every channel, whichever list is open
@@ -1334,45 +1993,110 @@
         else if (v.slice(0, 2) === 'c:') { cs = cs.filter(function (c) { return groupsOf(c).some(function (g) { return countryOf(g) === v.slice(2); }); }); }
         return cs;
       }
-      function pick(v) { st.view = v; store('iptvView', v); drawSide(); drawList(); window.scrollTo(0, 0); }
+      /* The list of groups on the left: counted once for each time the channels are read (3 000 of them), built once,
+         one element an entry (its number is drawn by the style sheet from data-n). Choosing a group or coming back to
+         the page changes a class and two numbers, nothing more: on the TV every element costs close to a millisecond. */
+      var sideEls = {}, sideFor = null;
+      function pick(v) {
+        var was = sideEls[st.view];
+        st.view = v; store('iptvView', v);
+        if (was) { was.classList.remove('on'); }
+        if (sideEls[v]) { sideEls[v].classList.add('on'); }
+        drawSub();
+        window.scrollTo(0, 0); drawList(true);
+      }
+      /* On a phone the list is a few buttons across (the countries), and the groups of the country that is open are
+         a list to choose from underneath: not a row of sixty buttons to swipe through. */
+      var subPick = IS_TV ? null : h('select', { class: 'iptv-sub hidden', 'aria-label': 'Grupp', onchange: function () { pick(subPick.value); } });
+      var subFor = null;
+      function drawSub() {
+        if (!subPick) { return; }
+        var v = st.view, k = v.slice(0, 2) === 'c:' ? v.slice(2) : v.slice(0, 2) === 'g:' ? countryOf(v.slice(2)) : '';
+        var x = sideStats(), gs = (k && x.byCountry[k]) || [];
+        var show = gs.length > 1 || (gs.length === 1 && gs[0] !== k);
+        subPick.classList.toggle('hidden', !show);
+        if (sideEls['c:' + k] && v !== 'c:' + k) { sideEls['c:' + k].classList.add('in'); }
+        if (subFor && subFor !== sideEls['c:' + k]) { subFor.classList.remove('in'); }
+        subFor = sideEls['c:' + k] || null;
+        if (!show) { return; }
+        if (subPick._k !== k || subPick._d !== IPTV.data) {
+          var n = 0; gs.forEach(function (g) { n += x.counts[g]; });
+          subPick.innerHTML = '';
+          subPick.appendChild(h('option', { value: 'c:' + k, text: 'Alla i ' + countryLabel(k) + ' (' + n + ')' }));
+          gs.forEach(function (g) { subPick.appendChild(h('option', { value: 'g:' + g, text: (g.indexOf(' - ') > 0 ? g.slice(g.indexOf(' - ') + 3) : g) + ' (' + x.counts[g] + ')' })); });
+          subPick._k = k; subPick._d = IPTV.data;
+        }
+        subPick.value = v;
+      }
       function item(v, label, n) {
-        return h('button', { class: 'iptv-side-item' + (st.view === v ? ' on' : ''), onclick: function () { pick(v); } }, [h('span', { text: label }), n != null ? h('small', { text: String(n) }) : null]);
+        var b = h('button', { class: 'iptv-side-item' + (st.view === v ? ' on' : ''), 'data-n': n != null ? String(n) : null, text: label, onclick: function () { pick(v); } });
+        b._v = v; sideEls[v] = b;
+        return b;
+      }
+      function sideStats() {
+        var d = IPTV.data || sideFor || { channels: [] };
+        if (d._side) { return d._side; }
+        var counts = {}, order = [], ids = {}, byCountry = {}, countries = [];
+        d.channels.forEach(function (c) { ids[c.id] = 1; groupsOf(c).forEach(function (g) { if (!counts[g]) { counts[g] = 0; order.push(g); } counts[g]++; }); });
+        order.forEach(function (g) { var k = countryOf(g); if (!byCountry[k]) { byCountry[k] = []; countries.push(k); } byCountry[k].push(g); });
+        return (d._side = { counts: counts, ids: ids, byCountry: byCountry, countries: countries });
+      }
+      function sideCounts() {  // the two numbers that change without the channels being read again
+        var ids = sideStats().ids;
+        if (sideEls.fav) { sideEls.fav.setAttribute('data-n', String(iptvFavs().length)); }
+        if (sideEls.recent) { sideEls.recent.setAttribute('data-n', String(iptvRecent().filter(function (id) { return ids[id]; }).length)); }
       }
       function drawSide() {
+        if (sideFor === IPTV.data) { sideCounts(); return; }
+        var key = JSON.stringify([sideStats().counts, IPTV.data.sources.map(function (s) { return [s.id, s.name, s.count]; }), all().length, IPTV.data.custom, IPTV.data.flags]);
+        if (key === side._key) { sideFor = IPTV.data; sideCounts(); return; }  // (read again, the same groups: nothing to draw)
+        side._key = key;
+        var a = document.activeElement, back = a && side.contains(a) ? a._v : null, had = !!side.firstChild;
+        var keptTop = had ? side.scrollTop : 0, keptLeft = had ? side.scrollLeft : 0;  // (read only when there is something to keep: reading lays the page out)
+        sideFor = IPTV.data; sideEls = {};
         side.innerHTML = '';
-        var cs = all(), counts = {}, order = [];
-        cs.forEach(function (c) { groupsOf(c).forEach(function (g) { if (!counts[g]) { counts[g] = 0; order.push(g); } counts[g]++; }); });
-        side.appendChild(item('fav', '★ Favoriter', iptvFavs().length));
-        side.appendChild(item('recent', 'Senast sedda', iptvRecent().filter(function (id) { return cs.some(function (c) { return c.id === id; }); }).length));
-        side.appendChild(item('all', IPTV.data.custom ? 'Mitt urval' : 'Sverige, Norge och UK-sport', cs.length));
+        var x = sideStats(), counts = x.counts, byCountry = x.byCountry;
+        side.appendChild(item('fav', '★ Favoriter', 0));
+        side.appendChild(item('recent', 'Senast sedda', 0));
+        side.appendChild(item('all', IPTV.data.custom ? 'Mitt urval' : 'Sverige, Norge och UK-sport', all().length));
         if (IPTV.data.sources.length > 1) {
           side.appendChild(h('div', { class: 'iptv-side-title', text: 'Listor' }));
           IPTV.data.sources.forEach(function (s) { side.appendChild(item('s:' + s.id, s.name, s.count)); });
         }
-        var byCountry = {}, countries = [];
-        order.forEach(function (g) { var k = countryOf(g); if (!byCountry[k]) { byCountry[k] = []; countries.push(k); } byCountry[k].push(g); });
-        countries.forEach(function (k) {
+        x.countries.forEach(function (k) {
           var n = 0; byCountry[k].forEach(function (g) { n += counts[g]; });
           var head = item('c:' + k, countryLabel(k), n); head.classList.add('iptv-side-country');
+          if ((IPTV.data.flags || {})[k]) { head.insertBefore(flagImg(IPTV.data.flags[k]), head.firstChild); }
           side.appendChild(head);
           if (byCountry[k].length > 1 || byCountry[k][0] !== k) {
             byCountry[k].forEach(function (g) { var b = item('g:' + g, g.indexOf(' - ') > 0 ? g.slice(g.indexOf(' - ') + 3) : g, counts[g]); b.classList.add('iptv-side-sub'); side.appendChild(b); });
           }
         });
-        side.appendChild(h('a', { class: 'iptv-side-item iptv-side-more', href: '#/kanaler/urval' }, [h('span', { text: 'Fler länder och grupper…' })]));
+        side.appendChild(h('a', { class: 'iptv-side-item iptv-side-more', href: '#/kanaler/urval', text: 'Fler länder och grupper…' }));
+        side.classList.toggle('many', x.countries.length > 12);
+        if (subPick) {  // (under the strip of countries, not at its far end: with many countries the strip is one long line)
+          if (!subPick.parentNode) { side.parentNode.insertBefore(subPick, list); }
+          subFor = null; drawSub();
+        }
+        // (read again every two minutes: it stays where it was scrolled to. Only then: setting it lays the whole page out
+        //  at once, which on the TV's first opening of Kanaler was a second of its 1.6 s.)
+        if (keptTop || keptLeft) { side.scrollTop = keptTop; side.scrollLeft = keptLeft; }
+        sideCounts();
+        if (back && sideEls[back]) { tvFocus(sideEls[back]); }  // (drawn again under the remote's marker: it stays where it was)
       }
+      var favs = null;  // (read once for a batch of rows, not once a row)
       function row(c) {
-        var now = Date.now() / 1000, fav = iptvFavs().indexOf(c.id) >= 0;
+        var now = Date.now() / 1000, fav = (favs || iptvFavs()).indexOf(c.id) >= 0;
         var pct = c.now ? Math.max(0, Math.min(100, (now - c.now.s) / (c.now.e - c.now.s) * 100)) : null;
         var star = h('button', { class: 'iptv-star' + (fav ? ' on' : ''), title: fav ? 'Ta bort från favoriter' : 'Lägg till i favoriter', text: '★',
           onclick: function (e) {
             e.stopPropagation();
             var f = iptvFavs(), i = f.indexOf(c.id);
             if (i >= 0) { f.splice(i, 1); } else { f.push(c.id); }
-            store('iptvFav', f); star.classList.toggle('on', i < 0); drawSide();
+            store('iptvFav', f); star.classList.toggle('on', i < 0); sideCounts();
             if (st.view === 'fav') { drawList(); }
           } });
-        return restWarm(h('div', { class: 'iptv-row' + (c.drm ? ' drm' : ''), role: 'button', tabindex: '0', onclick: function () { playChannel(c, st.list); } }, [
+        return restWarm(h('div', { class: 'iptv-row' + (c.drm ? ' drm' : '') + (pct === null ? ' bare' : ''), role: 'button', tabindex: '0', onclick: function () { playChannel(c, st.list); } }, [
           chLogo(c),
           h('div', { class: 'iptv-num', text: c.num != null ? String(c.num) : '' }),
           h('div', { class: 'iptv-main' }, [
@@ -1386,29 +2110,81 @@
       var more = h('div', { class: 'iptv-more' });
       function drawMore() {
         var n = Math.min(st.list.length, st.shown + 120);
+        favs = iptvFavs();
         for (var i = st.shown; i < n; i++) { list.insertBefore(row(st.list[i]), more); }
+        favs = null;
         st.shown = n;
       }
-      function drawList() {
+      /* The TV lays out a hundred rows in about a second, and again each time the page is shown. There only the rows
+         on the screen and a few on each side exist: every row is PITCH high (static/lg/tv.css), and the room of the
+         rows not drawn is kept by an empty box above and one below. */
+      var WIN = IS_TV, PITCH = 87, win = { a: 0, b: 0, rows: {} }, padTop = h('div', { class: 'iptv-pad' }), padEnd = h('div', { class: 'iptv-pad' });
+      function winDraw(around, top) {  // top: the list is known to start at the top of the page (not measured: that lays the page out at once)
+        var n = st.list.length, per = Math.ceil((window.innerHeight || 1080) / PITCH);
+        var first = !top && document.body.contains(list) ? Math.max(0, Math.floor(-list.getBoundingClientRect().top / PITCH)) : 0;
+        if (around != null && (around < first - 2 || around > first + per + 2)) { first = Math.max(0, around - 3); }  // (the marker is elsewhere: around it)
+        var a = Math.max(0, Math.min(first, n - 1) - 3), b = Math.min(n, first + per + 3), i, el, prev;
+        for (i in win.rows) { if (i < a || i >= b) { list.removeChild(win.rows[i]); delete win.rows[i]; } }
+        favs = iptvFavs();
+        for (i = a, prev = padTop; i < b; i++) {
+          el = win.rows[i];
+          if (!el) { el = win.rows[i] = row(st.list[i]); el._i = i; }
+          if (prev.nextSibling !== el) { list.insertBefore(el, prev.nextSibling); }
+          prev = el;
+        }
+        favs = null;
+        win.a = a; win.b = b;
+        padTop.style.height = a * PITCH + 'px';
+        padEnd.style.height = Math.min(n - b, 200) * PITCH + 'px';  // (room to go on downwards, not 3 000 rows of it)
+      }
+      function drawList(top) {
         st.list = chosen(); st.shown = 0;
-        list.innerHTML = ''; list.appendChild(more);
+        list.innerHTML = '';
+        if (WIN) { win.rows = {}; win.a = win.b = 0; padTop.style.height = padEnd.style.height = '0px'; list.appendChild(padTop); list.appendChild(padEnd); }
+        else { list.appendChild(more); }
         if (!st.list.length) {
-          list.insertBefore(h('p', { class: 'iptv-empty', text: st.q ? 'Ingen kanal i listorna matchar sökningen.' : st.view === 'fav' ? 'Inga favoriter än: tryck på ★ vid en kanal.' : st.view === 'recent' ? 'Inget sett än.' : 'Inga kanaler.' }), more);
+          list.insertBefore(h('p', { class: 'iptv-empty', text: st.q ? 'Ingen kanal i listorna matchar sökningen.' : st.view === 'fav' ? 'Inga favoriter än: tryck på ★ vid en kanal.' : st.view === 'recent' ? 'Inget sett än.' : 'Inga kanaler.' }), WIN ? padEnd : more);
           return;
         }
-        drawMore();
+        if (WIN) { winDraw(null, top); } else { drawMore(); }
       }
-      if (window.IntersectionObserver) {
+      /* The rows drawn again with what is on now, where they are: the page stays where it was, and so does the
+         remote's marker (on its channel, even when that has moved in the list). */
+      function redraw() {
+        var y = pageY(), n = st.shown, a = document.activeElement, r = a && a.closest ? a.closest('.iptv-row') : null, id = null, k = -1;
+        if (r && list.contains(r)) { k = a === r ? -1 : [].indexOf.call(r.querySelectorAll('button'), a); id = WIN ? (st.list[r._i] || {}).id : null; }
+        drawList();
+        while (!WIN && st.shown < n && st.shown < st.list.length) { drawMore(); }
+        window.scrollTo(0, y);
+        if (WIN && id) {
+          for (var i = 0; i < st.list.length && st.list[i].id !== id; i++) {}
+          if (i < st.list.length) { winDraw(i); var el = win.rows[i]; if (el) { tvFocus(k >= 0 && el.querySelectorAll('button')[k] || el); } }
+        }
+      }
+      if (WIN) {
+        list.className += ' win';
+        var onMove = function () {
+          if (!(cache['/kanaler'] && cache['/kanaler'].node === root)) { window.removeEventListener('scroll', onMove, true); return; }  // drawn anew since
+          if (document.body.contains(list) && st.list.length) { winDraw(); }
+        };
+        window.addEventListener('scroll', onMove, true);
+        list.addEventListener('focusin', function (e) {  // the remote moves row by row: the next ones are there before it asks
+          var r = e.target.closest ? e.target.closest('.iptv-row') : null;
+          if (r && r._i != null && (r._i < win.a + 2 || r._i > win.b - 3)) { winDraw(r._i); }
+        });
+      } else if (window.IntersectionObserver) {
         new IntersectionObserver(function (es) { if (es[0].isIntersecting && st.shown < st.list.length) { drawMore(); } }, { rootMargin: '800px' }).observe(more);
       }
       if (st.view !== 'all' && st.view !== 'fav' && st.view !== 'recent' && !chosen().length) { st.view = 'all'; }
       if (st.q === '' && input.value) { input.value = ''; }
-      drawSide(); drawList();
-      root._onShow = function () { drawSide(); if (st.view === 'recent' || st.view === 'fav') { drawList(); } };
+      var tk = Date.now(); drawSide(); spent('kanaler side', tk);  // (timed apart for the TV's report)
+      tk = Date.now(); drawList(true); laid(root, tk);
+      root._onShow = function () { sideCounts(); if (st.view === 'recent' || st.view === 'fav') { drawList(); } else if (WIN) { setTimeout(function () { if (document.body.contains(list)) { winDraw(); } }, 0); } };
+      root._again = function () { return iptvLoad(true).then(function () { drawSide(); redraw(); }).catch(function () {}); };
       var t = setInterval(function () {  // keep "now" and "next" current
-        if (!document.body.contains(root)) { if (!cache['/kanaler']) { clearInterval(t); } return; }
-        iptvLoad(true).then(function () { var y = window.scrollY, n = st.shown; drawList(); while (st.shown < n && st.shown < st.list.length) { drawMore(); } window.scrollTo(0, y); }).catch(function () {});
-      }, 120000);
+        if (!document.body.contains(root)) { if (!(cache['/kanaler'] && cache['/kanaler'].node === root)) { clearInterval(t); } return; }  // (drawn anew since: this one ends)
+        root._again();
+      }, IS_TV ? 900000 : 120000);  // (the TV takes nine seconds to read the list: seldom there)
     });
   }
   /* Matches on now or soon, and programmes usually watched (app/iptv_sport.py finds both). */
@@ -1416,13 +2192,13 @@
     return api('/api/iptv/matches').then(function (d) {
       var key = JSON.stringify([d, Math.floor(Date.now() / 300000)]);  // drawn again only when something changed (or for the progress bars)
       if (slot._key === key) { return; }
-      var strip = slot.querySelector('.strip'), x = strip ? strip.scrollLeft : 0;
+      var strip = slot.querySelector('.strip'), TP = window.TVPAGE, x = strip ? (TP ? TP.stripX(strip) : strip.scrollLeft) : 0;
       slot._key = key; slot.innerHTML = '';
       var any = d.matches.some(function (m) { return m.live; });
       if (d.matches.length) {
         slot.appendChild(row({ title: any ? 'Stora matcher just nu' : 'Stora matcher snart', items: d.matches },
-          { card: matchCard, more: '#/kanaler/urval', moreText: 'Välj sport', onMore: function () { store('prefsTab', 'sport'); } }));
-        slot.querySelector('.strip').scrollLeft = x;
+          { card: matchCard, more: '#/sport', moreText: 'All sport just nu' }));
+        if (TP) { TP.stripTo(slot.querySelector('.strip'), x); } else { slot.querySelector('.strip').scrollLeft = x; }
       }
       else if (d.others) {
         slot.appendChild(h('section', { class: 'row row-none' }, [h('div', { class: 'row-head' }, [h('h2', { class: 'row-title', text: 'Stora matcher' })]),
@@ -1437,7 +2213,7 @@
     var a = h('a', { class: 'card ' + cls, href: 'javascript:void 0', title: label, onclick: function (e) {
       e.preventDefault();
       if (t.start - Date.now() / 1000 > 20 * 60) { return toast('Börjar ' + dayTime(t.start).toLowerCase() + ' på ' + t.where, 2500); }  // an event channel is empty until then
-      try { sessionStorage.setItem('sg.iptvList', JSON.stringify(list.map(function (x) { return x.id; }))); } catch (er) {}
+      zapList(list);
       play(t.id, { live: true, iptv: true, show: t.title, title: t.where, img: t.logo || '', family: t.id, match: cls === 'match' });
     } }, [
       h('div', { class: 'thumb' }, kids.concat([
@@ -1445,11 +2221,11 @@
         h('span', { class: 'playicon', html: ICON.play }),
         t.live ? h('div', { class: 'prog' }, [h('i', { style: 'width:' + Math.min(100, 100 * (now - t.start) / (t.stop - t.start)).toFixed(1) + '%' })]) : null])),
       h('div', { class: 'card-title', text: t.title }),
-      h('div', { class: 'card-sub' }, [cls !== 'match' ? null : h('b', { class: t.live ? 'match-live' : '', text: t.live ? 'Direkt' : dayTime(t.start) }), h('span', { text: sub })])]);
+      h('div', { class: 'card-sub' }, [cls !== 'match' ? null : h('b', { class: t.live ? 'match-live' : '', text: t.live ? (t.sure === false ? 'Pågår' : 'Direkt') : dayTime(t.start) }), h('span', { text: sub })])]);
     return t.live ? restWarm(a, function () { warmChannel(t.id); }) : a;
   }
-  function matchCard(m, list) {
-    var face = h('div', { class: 'match-face' }, [m.photo ? fadeIn(m.photo) : null,
+  function matchCard(m, list) {  // (a sport with no photo: a colour and the league's name)
+    var face = h('div', { class: 'match-face' + (m.slug ? ' sp-' + m.slug : '') }, [m.photo ? fadeIn(IS_TV ? m.photo + '?w=352' : m.photo) : m.badges.length ? null : h('span', { class: 'sp-name', text: m.league }),
       m.badges.length ? h('div', { class: 'match-badges' }, m.badges.map(function (b) { return fadeIn(b); })) : null]);
     return onTime(m, [face], 'match', m.league + ' · ' + m.where, list, m.title + ' · ' + m.league);
   }
@@ -1464,8 +2240,58 @@
     return onTime(t, [h('div', { class: 'usual-face' }, [chLogo({ name: t.where, logo: t.logo })])],
       'usual', hhmm(t.start) + '–' + hhmm(t.stop) + ' · ' + t.where, list, t.title);
   }
+  /* Everything that is on now, in every sport and league (app/sport_live.py): Sport in the top bar. All the sports as a
+     row each; one sport (Sport/Motorsport) as a row for each of its leagues. */
+  function sportPage(root, slug) {
+    root.className = 'page-pad iptv sport-page';
+    var chips = h('div', { class: 'seg sport-chips' }), body = h('div', { class: 'sport-body' }), note = h('span', { class: 'vod-count' }), shown = '';
+    root.appendChild(h('div', { class: 'iptv-head' }, [h('h1', { class: 'page-title', text: 'Sport just nu' }), note,
+      h('a', { class: 'iptv-manage', href: '#/kanaler/urval', text: 'Välj ligor', onclick: function () { store('prefsTab', 'sport'); } })]));
+    root.appendChild(chips); root.appendChild(body);
+    function chip(text, n, href, on) {
+      return h('button', { class: on ? 'on' : '', text: text + ' ' + n, onclick: function () { if (location.hash !== href) { location.hash = href; } } });
+    }
+    function draw(d) {
+      var sel = null, groups = [], by = {}, items = d.items.map(function (m) {  // (the answer is kept for a while: not changed, a copy is)
+        return { id: m.id, title: m.title, slug: m.slug, league: m.league, key: m.key, start: m.start, stop: m.stop, sure: m.sure, where: m.where, badges: m.badges,
+                 live: true, photo: m.photo ? '/api/iptv/photo/' + m.photo : null };
+      });
+      d.sports.forEach(function (s) { if (s.slug === slug) { sel = s; } });
+      var key = JSON.stringify([d.items.map(function (m) { return m.id + (m.sure ? '+' : ''); }), d.sports, Math.floor(Date.now() / 300000)]);  // (again only when something changed, or for the bars)
+      if (key === shown) { return; }
+      shown = key;
+      chips.innerHTML = '';
+      chips.appendChild(chip('Alla', d.total, '#/sport', !sel));
+      d.sports.forEach(function (s) { chips.appendChild(chip(s.name, s.count, '#/sport/' + s.slug, sel && sel.slug === s.slug)); });
+      note.textContent = d.total ? d.total + ' pågår nu' : '';
+      body.innerHTML = '';
+      if (!d.total || (slug && !sel)) {
+        body.appendChild(h('p', { class: 'page-lead', text: slug && d.total ? 'Det pågår ingen ' + slug.replace(/-/g, ' ') + ' just nu.' : 'Ingen sport hittades på kanalerna just nu. Sändningarna kommer från tablåerna i dina listor.' }));
+        return;
+      }
+      if (sel) {
+        items.forEach(function (m) { (by[m.key] = by[m.key] || []).push(m); });
+        d.leagues.forEach(function (l) { if (l.sport === sel.name && by[l.key]) { groups.push({ title: l.league + ' · ' + l.count, items: by[l.key] }); } });
+      } else {
+        d.sports.forEach(function (s) {
+          var mine = items.filter(function (m) { return m.slug === s.slug; });
+          groups.push({ title: s.name + ' · ' + s.count, items: mine, more: mine.length < s.count ? '#/sport/' + s.slug : '', count: s.count });
+        });
+      }
+      inSteps(body, groups, function (g) {
+        body.appendChild(row({ title: g.title, items: g.items }, g.more ? { card: matchCard, more: g.more, moreText: 'Alla ' + g.count } : { card: matchCard }));
+      });
+    }
+    function load() { return api('/api/iptv/live-sport' + (slug ? '?sport=' + encodeURIComponent(slug) : IS_TV ? '?per=6' : '')).then(draw); }
+    root._onShow = function () { load().catch(function () {}); };
+    var t = setInterval(function () {
+      if (!document.body.contains(root)) { if (!(cache[curKey] && cache[curKey].node === root)) { clearInterval(t); } return; }
+      load().catch(function () {});
+    }, IS_TV ? 180000 : 60000);
+    return load();
+  }
   function vodRows(slot) {  // the chosen film and series categories of the IPTV lists, on the start page
-    return api('/api/iptv/vod/rows').then(function (rs) {
+    return api(IS_TV ? '/api/iptv/vod/rows?per=12' : '/api/iptv/vod/rows').then(function (rs) {
       slot.innerHTML = '';
       rs.forEach(function (r) { slot.appendChild(row(r, { more: '#/iptv/kategori/' + encodeURIComponent(r.key) })); });
       if (rs.length) {
@@ -1488,7 +2314,7 @@
       function apply() {
         [].forEach.call(sorts.children, function (b) { b.classList.toggle('on', b.getAttribute('data-k') === order); });
         list = d.items.filter(function (t) { return !q || t.title.toLowerCase().indexOf(q) >= 0; });
-        if (order === 'az') { list = list.slice().sort(function (a, b) { return a.title.localeCompare(b.title, 'sv'); }); }
+        if (order === 'az') { list = list.slice().sort(function (a, b) { return bySv(a.title, b.title); }); }
         else if (order === 'rating') { list = list.slice().sort(function (a, b) { return (b.rating || 0) - (a.rating || 0); }); }
         else if (order === 'year') { list = list.slice().sort(function (a, b) { return (Number(b.year || b.sub) || 0) - (Number(a.year || a.sub) || 0); }); }
         count.textContent = list.length + (list.length === 1 ? ' titel' : ' titlar');
@@ -1499,6 +2325,26 @@
       if (window.IntersectionObserver) { new IntersectionObserver(function (es) { if (es[0].isIntersecting && shown < list.length) { draw(); } }, { rootMargin: '800px' }).observe(more); }
       document.title = d.title + ' – sven play';
     });
+  }
+  /* One film or series, however many copies the lists have of it ("… (SUB)", dubbed, another country's): its
+     versions under the buttons, the nearest first (Swedish, Nordic, as it was made). Another is opened in place of
+     this one, and what was watched of a film goes along. */
+  function versionRow(d, id, btns, base) {
+    if (!d.versions || d.versions.length < 2) { return; }
+    var vers = h('div', { class: 'vod-versions' }, [h('span', { text: 'Version' })]), hidden = [];
+    d.versions.forEach(function (v, i) {
+      var bad = v.down || v.refused;
+      var b = h('button', { class: 'vod-ver' + (v.id === id ? ' on' : '') + (bad ? ' off' : ''),
+        title: bad ? 'Listan lämnar inte ut den just nu' : '', text: v.label + (v.list ? ' · ' + v.list : '') + (bad ? ' (svarar inte)' : ''),
+        onclick: function () { if (v.id === id) { return; } if (base === '#/iptv/film/') { carryProgress(id, v.id); } location.replace(base + v.id); } });
+      if (i >= 6 && v.id !== id && d.versions.length > 7) { b.classList.add('hidden'); hidden.push(b); }
+      vers.appendChild(b);
+    });
+    if (hidden.length) {
+      vers.appendChild(h('button', { class: 'vod-ver', text: 'Fler (' + hidden.length + ')', onclick: function () {
+        hidden.forEach(function (b) { b.classList.remove('hidden'); }); this.remove(); if (hidden[0]) { hidden[0].focus(); } } }));
+    }
+    btns.parentNode.insertBefore(vers, btns.nextSibling);
   }
   function vodHero(root, d, btns) {
     var mins = d.duration ? Math.round(d.duration / 60) : 0;
@@ -1543,6 +2389,7 @@
     start();
   }
   function warmVod(id) {  // the server reads it ahead and begins its first pieces where Spela would start
+    if (looking()) { return; }
     var p = progressOf(id), at = p && !p.done && p.t > 20 ? Math.max(0, p.t - 3) : 0;
     fetch('/api/iptv/warm/' + encodeURIComponent(id) + '?at=' + at, { method: 'POST' }).catch(function () {});
     prepEnglish(id, {});
@@ -1560,10 +2407,23 @@
     rr.appendChild(row({ title: 'Mer som det här', style: 'portrait', items: d.more }, { ctx: 'iptv' }));
     root.appendChild(rr);
   }
+  /* A film's or series' page shows at once what the lists say already (name, poster, year; a film's Spela works),
+     while its details are fetched: the first opening takes the list and TMDB half a second. Not on the TV: it
+     asks ahead while the marker rests on a tile, and drawing a page twice costs it more than it gives. */
+  function briefFirst(url, show) {
+    var got = false, full = api(url);
+    full.then(function () { got = true; }, function () { got = true; });
+    if (!IS_TV) {
+      api(url + '?brief=1').then(function (b) { if (!got && b && b.brief) { show(b); } }).catch(function () {});
+    }
+    return full;
+  }
   function filmPage(root, id) {
     root.appendChild(h('div', { class: 'center' }, [h('div', { class: 'spinner' })]));
     warmVod(id);  // the server reads the film ahead, so Spela starts sooner
-    return api('/api/iptv/film/' + id).then(function (d) {
+    function draw(d) {
+      if (d.id && d.id !== id) { carryProgress(id, d.id); id = d.id; }  // (the other list's copy: this one's list isn't answering)
+      noteTwin(id, d.twin);  // (what was watched of the other list's copy counts here too)
       root.innerHTML = '';
       var btns = h('div', { class: 'btns' });
       var meta = function () { return { show: d.title, title: d.title, sub: d.year ? String(d.year) : '', img: d.poster, showPath: '/iptv/film/' + id }; };
@@ -1577,28 +2437,64 @@
       }
       fill();
       vodHero(root, d, btns);
+      root._onShow = fill;
+      if (d.brief) { return; }
+      versionRow(d, id, btns, '#/iptv/film/');
       var cast = h('div', { class: 'vod-more' });
       titlePeople('id=' + id, root.querySelector('.title-info'), cast, credits(d));
       if (d.trailer) { heroTrailer(root.querySelector('.vod-hero'), function () { return Promise.resolve({ youtube: d.trailer }); }); }
       root.appendChild(cast);
       moreRow(root, d);
-      root._onShow = fill;
-    });
+    }
+    return briefFirst('/api/iptv/film/' + id, draw).then(draw);
   }
   function seriesPage(root, id) {
     root.appendChild(h('div', { class: 'center' }, [h('div', { class: 'spinner' })]));
-    return api('/api/iptv/serie/' + id).then(function (d) {
+    return briefFirst('/api/iptv/serie/' + id, function (b) {
+      root.innerHTML = '';
+      vodHero(root, b, h('div', { class: 'btns' }));
+      root.appendChild(h('div', { class: 'center' }, [h('div', { class: 'spinner' })]));
+    }).then(function (d) {
+      if (d.id && d.id !== id) { id = d.id; }  // (the other list's copy: this one's list isn't answering)
       root.innerHTML = '';
       var all = [];
       d.seasons.forEach(function (s) { s.episodes.forEach(function (e) { all.push(e); }); });
       function metaOf(e) {
         var i = all.indexOf(e), n = all[i + 1];
         return { show: d.title, title: 'S' + e.sn + ' E' + e.en + ' · ' + e.title, img: e.img || d.poster, showPath: '/iptv/serie/' + id, sn: e.sn, en: e.en,
-                 next: n ? { video: n.video, show: d.title, title: 'S' + n.sn + ' E' + n.en + ' · ' + n.title, img: n.img || d.poster, sn: n.sn, en: n.en } : null };
+                 next: n ? { video: n.video, show: d.title, title: 'S' + n.sn + ' E' + n.en + ' · ' + n.title, img: n.img || d.poster, sn: n.sn, en: n.en, showPath: '/iptv/serie/' + id } : null };
+      }
+      /* The other list's copy of the series: an episode watched there is watched here (by season and number).
+         Playing it here moves what was watched to this copy, so "Fortsätt titta" has the series once. */
+      var theirs = {};
+      function readTheirs() {
+        var saved = progressAll(); theirs = {};
+        if (!d.twin) { return; }
+        Object.keys(saved).forEach(function (k) {
+          var q = saved[k];
+          if (q.showPath === '/iptv/serie/' + d.twin && q.sn != null) { q.video = k; theirs[q.sn + ':' + q.en] = q; }
+        });
+      }
+      function prog(e) { var p = progressOf(e.video), q = theirs[e.sn + ':' + e.en]; return q && (!p || q.at > p.at) ? q : p; }
+      function start(e) {
+        // Every episode noted on the other copy comes along, not only the one being started: an earlier one left
+        // there ("E3 watched, E4 is next") put the series in "Fortsätt titta" a second time.
+        readTheirs();
+        all.forEach(function (x) {
+          var q = theirs[x.sn + ':' + x.en], saved, mx, c;
+          if (!q) { return; }
+          saved = progressAll(); mx = metaOf(x);
+          c = JSON.parse(JSON.stringify(q)); delete c.video; c.showPath = mx.showPath; c.next = mx.next;
+          delete saved[q.video]; store('progress', saved); dropShared(q.video);
+          if (prog(x) === q) { saveProgress(x.video, c); }  // (the newer of the two notes counts)
+        });
+        theirs = {};
+        play(e.video, metaOf(e));
       }
       function current() {  // the episode to go on with: the last one watched, or the one after it
         var best = null, at = 0;
-        all.forEach(function (e, i) { var p = progressOf(e.video); if (p && p.at > at) { at = p.at; best = p.done ? all[i + 1] || e : e; } });
+        readTheirs();
+        all.forEach(function (e, i) { var p = prog(e); if (p && p.at > at) { at = p.at; best = p.done ? all[i + 1] || e : e; } });
         return best || all[0];
       }
       var btns = h('div', { class: 'btns' }), list = h('div', { class: 'eps' }), tabs = h('div', { class: 'tabs' }), sel = 0;
@@ -1607,16 +2503,16 @@
         var e = current(); btns.innerHTML = '';
         if (!e) { return; }
         if (warmed !== e.video) { warmed = e.video; warmVod(e.video); }  // the episode Spela would start, read ahead
-        var p = progressOf(e.video);
-        btns.appendChild(h('button', { class: 'btn btn-play', html: ICON.play + escapeHtml((p && !p.done ? 'Fortsätt: ' : 'Spela: ') + 'S' + e.sn + ' E' + e.en), onclick: function () { play(e.video, metaOf(e)); } }));
+        var p = prog(e);
+        btns.appendChild(h('button', { class: 'btn btn-play', html: ICON.play + escapeHtml((p && !p.done ? 'Fortsätt: ' : 'Spela: ') + 'S' + e.sn + ' E' + e.en), onclick: function () { start(e); } }));
         btns.appendChild(listButton({ id: id, title: d.title, sub: d.year ? String(d.year) : '', portrait: d.poster, img: d.backdrop || d.poster,
                                       href: '#/iptv/serie/' + id, rating: d.rating || null, kind: 'serie', preview: '/api/iptv/preview/' + id }));
       }
       function eps(s) {
         list.innerHTML = '';
         s.episodes.forEach(function (e) {
-          var p = progressOf(e.video);
-          list.appendChild(restWarm(h('div', { class: 'ep', onclick: function () { play(e.video, metaOf(e)); } }, [
+          var p = prog(e);
+          list.appendChild(restWarm(h('div', { class: 'ep', onclick: function () { start(e); } }, [
             h('div', { class: 'ep-num', text: String(e.en) }),
             h('div', { class: 'thumb' }, [e.img || d.backdrop ? picture(e.img || d.backdrop, 640, 'wide', e.title) : h('div', { class: 'thumb-blank' }), h('span', { class: 'playicon', html: ICON.play }),
               e.duration ? h('span', { class: 'dur', text: Math.round(e.duration / 60) + ' min' }) : null,
@@ -1627,6 +2523,7 @@
       }
       fill();
       vodHero(root, d, btns);
+      versionRow(d, id, btns, '#/iptv/serie/');
       var cast = h('div', { class: 'vod-more' });
       titlePeople('id=' + id, root.querySelector('.title-info'), cast, credits(d));
       if (d.trailer) { heroTrailer(root.querySelector('.vod-hero'), function () { return Promise.resolve({ youtube: d.trailer }); }); }
@@ -1707,11 +2604,11 @@
         clearTimeout(saving);
         saving = setTimeout(function () {
           api('/api/iptv/prefs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body()) }).then(function () {
-            msg.textContent = 'Sparat.'; IPTV.data = null; IPTV.ver++; delete cache['/kanaler'];
+            msg.textContent = 'Sparat.'; iptvChanged();
           }).catch(function (e) { msg.textContent = 'Kunde inte spara (' + e.message + ').'; });
         }, 400);
       }
-      function saveGroups() { save(function () { return { groups: Object.keys(groups).filter(function (g) { return groups[g]; }) }; }); }
+      function saveGroups() { save(function () { return { groups: Object.keys(groups).filter(function (g) { return groups[g]; }), kinds: Object.keys(kinds), skip: Object.keys(skip) }; }); }
       function saveVod() { save(function () { return { vod: vod }; }); }
       root.appendChild(h('div', { class: 'iptv-head' }, [h('h1', { class: 'page-title', text: 'Välj kanaler, sport, filmer och serier' }), msg]));
       var paneCh = h('div'), paneSport = h('div'), paneVod = h('div'), tabs = h('div', { class: 'tabs prefs-tabs' });
@@ -1727,35 +2624,95 @@
       root.appendChild(tabs); root.appendChild(paneCh); root.appendChild(paneSport); root.appendChild(paneVod);
       sportPrefs(paneSport, msg);
       var root0 = root; root = paneCh;
-      root.appendChild(h('p', { class: 'page-lead', text: 'Kanaler visar grupperna du väljer här. Sökningen på Kanaler letar ändå bland alla.' }));
+      root.appendChild(h('p', { class: 'page-lead', text: 'Välj land och kategori. En kategori samlar gruppnamnen från alla dina listor, också dem som kommer till senare. Sökningen på Kanaler letar ändå bland alla.' }));
       var countries = h('div', { class: 'prefs-countries' });
-      root.appendChild(h('div', { class: 'btns prefs-btns' }, [
+      /* The same choice kept as whole categories (what isn't chosen in one is left out by name): nothing on
+         Kanaler changes now, and a group a list adds to a chosen category later comes along by itself. */
+      var followBtn = h('button', { class: 'btn btn-ghost', text: 'Följ kategorierna', onclick: function () {
+        d.countries.forEach(function (c) {
+          c.kindKeys.forEach(function (k) {
+            var gs = c.byKind[k], on = gs.filter(function (g) { return isOn(c, g); });
+            if (!on.length || kinds[c.name + '|' + k]) { return; }
+            kinds[c.name + '|' + k] = true;
+            gs.forEach(function (g) { delete groups[g.name]; if (on.indexOf(g) < 0) { skip[g.name] = true; } else { delete skip[g.name]; } });
+          });
+        });
+        drawCountries(); saveGroups();
+        toast('Samma kanaler som förut. Nya grupper i dina kategorier kommer nu med av sig själva.', 5000);
+      } });
+      root.appendChild(h('div', { class: 'btns prefs-btns' }, [followBtn,
         h('button', { class: 'btn btn-ghost', text: 'Sverige, Norge och UK-sport', onclick: function () {
           api('/api/iptv/prefs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reset_groups: true }) }).then(function (x) {
-            groups = {}; x.groups.forEach(function (g) { groups[g] = true; }); drawCountries(); msg.textContent = 'Sparat.'; IPTV.data = null; IPTV.ver++; delete cache['/kanaler'];
+            groups = {}; kinds = {}; skip = {}; x.groups.forEach(function (g) { groups[g] = true; }); drawCountries(); msg.textContent = 'Sparat.'; iptvChanged();
           });
         } })]));
       root.appendChild(countries);
-      var open = {};
-      function drawCountries() {
-        countries.innerHTML = '';
-        d.countries.forEach(function (c) {
-          var on = c.groups.filter(function (g) { return groups[g.name]; }).length;
-          var box = h('input', { type: 'checkbox' });
-          box.checked = on === c.groups.length; box.indeterminate = on > 0 && on < c.groups.length;
-          box.onchange = function () { c.groups.forEach(function (g) { groups[g.name] = box.checked; }); drawCountries(); saveGroups(); };
-          var body = h('div', { class: 'prefs-groups' + (open[c.name] ? '' : ' hidden') });
-          c.groups.forEach(function (g) {
-            var b = h('input', { type: 'checkbox' }); b.checked = !!groups[g.name];
-            b.onchange = function () { groups[g.name] = b.checked; drawCountries(); saveGroups(); };
-            body.appendChild(h('label', { class: 'prefs-group' }, [b, h('span', { text: g.name.indexOf(' - ') > 0 ? g.name.slice(g.name.indexOf(' - ') + 3) : g.name }), h('small', { text: String(g.count) })]));
-          });
-          countries.appendChild(h('div', { class: 'prefs-country' + (on ? ' on' : '') }, [
-            h('div', { class: 'prefs-country-head' }, [
-              h('label', {}, [box, h('span', { text: c.label }), h('small', { text: (on ? on + ' av ' : '') + c.groups.length + ' grupper · ' + c.count + ' kanaler' })]),
-              h('button', { class: 'prefs-open', text: open[c.name] ? 'Dölj grupper' : 'Visa grupper', onclick: function () { open[c.name] = !open[c.name]; drawCountries(); } })]),
-            body]));
+      var open = {}, lists = {}, kinds = {}, skip = {}, kindLabel = {}, els = {}, several = (d.lists || []).length > 1;
+      (d.kinds || []).forEach(function (k) { kinds[k] = true; });
+      (d.skip || []).forEach(function (g) { skip[g] = true; });
+      (d.kind_names || []).forEach(function (k) { kindLabel[k.key] = k.label; });
+      d.countries.forEach(function (c) {  // each country's groups by category, whichever list they come from
+        c.byKind = {}; c.kindKeys = [];
+        (d.kind_names || []).forEach(function (k) {
+          var gs = c.groups.filter(function (g) { return g.kind === k.key; });
+          if (gs.length) { c.byKind[k.key] = gs; c.kindKeys.push(k.key); }
         });
+      });
+      function isOn(c, g) { return !skip[g.name] && (!!groups[g.name] || !!kinds[c.name + '|' + g.kind]); }
+      function setKind(c, k, on) {  // a whole category: its groups now, and any a list adds to it later
+        if (on) { kinds[c.name + '|' + k] = true; } else { delete kinds[c.name + '|' + k]; }
+        c.byKind[k].forEach(function (g) { delete groups[g.name]; delete skip[g.name]; });
+      }
+      function setGroup(c, g, on) {
+        if (kinds[c.name + '|' + g.kind]) { if (on) { delete skip[g.name]; } else { skip[g.name] = true; } }
+        else if (on) { groups[g.name] = true; } else { delete groups[g.name]; }
+      }
+      function keyed(k, el) { el.setAttribute('data-k', k); els[k] = el; return el; }
+      function drawCountries() {
+        var a = document.activeElement, back = a && countries.contains(a) ? a.getAttribute('data-k') : null;
+        countries.innerHTML = ''; els = {};
+        followBtn.classList.toggle('hidden', !Object.keys(groups).some(function (g) { return groups[g]; }));  // (only for groups picked one by one)
+        d.countries.forEach(function (c) {
+          var on = c.groups.filter(function (g) { return isOn(c, g); }).length;
+          if (open[c.name] == null) { open[c.name] = on > 0; }
+          var box = keyed('c:' + c.name, h('input', { type: 'checkbox' }));
+          box.checked = on === c.groups.length; box.indeterminate = on > 0 && on < c.groups.length;
+          box.onchange = function () { c.kindKeys.forEach(function (k) { setKind(c, k, box.checked); }); drawCountries(); saveGroups(); };
+          var kids = [h('div', { class: 'prefs-country-head' }, [
+            h('label', {}, [box, c.flag ? flagImg(c.flag) : h('span', { class: 'flag none' }), h('span', { text: c.label }),
+              h('small', { text: (on ? on + ' av ' : '') + c.groups.length + ' grupper · ' + c.count + ' kanaler' })]),
+            keyed('o:' + c.name, h('button', { class: 'prefs-open', text: open[c.name] ? 'Dölj' : 'Visa', onclick: function () { open[c.name] = !open[c.name]; drawCountries(); } }))])];
+          if (open[c.name]) {
+            var chips = h('div', { class: 'prefs-kinds' });
+            c.kindKeys.forEach(function (k) {
+              var gs = c.byKind[k], n = gs.filter(function (g) { return isOn(c, g); }).length, chans = 0;
+              gs.forEach(function (g) { chans += g.count; });
+              chips.appendChild(keyed('k:' + c.name + '|' + k, h('button', { class: 'prefs-kind' + (n === gs.length ? ' on' : n ? ' part' : ''),
+                'aria-pressed': n === gs.length ? 'true' : n ? 'mixed' : 'false',
+                onclick: function () { setKind(c, k, n !== gs.length); drawCountries(); saveGroups(); } },
+                [h('span', { text: kindLabel[k] || k }), h('small', { text: n && n < gs.length ? n + ' av ' + gs.length + ' grupper' : String(chans) })])));
+            });
+            kids.push(chips);
+            kids.push(keyed('l:' + c.name, h('button', { class: 'prefs-lists', text: lists[c.name] ? 'Dölj listornas grupper' : 'Visa listornas ' + c.groups.length + ' grupper',
+              onclick: function () { lists[c.name] = !lists[c.name]; drawCountries(); } })));
+            if (lists[c.name]) {
+              c.kindKeys.forEach(function (k) {
+                var body = h('div', { class: 'prefs-groups' });
+                c.byKind[k].forEach(function (g) {
+                  var b = keyed('g:' + g.name, h('input', { type: 'checkbox' })); b.checked = isOn(c, g);
+                  b.onchange = function () { setGroup(c, g, b.checked); drawCountries(); saveGroups(); };
+                  body.appendChild(h('label', { class: 'prefs-group' }, [b, h('span', { text: g.name.indexOf(' - ') > 0 ? g.name.slice(g.name.indexOf(' - ') + 3) : g.name }),
+                    several && g.lists && g.lists.length < d.lists.length ? h('small', { class: 'prefs-from', text: g.lists.map(function (i) { return d.lists[i] || ''; }).join(', ') }) : null,
+                    h('small', { text: String(g.count) })]));
+                });
+                kids.push(h('div', { class: 'prefs-kind-title', text: kindLabel[k] || k }));
+                kids.push(body);
+              });
+            }
+          }
+          countries.appendChild(h('div', { class: 'prefs-country' + (on ? ' on' : '') }, kids));
+        });
+        if (back && els[back]) { if (IS_TV) { tvFocus(els[back]); } else { els[back].focus(); } }  // (drawn again under the marker: it stays where it was)
       }
       drawCountries();
 
@@ -1768,7 +2725,7 @@
         [['m', 'Filmer'], ['s', 'Serier']].forEach(function (k) {
           var col = h('div', { class: 'prefs-vod-col' }, [h('h3', { text: k[1] })]);
           d.vod_cats.filter(function (c) { return c.kind === k[0]; }).sort(function (a, b) {
-            return (nordic.test(b.label) - nordic.test(a.label)) || a.label.localeCompare(b.label, 'sv');
+            return (nordic.test(b.label) - nordic.test(a.label)) || bySv(a.label, b.label);
           }).forEach(function (c) {
             var b = h('input', { type: 'checkbox' }); b.checked = vod.indexOf(c.key) >= 0;
             b.onchange = function () { var i = vod.indexOf(c.key); if (b.checked && i < 0) { vod.push(c.key); } if (!b.checked && i >= 0) { vod.splice(i, 1); } saveVod(); };
@@ -1787,7 +2744,7 @@
     root.appendChild(h('h1', { class: 'page-title', text: first ? 'Kanaler' : 'Hantera listor' }));
     root.appendChild(h('p', { class: 'page-lead', text: first
       ? 'Lägg till en IPTV-spellista (en M3U-länk eller fil, eller ett Xtream-konto) så visas kanalerna här, med tablå och engelsk textning från Whisper.'
-      : 'Spellistor och tablåer läses om var tolfte respektive var sjätte timme. Kanalerna strömmas via datorn.' }));
+      : 'Spellistor och tablåer läses om var tolfte respektive var sjätte timme. Kanalerna strömmas via datorn. Med flera listor visas en kanal som finns på mer än en bara en gång, och strömmen byts till en annan lista när en inte svarar.' }));
     var wrap = h('div', { class: 'iptv-setup' });
     root.appendChild(wrap);
     function ago(t) { if (!t) { return 'aldrig'; } var m = Math.round((Date.now() / 1000 - t) / 60); return m < 1 ? 'nyss' : m < 60 ? m + ' min sedan' : Math.round(m / 60) + ' tim sedan'; }
@@ -1804,11 +2761,13 @@
             h('div', { class: s.guide_error ? 'err' : 'dim', text: s.guide_error ? 'Tablån: ' + s.guide_error
               : s.has_guide ? 'Tablå för ' + (s.guide_count || 0) + ' kanaler · ' + (s.guide_refreshed ? 'läst ' + ago(s.guide_refreshed) : 'hämtas…') : 'Ingen tablå (lägg till en XMLTV-länk)' }),
             s.error ? h('div', { class: 'err', text: s.error }) : null,
+            s.shared ? h('div', { class: 'dim', text: s.shared + ' kanaler finns även på en annan lista' }) : null,
+            s.down ? h('div', { class: 'err', text: 'Svarar inte just nu – kanalerna spelas från en annan lista där det går' }) : null,
             h('div', { class: 'btns' }, [
               h('button', { class: 'iptv-btn', text: 'Läs om', onclick: function (e) { e.target.disabled = true; api('/api/iptv/sources/' + s.id + '/refresh', { method: 'POST' }).then(function () { toast('Läser om ' + s.name + '…', 2500); setTimeout(drawSources, 4000); }); } }),
               h('button', { class: 'iptv-btn danger', text: 'Ta bort', onclick: function () {
                 if (!window.confirm('Ta bort ' + s.name + '?')) { return; }
-                api('/api/iptv/sources/' + s.id, { method: 'DELETE' }).then(function () { IPTV.data = null; delete cache['/kanaler']; drawSources(); });
+                api('/api/iptv/sources/' + s.id, { method: 'DELETE' }).then(function () { iptvChanged(); drawSources(); });
               } })])]));
         });
         wrap.insertBefore(box, wrap.firstChild);
@@ -1844,7 +2803,7 @@
         api('/api/iptv/sources', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
           .then(function (s) {
             f.password.value = '';
-            IPTV.data = null; delete cache['/kanaler'];
+            iptvChanged();
             msg.textContent = s.name + ': ' + s.count + ' kanaler.' + (s.has_guide ? ' Tablån hämtas i bakgrunden.' : '');
             if (first) { location.hash = '#/kanaler'; route(true); } else { drawSources(); }
           })
@@ -1866,16 +2825,130 @@
       h('p', { class: 'dim small', text: 'Lösenordet sparas bara på den här datorn (i data\\iptv) och visas aldrig i appen.' }),
       h('div', { class: 'btns' }, [add, first ? null : h('a', { class: 'iptv-btn', href: '#/kanaler', text: 'Till kanalerna' })]), msg]));
     show('url');
+    if (!first) { lockBox(wrap); }
     return drawSources();
   }
+
+  // The parental lock: what a list marks as for adults is hidden on every device until the code is entered on it.
+  function lockBox(wrap) {
+    var box = h('div', { class: 'iptv-form lock-box' });
+    wrap.appendChild(box);
+    function code(label) { return h('input', { type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: '8', autocomplete: 'off', placeholder: label, 'aria-label': label }); }
+    function send(path, body, msg, btn) {
+      btn.disabled = true; msg.textContent = ''; msg.className = 'iptv-form-msg';
+      api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(function () { location.reload(); })  // (everything listed so far was fetched for the other state)
+        .catch(function (e) { btn.disabled = false; msg.textContent = e.message; msg.className = 'iptv-form-msg err'; });
+    }
+    function onEnter(input, btn) { input.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.keyCode === 13) { btn.click(); } }); }
+    function draw(st, changing) {
+      var msg = h('div', { class: 'iptv-form-msg' }), kids = [h('h2', { text: 'Föräldralås' })], a, b, go;
+      if (!st.set || changing) {
+        a = st.set ? code('Nuvarande kod') : null; b = code(st.set ? 'Ny kod (4–8 siffror)' : 'Kod (4–8 siffror)');
+        go = h('button', { class: 'pill', text: st.set ? 'Byt kod' : 'Spara kod' });
+        go.onclick = function () {
+          if (!/^[0-9]{4,8}$/.test(b.value)) { msg.textContent = 'Koden ska vara fyra till åtta siffror.'; msg.className = 'iptv-form-msg err'; return; }
+          send('/api/lock/pin', { old: a ? a.value : '', 'new': b.value }, msg, go);
+        };
+        onEnter(b, go);
+        kids.push(h('p', { class: 'dim', text: st.set ? 'Efter bytet är alla enheter låsta igen.'
+          : 'Kanaler och filmer som listorna märker som vuxeninnehåll visas inte, och går inte att spela, på någon enhet. Välj en kod för att kunna låsa upp dem på en enhet i taget.' }));
+        if (a) { kids.push(h('label', {}, ['Nuvarande kod', a])); }
+        kids.push(h('label', {}, [st.set ? 'Ny kod' : 'Kod', b]));
+        kids.push(h('div', { class: 'btns' }, [go, st.set ? h('button', { class: 'iptv-btn', text: 'Avbryt', onclick: function () { draw(st, false); } }) : null]));
+      } else if (st.open) {
+        go = h('button', { class: 'pill', text: 'Lås nu' });
+        go.onclick = function () { send('/api/lock/close', {}, msg, go); };
+        kids.push(h('p', { class: 'dim', text: 'Upplåst på den här enheten. Den låses av sig själv efter fyra timmar.' }));
+        kids.push(h('div', { class: 'btns' }, [go, h('button', { class: 'iptv-btn', text: 'Byt kod', onclick: function () { draw(st, true); } })]));
+        var ages = h('div', { class: 'prefs-kinds lock-ages' });
+        [[0, 'Ingen'], [7, '7 år'], [11, '11 år'], [15, '15 år']].forEach(function (x) {
+          ages.appendChild(h('button', { class: 'prefs-kind' + (st.age === x[0] ? ' on' : ''), 'aria-pressed': st.age === x[0] ? 'true' : 'false', text: x[1], onclick: function () {
+            api('/api/lock/age', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ age: x[0] }) })
+              .then(function (now) { draw(now, false); })
+              .catch(function (e) { msg.textContent = e.message; msg.className = 'iptv-form-msg err'; });
+          } }));
+        });
+        kids.push(h('h3', { text: 'Åldersgräns på låsta enheter' }));
+        kids.push(h('p', { class: 'dim', text: 'Filmer och serier från listorna med högre åldersgräns visas inte och kan inte spelas på en låst enhet. Åldersgränserna hämtas från TMDB efter hand; en titel utan känd gräns visas. SVT Play berörs inte.' }));
+        kids.push(ages);
+      } else {
+        a = code('Kod');
+        go = h('button', { class: 'pill', text: 'Lås upp' });
+        go.onclick = function () { send('/api/lock/open', { pin: a.value }, msg, go); };
+        onEnter(a, go);
+        kids.push(h('p', { class: 'dim', text: 'Vuxeninnehåll är dolt' + (st.age ? ', och filmer och serier från listorna med högre åldersgräns än ' + st.age + ' år' : '') + '. Ange koden för att visa det på den här enheten i fyra timmar.' }));
+        kids.push(h('label', {}, ['Kod', a]));
+        kids.push(h('div', { class: 'btns' }, [go, h('button', { class: 'iptv-btn', text: 'Byt kod', onclick: function () { draw(st, true); } })]));
+      }
+      kids.push(msg);
+      box.innerHTML = '';
+      kids.forEach(function (k) { if (k) { box.appendChild(k); } });
+    }
+    api('/api/lock').then(function (st) { draw(st, false); }).catch(function () { box.remove(); });
+  }
+  /* The TV: one letter at a time, asked for when it is chosen. The two whole lists are 1.7 MB, which it takes
+     half a minute to read; a letter is at most 30 KB. Rows are [title, link, 1 for IPTV, 1 for a series]. */
+  function aoTvPage(root) {
+    root.className = 'page-pad';
+    root.appendChild(h('h1', { class: 'page-title', text: 'Alla program A–Ö' }));
+    var lead = h('p', { class: 'page-lead', text: 'Allt på SVT Play.' });
+    root.appendChild(lead);
+    return api('/api/browse/ao').then(function (letters) {
+      var iptv = letters.some(function (g) { return g.n[2] + g.n[3] > 0; });
+      if (iptv) { lead.textContent = 'Allt på SVT Play, och filmerna och serierna i de kategorier du valt ur din IPTV-lista.'; }
+      var filter = store('aoFilter') || 'all', from_ = iptv ? store('aoSource') || 'all' : 'all', letter = 0, asked = 0;
+      var bar = h('div', { class: 'letters' }), body = h('div');
+      function count(g) {  // how many of a letter's titles the two choices leave
+        var n = 0;
+        [0, 1, 2, 3].forEach(function (k) {
+          if ((from_ === 'all' || (from_ === 'iptv') === (k > 1)) && (filter === 'all' || (filter === 'series') === (k % 2 === 0))) { n += g.n[k]; }
+        });
+        return n;
+      }
+      letters.forEach(function (g, i) { bar.appendChild(h('a', { href: 'javascript:void 0', text: g.letter, onclick: function () { letter = i; fill(); } })); });
+      function segs(choices, cur, set) {
+        var seg = h('div', { class: 'seg' });
+        choices.forEach(function (f) {
+          seg.appendChild(h('button', { class: f[0] === cur ? 'on' : '', text: f[1], onclick: function () {
+            [].forEach.call(seg.children, function (b) { b.classList.remove('on'); });
+            this.classList.add('on'); set(f[0]); fill();
+          } }));
+        });
+        bar.appendChild(seg);
+      }
+      segs([['all', 'Alla'], ['series', 'Serier'], ['single', 'Filmer & enstaka']], filter, function (v) { filter = v; store('aoFilter', v); });
+      if (iptv) { segs([['all', 'Allt'], ['svt', 'SVT Play'], ['iptv', 'IPTV']], from_, function (v) { from_ = v; store('aoSource', v); }); }
+      function fill() {
+        var has = letters.map(function (g) { return count(g) > 0; });
+        if (!has[letter]) { letter = Math.max(0, has.indexOf(true)); }
+        [].forEach.call(bar.querySelectorAll('a'), function (a, k) { a.classList.toggle('on', k === letter); a.classList.toggle('none', !has[k]); });
+        var g = letters[letter], mine = ++asked;
+        if (!g) { body.innerHTML = ''; return; }
+        api('/api/browse/ao?letter=' + encodeURIComponent(g.letter)).then(function (d) {
+          if (mine !== asked) { return; }
+          var list = h('div', { class: 'ao-list' });
+          d.items.forEach(function (t) {
+            if ((from_ !== 'all' && (from_ === 'iptv') !== !!t[2]) || (filter !== 'all' && (filter === 'series') !== !!t[3])) { return; }
+            list.appendChild(h('a', { href: t[1] }, [t[0], t[2] && from_ !== 'iptv' ? h('span', { class: 'ao-src', text: 'IPTV' }) : null]));
+          });
+          body.innerHTML = '';
+          body.appendChild(h('section', { class: 'ao-group' }, [h('h2', { text: g.letter }), list]));
+        }).catch(function () {});
+      }
+      root.appendChild(bar); root.appendChild(body);
+      fill();
+    });
+  }
   function aoPage(root) {
+    if (IS_TV) { return aoTvPage(root); }
     root.className = 'page-pad';
     root.appendChild(h('h1', { class: 'page-title', text: 'Alla program A–Ö' }));
     var lead = h('p', { class: 'page-lead', text: 'Allt på SVT Play.' });
     root.appendChild(lead);
     var vod = api('/api/iptv/vod/ao').catch(function () { return []; });
     return Promise.all([api('/api/browse/programs'), vod]).then(function (res) {
-      var groups = res[0], extra = res[1] || [];
+      var groups = res[0].map(function (g) { return { letter: g.letter, items: g.items.slice() }; }), extra = res[1] || [];  // copies: the answer is kept, and IPTV's titles were added to it once more at every opening
       groups.forEach(function (g) { g.items.forEach(function (t) { t.src = t.src || 'svt'; }); });
       if (extra.length) {  // the chosen IPTV categories' films and series that SVT doesn't have, under their letters
         lead.textContent = 'Allt på SVT Play, och filmerna och serierna i de kategorier du valt ur din IPTV-lista. Det som finns på båda ställena visas från SVT Play.';
@@ -1888,7 +2961,7 @@
         });
         var order = 'ABCDEFGHIJKLMNOPQRSTUVWXYZÅÄÖ#';
         groups = Object.keys(at).sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); }).map(function (l) {
-          at[l].items.sort(function (a, b) { return a.title.localeCompare(b.title, 'sv'); });
+          at[l].items.sort(function (a, b) { return bySv(a.title, b.title); });
           return at[l];
         });
       }
@@ -1897,6 +2970,7 @@
       var pics = !IS_TV && groups.some(function (g) { return g.items.some(function (t) { return t.img; }); });
       groups.forEach(function (g, i) {
         bar.appendChild(h('a', { href: 'javascript:void 0', text: g.letter, onclick: function () {
+          if (IS_TV) { letter = i; fill(); return; }  // the TV: one letter at a time (thousands of links at once is too much for it)
           if (pics) { from(i); window.scrollTo(0, 0); return; }
           var t = $('ao-' + i); if (t) { t.scrollIntoView({ behavior: 'smooth' }); }
         } }));
@@ -1931,10 +3005,17 @@
         return (from_ === 'all' || t.src === from_) &&
           (filter === 'all' || (filter === 'series' ? /Series|Show/.test(t.type || '') : !/Series|Show/.test(t.type || '')));
       }
+      var letter = 0;
       function fill() {
         if (pics) { from(0); return; }
         body.innerHTML = '';
+        if (IS_TV) {
+          var has = groups.map(function (g) { return g.items.some(keep); });
+          if (!has[letter]) { letter = Math.max(0, has.indexOf(true)); }
+          [].forEach.call(bar.querySelectorAll('a'), function (a, k) { a.classList.toggle('on', k === letter); a.classList.toggle('none', !has[k]); });
+        }
         groups.forEach(function (g, i) {
+          if (IS_TV && i !== letter) { return; }
           var items = g.items.filter(keep);
           if (!items.length) { return; }
           var list = h('div', { class: 'ao-list' });
@@ -1958,6 +3039,15 @@
     var items = continueItems();
     if (!items.length) { root.appendChild(h('p', { class: 'empty', text: 'Här hamnar det du börjat titta på.' })); }
     else { root.appendChild(grid(items, false)); }
+    var on = shares();
+    root.appendChild(h('p', { class: 'share-note' }, [
+      on ? 'Fortsätt titta delas med dina andra enheter. ' : 'Fortsätt titta sparas bara på den här enheten. ',
+      h('button', { class: 'btn btn-ghost btn-small', text: on ? 'Dela inte härifrån' : 'Dela med mina enheter', onclick: function () {
+        store('share', !on);
+        if (on) { SYNC.dirty = {}; } else { store('progSince', 0); SYNC.pulled = 0; }
+        root._onShow();
+      } })]));
+    pullProgress(function () { if (curKey === '/min-lista' && !P.open) { root._onShow(); } });
     root._onShow = function () { root.innerHTML = ''; continuePage(root); };
     return Promise.resolve();
   }
@@ -1975,12 +3065,14 @@
     if ((m = /^\/tema\/([a-z0-9-]+)$/.exec(hsh))) { return { key: hsh, page: themePage, arg: m[1], nav: 'categories' }; }
     if ((m = /^\/sok\/?(.*)$/.exec(hsh))) { return { key: hsh, page: searchPage, arg: m[1], nav: '' }; }
     if (hsh === '/direkt') { return { key: hsh, page: livePage, nav: 'live' }; }
+    if ((m = /^\/sport(?:\/([a-z-]+))?$/.exec(hsh))) { return { key: hsh, page: sportPage, arg: m[1] || '', nav: 'sport' }; }
     if (hsh === '/kanaler') { return { key: hsh, page: iptvPage, nav: 'iptv' }; }
     if (hsh === '/kanaler/listor') { return { key: hsh, page: function (root) { return iptvSetup(root, false); }, nav: 'iptv' }; }
     if (hsh === '/kanaler/urval') { return { key: hsh, page: iptvPrefsPage, nav: 'iptv' }; }
     if ((m = /^\/iptv\/film\/(vod-[0-9a-f]+-m\d+)$/.exec(hsh))) { return { key: hsh, page: filmPage, arg: m[1], nav: '' }; }
     if ((m = /^\/iptv\/serie\/(ser-[0-9a-f]+-\d+)$/.exec(hsh))) { return { key: hsh, page: seriesPage, arg: m[1], nav: '' }; }
     if ((m = /^\/iptv\/kategori\/(.+)$/.exec(hsh))) { return { key: hsh, page: vodCatPage, arg: m[1], nav: '' }; }
+    if ((m = /^\/youtube\/([A-Za-z0-9_-]{11})$/.exec(hsh))) { return { key: hsh, page: ytPage, arg: m[1], nav: '' }; }
     if (hsh === '/personer') { return { key: hsh, page: peoplePage, nav: 'categories' }; }
     if ((m = /^\/person\/([pc][^\/]+)$/.exec(hsh))) { return { key: hsh, page: personPage, arg: m[1], nav: 'categories' }; }
     if (hsh === '/a-o') { return { key: hsh, page: aoPage, nav: 'ao' }; }
@@ -2001,7 +3093,7 @@
   }
   function showPage(r) {
     var view = $('view'), old = curKey && cache[curKey];
-    if (old) { old.scrollY = window.scrollY; }
+    if (old) { old.scrollY = pageY(); cull(false); }  // (left tidy: what was far stays out of the layout when it is shown again)
     var c = cache[r.key];
     if (c && Date.now() - c.at > 10 * 60 * 1000) { c = null; }
     view.innerHTML = '';
@@ -2013,7 +3105,8 @@
         root.innerHTML = ''; root.appendChild(errorBox(net ? '' : e && e.message, net)); delete cache[r.key];
         if (window.console) { console.error(e); }
       };
-      try { r.page(root, r.arg).catch(failed); } catch (e) { failed(e); }
+      var tp = Date.now();
+      try { r.page(root, r.arg).then(function () { spent('page ready', tp); }).catch(failed); } catch (e) { failed(e); }
       document.title = 'sven play';
     } else if (c.node._onShow) { c.node._onShow(); }
     view.appendChild(c.node);
@@ -2023,13 +3116,15 @@
     var back = history.state && history.state.page === r.key;
     try { history.replaceState({ page: r.key }, ''); } catch (e) {}
     window.scrollTo(0, back ? c.scrollY || 0 : 0);
+    cull(false);
+    if (window.TVPAGE) { sideStay(); }  // (shown again where the page already was: no move tells it)
     [].forEach.call(document.querySelectorAll('#nav a'), function (a) { a.classList.toggle('on', a.getAttribute('data-nav') === r.nav); });
     var keys = Object.keys(cache);
-    if (keys.length > 8) { delete cache[keys[0] === curKey ? keys[1] : keys[0]]; }
+    if (keys.length > (IS_TV ? 4 : 8)) { delete cache[keys[0] === curKey ? keys[1] : keys[0]]; }  // (pages kept for Back; the TV has room for fewer)
     topBar();
   }
   // Pages that open with a big picture keep a see-through bar until you scroll.
-  function topBar() { $('top').classList.toggle('solid', window.scrollY > 40 || !/^\/($|titel\/)/.test(curKey || '/')); }
+  function topBar() { $('top').classList.toggle('solid', pageY() > 40 || !/^\/($|titel\/)/.test(curKey || '/')); }
   window.addEventListener('scroll', topBar, { passive: true });
   window.addEventListener('hashchange', function () { route(false); });
   try { history.scrollRestoration = 'manual'; } catch (e) {}  // showPage puts each page back where it was
@@ -2042,8 +3137,10 @@
     if (Date.now() - lastLook < 60000) { return; }
     lastLook = Date.now();
     // index.html changes with every update (its ?v= numbers), and the server fingerprints it (ETag).
-    fetch('/', { method: 'HEAD', cache: 'no-store' }).then(function (r) {
-      var v = r.ok && (r.headers.get('etag') || r.headers.get('last-modified'));
+    // (the TV's page is made of more files, remote.js and tv.css among them: the server fingerprints them all)
+    var ask = IS_TV ? fetch('/api/lg/version', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) { return j && j.v; })
+                    : fetch('/', { method: 'HEAD', cache: 'no-store' }).then(function (r) { return r.ok && (r.headers.get('etag') || r.headers.get('last-modified')); });
+    ask.then(function (v) {
       if (!v) { return; }
       if (appVersion === null) { appVersion = v; return; }
       if (v !== appVersion) { reloadWaiting = true; reloadIfIdle(); }
@@ -2065,14 +3162,32 @@
   document.addEventListener('visibilitychange', function () { if (!document.hidden) { lookForUpdate(); } });
   window.addEventListener('hashchange', function () { reloadIfIdle(); lookForUpdate(); });
 
-  var searchTimer;
+  /* Searching while typing: one round of questions at a time. A letter typed while the round before is still
+     out waits for it, and then the newest word is asked (not each letter in between). Asked for every letter at
+     once, a word typed fast made thirty questions that queued up, and its hits came seconds late. */
+  var searchTimer, searchOut = 0, searchLate = false;
+  function searchRound(p) {
+    var id = searchOut = Date.now() + Math.random();
+    function done() {
+      if (searchOut !== id) { return; }
+      searchOut = 0;
+      if (searchLate) { searchLate = false; if (/^#\/sok/.test(location.hash)) { searchNow(); } }  // (not once a hit was opened: it would bring the search back)
+    }
+    p.then(done, done); setTimeout(done, 1500);
+  }
+  function searchNow() {
+    var q = $('searchInput').value.trim(), target = '#/sok/' + encodeURIComponent(q);
+    if (searchOut) { searchLate = true; return; }
+    if (/^#\/sok/.test(location.hash)) {
+      if (curKey === '/sok/' + q) { return; }
+      if (/^\/sok/.test(curKey || '')) { delete cache[curKey]; }  // (each word typed made a page kept for Back: they pushed out the page the search began on)
+      history.replaceState(null, '', target); route(false);
+    } else if (q) { location.hash = target; }
+  }
   $('searchInput').addEventListener('input', function () {
-    var q = this.value.trim();
+    lastTypeAt = Date.now();
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(function () {
-      var target = '#/sok/' + encodeURIComponent(q);
-      if (/^#\/sok/.test(location.hash)) { history.replaceState(null, '', target); route(false); } else if (q) { location.hash = target; }
-    }, 350);
+    searchTimer = setTimeout(searchNow, IS_TV ? 350 : 40);  // (everything a search first shows is found on the server in a few ms; an old TV draws slowly)
   });
   $('searchForm').addEventListener('submit', function (e) { e.preventDefault(); this.querySelector('input').blur(); });
 
@@ -2093,14 +3208,20 @@
 
   function openPlayer(id) {
     if (P.open && P.id === id) { return; }
-    if (P.open) { stopPlayback(); }
+    var t0 = Date.now();
+    if (P.open) { stopPlayback(); spent('stop', t0); t0 = Date.now(); }
     var meta = metaStash[id];
     if (!meta) { try { meta = JSON.parse(sessionStorage.getItem('sg.meta.' + id)) || {}; } catch (e) { meta = {}; } }
-    P.open = true; P.id = id; P.meta = meta; P.live = !!meta.live || /^(ch|iptv)-/.test(id); P.iptv = /^iptv-/.test(id);
+    P.t0 = Date.now(); if (IS_TV) { window.TV_START = {}; }
+    P.open = true; P.id = id; P.meta = meta; P.live = !!meta.live || /^(ch|iptv)-/.test(id); P.iptv = /^iptv-/.test(id); P.over = null;
+    if (IS_TV && noMp4 !== P.id) { window.TV_MP4 = ''; }
+    if (!P.live && !meta.next && meta.showPath) {  // the episode after this one: "Nästa avsnitt", and "Fortsätt titta" afterwards
+      nextOf(id, meta.showPath).then(function (n) { if (n && P.id === id && P.meta === meta && !meta.next) { meta.next = n; } });
+    }
     P.tracks = []; P.cur = -1; P.subsLast = ''; P.shift = 0;
     playerEl.classList.remove('hidden'); playerEl.setAttribute('aria-hidden', 'false');
     playerEl.classList.remove('playing');
-    document.body.style.overflow = 'hidden';
+    if (!IS_TV) { document.body.style.overflow = 'hidden'; }  // (the TV: never a box of its own, see tv.css)
     $('pShow').textContent = meta.show || meta.title || '';
     $('pEp').textContent = meta.show && meta.title !== meta.show ? meta.title || '' : (meta.sub || '');
     $('pLive').classList.toggle('hidden', !P.live);
@@ -2111,9 +3232,10 @@
     wait('Startar…');
     wake();
     $('pChPrev').classList.toggle('hidden', !P.iptv); $('pChNext').classList.toggle('hidden', !P.iptv);
-    $('pAlt').classList.add('hidden'); $('pCopiesBox').classList.add('hidden'); P.copies = []; P.family = null; P.drm = false;
+    $('pAlt').classList.add('hidden'); $('pCopiesBox').classList.add('hidden'); P.copies = []; P.family = null; P.drm = false; P.vodAgain = false;
+    laid(playerEl, t0);
     if (P.iptv) { return openChannel(id, meta); }
-    if (/^vod-/.test(id)) { return openVod(id, meta); }
+    if (/^vod-/.test(id)) { var sure = !!meta.sure; meta.sure = false; return openVod(id, meta, sure); }
     api(VIDEO_API + id).then(function (j) {
       if (P.id !== id) { return; }
       if (P.live && !meta.title) {  // opened from the address bar: SVT's own titles here are "Kanaler" / "ch-svt1"
@@ -2126,13 +3248,20 @@
          the key on SVT's own key server (license.cdn.svt.se), which serves it to any web player, as on svtplay.se.
          hls.js fetches it from there; nothing is bypassed. If SVT refuses, the message says so. */
       P.drm = !!(j.rights && j.rights.drmCopyProtection);
-      var refs = j.videoReferences || [], pref = P.live ? ['hls-cmaf-live', 'hls', 'hls-cmaf-avc'] : ['hls-cmaf-avc', 'hls', 'hls-ts-avc', 'hls-cmaf-full'];
+      var refs = j.videoReferences || [], pref = P.live ? ['hls-cmaf-live', 'hls', 'hls-cmaf-avc'] : VOD_FORMATS;
       var ref = null;
       pref.forEach(function (f) { if (!ref) { ref = refs.filter(function (r) { return r.format === f; })[0]; } });
       if (!ref) { ref = refs.filter(function (r) { return /hls/.test(r.format); })[0]; }
+      if (!ref && meta.alt && meta.alt.id) {  // not out yet on SVT Play, or gone: the same film from a list, in its place
+        var alt = meta.alt;
+        metaStash[alt.id] = alt.meta;
+        try { sessionStorage.setItem('sg.meta.' + alt.id, JSON.stringify(alt.meta)); } catch (e) {}
+        location.replace('#/spela/' + alt.id);
+        return;
+      }
       if (!ref) { return message('SVT har ingen ström som går att spela här.'); }
       startStream(ref.url || ref.resolve, j);
-    }).catch(function (e) { message('Kunde inte hämta videon från SVT (' + e.message + ').'); });
+    }).catch(function (e) { if (P.id === id && P.open) { message('Kunde inte hämta videon från SVT (' + e.message + ').'); } });
   }
 
   function openChannel(id, meta) {  // an IPTV channel: the stream comes through this PC
@@ -2144,17 +3273,33 @@
     }
     P.family = meta.family || id; P.copies = [];
     meta.tried = (meta.tried || []).concat([id]);
-    api('/api/iptv/channel/' + id).then(function (c) {
+    /* (play=1: the server begins asking the list for the channel now, while this builds the player) */
+    api('/api/iptv/channel/' + id + '?play=1').then(function (c) {
       if (P.id !== id) { return; }
       titles(c);
       P.family = meta.family = c.family || id;
       P.copies = (c.copies || []).filter(function (x) { return !x.drm || x.id === id; });
       drawCopies();
+      if (c.instead && !meta.chosen && meta.tried.indexOf(c.instead) < 0) {  // this copy's list isn't answering, and another list has the channel
+        var other = P.copies.filter(function (x) { return x.id === c.instead; })[0];
+        if (other) {
+          meta.detour = true;
+          switchCopy(other, true, (c.same ? 'Spelas redan på en annan skärm – visar ' : c.taken ? 'Listan används på en annan skärm – visar ' : 'Spellistan svarar inte – visar ') + other.label);
+          return;
+        }
+      }
       if (c.drm) { if (!nextCopy(true)) { message('Kanalen är kopieringsskyddad och kan inte spelas här.'); } return; }
-      startStream(c.stream, { subtitleReferences: [] });
-      watchStream(id);
+      if (c.busy && !meta.sure) {
+        askBusy(c.busy, function () {
+          meta.sure = true; wait('Startar…');
+          fetchIn('/api/iptv/take/' + encodeURIComponent(id), { method: 'POST' }, 4000).catch(function () {}).then(function () {  // this screen's turn on the list
+            if (P.id === id && P.open) { startStream(forTv(c.stream), { subtitleReferences: [] }); watchStream(id); }
+          });
+        });
+      }
+      else { startStream(forTv(c.stream), { subtitleReferences: [] }); watchStream(id); }
       P.timers.push(setInterval(function () {  // what is watched decides what the start page suggests
-        if (P.id === id && !document.hidden && !video.paused && video.readyState >= 3) { fetch('/api/iptv/watched/' + encodeURIComponent(id), { method: 'POST' }).catch(function () {}); }
+        if (P.id === id && !document.hidden && !video.paused && ready(3)) { fetch('/api/iptv/watched/' + encodeURIComponent(id), { method: 'POST' }).catch(function () {}); }
       }, 60000));
       P.timers.push(setInterval(function () { api('/api/iptv/channel/' + id).then(function (x) { if (P.id === id) { titles(x); } }).catch(function () {}); }, 60000));
     }).catch(function (e) {
@@ -2190,13 +3335,33 @@
     }
     return false;
   }
-  function switchCopy(n, auto) {
+  function switchCopy(n, auto, why) {
     var m = {}, k;
     for (k in P.meta) { if (Object.prototype.hasOwnProperty.call(P.meta, k)) { m[k] = P.meta[k]; } }
     m.family = P.family; m.tried = auto ? (P.meta.tried || []) : [];
+    m.chosen = !auto;                 // picked by hand: played even if its list is said to be down
+    if (!auto) { m.detour = false; }  // (a detour round a list that is down isn't remembered as the copy to start with)
     metaStash[n.id] = m;
-    toast(auto ? 'Strömmen fungerar inte – provar ' + n.label : 'Ström: ' + n.label, 2500);
+    toast(why || (auto ? 'Strömmen fungerar inte – provar ' + n.label : 'Ström: ' + n.label), 2500);
     location.replace('#/spela/' + n.id);
+  }
+  /* The TV unpacks MPEG-TS in script, far slower than the stream plays (24 s for each 12 s piece of a 1080p
+     channel: the picture stopped again and again). So it asks this PC for the pieces as MP4, which it passes
+     straight to its decoder (app/iptv.py, "MP4 pieces"). */
+  /* Given up for the one title that gave no picture as MP4, not for all of them: a copy the list refused (it gave
+     nothing at all) left every film after it as MPEG-TS, which the TV unpacked slower than it played. */
+  var noMp4 = null;
+  function forTv(url) {
+    if (!IS_TV || noMp4 === P.id || !/^\/iptv\//.test(url || '')) { return url; }
+    window.TV_MP4 = 'mp4';  // (goes into the TV's report)
+    return url + (url.indexOf('?') < 0 ? '?' : '&') + 'mp4=1';
+  }
+  function dropMp4(why) {  // MP4 pieces that gave no picture at all: this title as it is
+    if (!IS_TV || noMp4 === P.id || !/[?&]mp4=1/.test(P.url || '') || (video.videoWidth > 0 && video.currentTime > 0)) { return false; }
+    noMp4 = P.id; window.TV_MP4 = 'no mp4: ' + String(why || '').slice(0, 40);  // (goes into the TV's report)
+    P.url = P.url.replace(/[?&]mp4=1/, '');
+    P.fails = 0; reconnect(why);
+    return true;
   }
   function watchStream(id) {  // a stream that stands still for 20 s (not paused, not waiting for English) is given up
     var last = video.currentTime, moved = 0, still = 0, tick = Date.now();
@@ -2204,7 +3369,7 @@
       if (P.id !== id) { video.removeEventListener('timeupdate', onTime); return; }
       if (video.currentTime === last) { return; }
       last = video.currentTime; still = 0;
-      if (++moved === 40 && P.family && !P.meta.match) {  // about 10 s of picture: this copy works, so start with it next time (a match's other channels show something else tomorrow)
+      if (++moved === 40 && P.family && !P.meta.match && !P.meta.detour) {  // about 10 s of picture: this copy works, so start with it next time (a match's other channels show something else tomorrow)
         var p = iptvPicks(); if (P.family === id) { delete p[id]; } else { p[P.family] = id; } store('iptvPick', p);
       }
     }
@@ -2214,23 +3379,87 @@
       if (P.id !== id) { return; }
       // Only time that was watched counts: not while hidden, paused, waiting for the English, or when the
       // browser held back this timer (a background page).
-      if (document.hidden || gap > 4000 || (P.en && P.en.held) || (video.paused && video.readyState >= 3)) { still = 0; return; }
-      if (video.currentTime === last) { still += gap; } else { last = video.currentTime; still = 0; }
-      if (still > 20000) { still = 0; nextCopy(true); }
+      // (The TV is never a background page: a late timer there is a busy TV, and the picture standing still counts.)
+      if (document.hidden || (gap > 4000 && !IS_TV) || (P.en && P.en.held) || (video.paused && ready(3))) { still = 0; return; }
+      if (video.currentTime === last) { still += Math.min(gap, 2000); } else { last = video.currentTime; still = 0; }
+      if (still > 20000) { still = 0; if (!dropMp4('stod still')) { takenAsk(function (away) { if (away) { reconnectNow('servern svarar inte'); } else { nextCopy(true); } }); } }
     }, 1000));
   }
   $('pAlt').onclick = function (e) { e.stopPropagation(); nextCopy(false); };
-  function openVod(id, meta) {  // a film or an episode from an IPTV list: made playable on this PC
-    api('/api/iptv/vod/' + id + '?at=' + Math.max(0, resumeAt())).then(function (v) {  // the server begins the pieces from there at once
+  /* Its list has one connection, and another screen is playing from it (`what`): playing here ends that there. */
+  /* A list has one connection. When another screen took it ("Spela här" there), the server answers this one's
+     pieces with 409. Trying again would only cut the other screen off, and then that one this one, on and on:
+     so the player asks who has the list, and if it is another screen it begins anew: with the other list's copy
+     when there is one, or with the question "Listan används på en annan skärm". */
+  var takenThen = {}, takenAsking = {}, takenAt = {};
+  function takenAsk(no) {
+    var id = P.id;
+    if (!/^(iptv|vod)-/.test(id || '')) { if (no) { no(); } return; }
+    if (no) { takenThen[id] = no; }
+    if (takenAsking[id]) { return; }
+    takenAsking[id] = true;
+    // (No answer at all: this PC's server is away, being started again. `then` is told, so a channel waits for it
+    // and goes on as it was, where before it moved to another copy of itself and remembered that one.)
+    fetchIn('/api/iptv/taken/' + encodeURIComponent(id), null, 4000).then(function (r) { return r.ok ? r.json() : {}; }).catch(function () { return { away: true }; }).then(function (t) {
+      var then = takenThen[id];
+      delete takenThen[id]; delete takenAsking[id];
+      if (P.id !== id || !P.open) { return; }
+      if (!t.taken) { if (then) { then(!!t.away); } return; }
+      var meta = P.meta || {}, again = Date.now() - (takenAt[id] || 0) < 30000;
+      takenAt[id] = Date.now();
+      function anew(sure) {  // (without telling the server "stopped": that word could come after the new start, and end it)
+        meta.sure = sure; meta.tried = [];
+        stopPlayback(true); P.open = false;
+        metaStash[id] = meta;
+        openPlayer(id);
+      }
+      if (!again) { anew(false); return; }
+      // Begun anew a moment ago and told the same again: the question, here and now, and not a third beginning.
+      if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
+      clearTimeout(P.retryTimer);
+      askBusy(t.by || 'något annat', function () {
+        wait('Startar…');
+        if (/^vod-/.test(id)) { anew(true); return; }  // (asked for with "force": the server gives it the list)
+        fetchIn('/api/iptv/take/' + encodeURIComponent(id), { method: 'POST' }, 4000).catch(function () {}).then(function () { if (P.id === id && P.open) { anew(true); } });
+      });
+    });
+  }
+  function askBusy(what, yes) {
+    message('Listan används på en annan skärm (' + escapeHtml(what) + '). Spelar du här avbryts det som spelas där.'
+      + '<div class="btns"><button class="btn btn-ghost" id="msgBack">Tillbaka</button><button class="btn btn-play" id="msgHere">Spela här</button></div>');
+    $('msgHere').onclick = function () { $('pMsg').classList.add('hidden'); yes(); };
+    $('msgBack').onclick = function () { history.back(); };
+    try { if (IS_TV) { tvFocus($('msgBack')); } else { $('msgBack').focus(); } } catch (e) {}
+  }
+  function openVod(id, meta, sure) {  // a film or an episode from an IPTV list: made playable on this PC
+    // ("Spela här" is asked once: asked again seconds later, it would take the list from whatever was started since.)
+    api('/api/iptv/vod/' + id + '?at=' + Math.max(0, resumeAt()) + (sure ? '&force=1' : ''), sure ? { once: true } : undefined).then(function (v) {  // the server begins the pieces from there at once
       if (P.id !== id) { return; }
+      if (v.busy) { askBusy(v.busy, function () { wait('Startar…'); openVod(id, meta, true); }); return; }
+      if (v.instead) {  // its list isn't answering: the same film or episode from the other list
+        carryProgress(id, v.instead); metaStash[v.instead] = meta;
+        try { sessionStorage.setItem('sg.meta.' + v.instead, JSON.stringify(meta || {})); } catch (e) {}
+        location.replace('#/spela/' + v.instead); return;
+      }
       if (!meta.show) { meta.show = v.show; meta.title = v.is_series ? v.title : v.show; meta.img = v.img; }
       if (v.is_series) { meta.sn = v.season; meta.en = v.episode; }
       $('pShow').textContent = meta.show || v.show; $('pEp').textContent = v.is_series ? v.title : (v.year || '');
-      startStream(v.stream, { subtitleReferences: [] });
-    }).catch(function (e) { message('Kunde inte öppna filmen (' + e.message + ').'); });
+      startStream(forTv(v.stream), { subtitleReferences: [] });
+    }).catch(function (e) { if (P.id === id && P.open) { message('Kunde inte öppna filmen (' + e.message + ').'); } });
+  }
+  /* A film that has given nothing at all: its list may refuse this copy ("403", the server notes it). Asked once
+     more, the server then names another copy of the film (api_play: "instead"), which is opened in its place. */
+  function vodAgain() {
+    if (!/^vod-/.test(P.id || '') || video.currentTime > 0 || P.vodAgain) { return false; }
+    P.vodAgain = true;
+    if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
+    wait('Provar en annan version…');
+    openVod(P.id, P.meta);
+    return true;
   }
   function zap(d) {  // the next or previous channel in the list it was opened from
-    var ids = []; try { ids = JSON.parse(sessionStorage.getItem('sg.iptvList')) || []; } catch (e) {}
+    var ids = zapIds || [];
+    if (!zapIds) { try { ids = zapIds = JSON.parse(sessionStorage.getItem('sg.iptvList')) || []; } catch (e) {} }
     var i = ids.indexOf(P.family || P.id);
     if (!P.iptv || ids.length < 2) { return; }
     var id = ids[((i < 0 ? 0 : i + d) % ids.length + ids.length) % ids.length];
@@ -2247,36 +3476,173 @@
     var p = progressOf(P.id);
     return !P.live && p && !p.done && !P.meta.fromStart && p.t > 20 ? Math.max(0, p.t - 3) : -1;
   }
+  // The TV fetches the video library (hls.js, 0.6 MB) when something is first played, not at every start.
+  var hlsWait = null;
+  function needHls() {
+    if (window.Hls || !window.LG_HLS) { return Promise.resolve(); }
+    if (!hlsWait) {
+      var load = function (src) {
+        return new Promise(function (ok) {
+          var s = document.createElement('script');
+          s.src = src; s.onload = s.onerror = function () { ok(); };
+          document.head.appendChild(s);
+        });
+      };
+      /* core-js first (what hls.js uses that the TV's browser lacks). It puts a JSON reader of its own in place of
+         the browser's, which read 11 KB in 251 ms on the TV where the browser's own takes 2 ms: the browser's is kept. */
+      var json = [JSON.parse, JSON.stringify];
+      hlsWait = (window.LG_CORE ? load(window.LG_CORE) : Promise.resolve()).then(function () {
+        JSON.parse = json[0]; JSON.stringify = json[1];
+        return load(window.LG_HLS);
+      });
+    }
+    return hlsWait;
+  }
+  /* ...or already while a page that plays has been still for a moment (a programme's page is read before Spela is
+     pressed): compiling it held the first picture back ~1.5 s on the simulated TV, and no key waits for it then. */
+  if (IS_TV && window.LG_HLS) {
+    var warmT = setInterval(function () {
+      if (window.Hls || hlsWait) { clearInterval(warmT); return; }
+      if (P.open || document.hidden || Date.now() - lastKeyAt < 1500) { return; }
+      if (/^#\/(titel|iptv\/film|iptv\/serie|direkt|kanaler$)/.test(location.hash)) { needHls(); }
+    }, 500);
+  }
+  /* The TV says how a start went (its report, static/lg/remote.js): ms from opening the player to the stream's
+     address being known, its list of pieces read, the first piece fetched, put in the buffer, and the picture moving. */
+  function startMark(name) {
+    if (!IS_TV || !P.t0) { return; }
+    var s = window.TV_START = window.TV_START || {};
+    if (s[name] == null) { s[name] = Date.now() - P.t0; }
+  }
+  video.addEventListener('timeupdate', function () { if (IS_TV && P.open && video.currentTime > 0) { startMark('pic'); } });
   function startStream(url, j) {
-    P.url = url; P.fails = 0; P.mediaRetry = 0; P.offline = false; P.at = 0;
-    attach(url, resumeAt());
-    setupTracks(j);
-    if (!P.iptv) { watchStill(P.id); }  // (a channel has its own watcher, which moves to another copy)
+    startMark('addr');
+    P.url = url; P.fails = 0; P.refused = false; P.mediaRetry = 0; P.offline = false; P.at = 0;
+    function go() {
+      attach(url, resumeAt());
+      setupTracks(j);
+      if (!P.iptv) { watchStill(P.id); }  // (a channel has its own watcher, which moves to another copy)
+    }
+    if (window.Hls || !window.LG_HLS) { go(); return; }
+    var id = P.id;
+    needHls().then(function () { if (P.open && P.id === id && P.url === url) { go(); } });
   }
   function attach(url, start) {
     if (window.Hls && window.Hls.isSupported()) {
-      var hls = P.hls = new window.Hls({ enableWorker: true, maxBufferLength: 40, startPosition: start, liveSyncDurationCount: P.live ? 5 : 3, progressive: !!P.iptv,
-                                          renderTextTracksNatively: true });
+      /* The TV: the library's worker is given the functions its old browser lacks (app/lgtv.py: hls_worker), so
+         unpacking the video leaves the page's own thread, where it stopped everything for seconds at a time and a
+         1080p channel never caught up. If the worker fails all the same, the library goes on without one, and that
+         is remembered until the files change. */
+      /* Only for the lists' streams: SVT Play's come as video and audio apart, in pieces made for playing (CMAF),
+         which the page passes on as they are in a few ms. A worker for each costs more than that: each compiles the
+         library (0.9 MB) on its own, and the TV did both at once, 8 s before the first picture. */
+      var wk = IS_TV ? window.LG_HLS_WORKER || '' : '', heavy = P.iptv || /^vod-/.test(P.id || '');
+      var useWk = !IS_TV || (heavy && !!wk && store('tvWorkerBad') !== wk);
+      var conf = { enableWorker: useWk, maxBufferLength: 40, startPosition: start, liveSyncDurationCount: P.live ? 5 : 3, progressive: !!P.iptv && !IS_TV,
+                   renderTextTracksNatively: true };
+      if (IS_TV && useWk) { conf.workerPath = wk; }
+      if (IS_TV) {
+        /* Parts of the library that nothing played here uses (adverts put in between, copy protection, reports to
+           a CDN, other servers to move to, dropped-frame counting, captions inside the picture data): each is set up
+           at every start, and the captions one builds tens of thousands of small objects at the first piece. */
+        conf.interstitialsController = conf.emeController = conf.cmcdController = conf.contentSteeringController = conf.fpsController = undefined;
+        conf.enableCEA708Captions = false; conf.enableIMSC1 = false; conf.enableEmsgMetadataCues = false; conf.enableID3MetadataCues = false; conf.enableDateRangeMetadataCues = false;
+        /* The TV has little memory, and closes the app ("restarting to free memory") when the video kept ahead
+           and behind grows: an IPTV channel is 0.7–1 MB a second, and the library's own limits (60 MB ahead, and
+           everything already seen kept) are made for computers. So: little ahead, and what was seen is let go. */
+        /* ("progressive" is off there too: it gains nothing without fetch streams, and with it the library copies
+           every piece with Uint8Array.slice, which the TV's browser doesn't have: core-js then copies 8 MB byte by
+           byte in script, 2–5 s a piece, and the original stays behind as waste in the worker, 8 MB every 12 s.
+           That is what filled the memory.) */
+        conf.backBufferLength = P.live ? 8 : 20;
+        conf.maxBufferLength = P.iptv || /^vod-/.test(P.id) ? 16 : 30;
+        conf.maxMaxBufferLength = conf.maxBufferLength + 8;
+        conf.maxBufferSize = (P.iptv || /^vod-/.test(P.id) ? 12 : 24) * 1000 * 1000;
+      }
+      if (IS_TV) { window.TV_HLS = useWk ? 'worker' : !heavy ? 'no worker (SVT)' : wk ? 'no worker: it failed before' : 'no worker'; }
+      var tn = Date.now();
+      var hls = P.hls = new window.Hls(conf);
+      spent('hls new', tn);
       hls.on(window.Hls.Events.ERROR, function (ev, d) {
+        if (IS_TV && d.event === 'demuxerWorker') {
+          store('tvWorkerBad', wk);
+          window.TV_HLS = 'worker failed: ' + String(d.error && d.error.message || d.error).slice(0, 140);
+        }
+        if (P.hls === hls && d.response && d.response.code === 409) {  // (see takenAsk)
+          takenAsk(d.fatal ? function () { reconnectNow(d.details); } : null); return;
+        }
+        /* A channel its list refuses outright, before anything of it has played (this PC passes the list's own
+           answer on as a 502): asking again and again changes nothing, and a TV sat a third of a minute on
+           "Återansluter…". Another copy of the channel is tried, once each, and then it is said as it is. */
+        if (P.hls === hls && P.iptv && d.response && d.response.code === 502 && /^(manifest|level)Load/.test(d.details || '') && !(video.currentTime > 0) && !P.refused) {
+          P.refused = true;
+          takenAsk(function (away) {
+            if (P.hls !== hls) { return; }
+            if (away) { P.refused = false; reconnectNow(d.details); return; }
+            if (nextCopy(true)) { return; }
+            try { hls.destroy(); } catch (e9) {}
+            P.hls = null;
+            message('Kanalen sänder inte just nu.<div class="btns"><button class="btn btn-play" id="msgRetry">Försök igen</button><button class="btn btn-ghost" id="msgBack">Tillbaka</button></div>');
+            $('msgRetry').onclick = function () { $('pMsg').classList.add('hidden'); P.fails = 0; P.refused = false; P.meta.tried = []; reconnect(); };
+            $('msgBack').onclick = function () { history.back(); };
+          });
+          return;
+        }
+        // A film whose copy its list won't give: the server says so at once (502), and another version is opened then,
+        // not after the player's own tries of the same piece.
+        if (P.hls === hls && d.type === 'networkError' && d.response && d.response.code === 502 && /^vod-/.test(P.id || '') && vodAgain()) { return; }
         if (!d.fatal || P.hls !== hls) { return; }
+        if (P.refused) { return; }
+        if (d.type === 'networkError' && d.response && d.response.code >= 500 && vodAgain()) { return; }  // (a copy its list won't give)
         if (P.drm && /key/i.test(d.details)) { return drmMessage(); }
         if (d.type === 'mediaError' && P.mediaRetry < 2) {  // the decoder choked: hls.js can usually carry on, once with the sound swapped
           if (++P.mediaRetry === 2) { hls.swapAudioCodec(); }
           hls.recoverMediaError(); return;
         }
         if (d.type === 'networkError' && !P.fails) { P.fails = 1; hls.startLoad(); return; }  // a blip: go on loading, keeping what's buffered
-        if (P.iptv && nextCopy(true)) { return; }  // a channel: another copy of it
-        reconnect(d.details);
+        // (a list that refuses the channel says nothing about MP4 pieces: they are kept for the next channel)
+        if (!(d.response && d.response.code >= 400) && dropMp4(d.details)) { return; }
+        takenAsk(function (away) {
+          if (P.hls !== hls) { return; }
+          if (!away && P.iptv && nextCopy(true)) { return; }  // a channel: another copy of it
+          reconnectNow(d.details);
+        });
       });
       hls.on(window.Hls.Events.FRAG_BUFFERED, function () { if (P.hls === hls && P.fails) { P.fails = 0; wait(''); } });
+      if (IS_TV) {
+        /* The TV: when the library works out how fast the connection is, it counts the time it spends unpacking
+           each piece as if it were download time. On the TV's processor that is most of a second for every piece,
+           so a fast connection looked like a slow one, and a film sank from 1080p to 540p and stayed there. Only
+           the download is counted here. What the last piece took goes into the TV's report (static/lg/remote.js):
+           quality level, kB, ms to download, to unpack and to put in the buffer, the speed believed in kbit/s. */
+        var unpack = 0;
+        window.TV_FRAG = null;
+        hls.on(window.Hls.Events.FRAG_PARSED, function (ev, d) {
+          var st = d && d.frag && d.frag.stats;
+          if (!st || d.frag.type !== 'main' || d.frag.sn === 'initSegment' || !st.loading.end) { return; }
+          unpack = Math.round(st.parsing.end - st.loading.end);
+          if (st.parsing.end > st.loading.end) { st.parsing.end = st.loading.end; }
+        });
+        hls.on(window.Hls.Events.LEVEL_LOADED, function () { startMark('list'); });
+        hls.on(window.Hls.Events.FRAG_LOADED, function (ev, d) { if (d && d.frag && d.frag.sn !== 'initSegment') { startMark('piece'); } });
+        hls.on(window.Hls.Events.FRAG_BUFFERED, function (ev, d) {
+          var st = d && d.stats;
+          if (!st || !d.frag || d.frag.type !== 'main' || d.frag.sn === 'initSegment') { return; }
+          startMark('fed');
+          window.TV_FRAG = [d.frag.level, Math.round(st.loaded / 1024), Math.round(st.loading.end - st.loading.start), unpack,
+                            Math.round(st.buffering.end - st.buffering.start), Math.round(hls.bandwidthEstimate / 1000)];
+        });
+      }
       hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
         hls.subtitleDisplay = false;
         if (P.live) { liveSwedishTracks(); }
         safePlay();
       });
       hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, function () { if (P.live) { liveSwedishTracks(); } });
+      tn = Date.now();
       hls.loadSource(url);
       hls.attachMedia(video);
+      spent('hls attach', tn);
     } else {  // Safari's own player (older iPhones)
       video.src = url;
       if (start > 0) { video.addEventListener('loadedmetadata', function once() { video.currentTime = start; video.removeEventListener('loadedmetadata', once); }); }
@@ -2286,7 +3652,8 @@
   /* The stream broke off: the Wi-Fi dropped, SVT's servers or this PC's (restarting) didn't answer. Start it
      again where it was, after 1, 2, 4, 8 then every 10 s, for about two minutes; offline, when the
      connection is back. Then say so, with a button to try again. */
-  function reconnect(why) {
+  function reconnect(why) { takenAsk(function () { reconnectNow(why); }); }
+  function reconnectNow(why) {
     var id = P.id;
     if (video.currentTime > 1 && (P.hls || video.getAttribute('src'))) { P.at = video.currentTime; }  // (0 once the stream is let go)
     var at = P.live ? -1 : P.at || resumeAt();
@@ -2319,8 +3686,9 @@
       var now = Date.now(), gap = now - tick; tick = now;
       if (P.id !== id) { return; }
       if (document.hidden || gap > 4000 || (P.en && P.en.held) || video.paused || P.retryTimer && P.fails || !$('pMsg').classList.contains('hidden')) { still = 0; last = video.currentTime; return; }
-      if (video.currentTime !== last) { last = video.currentTime; still = 0; return; }
-      if ((still += gap) > 30000) { still = 0; reconnect('stod still'); }
+      if (video.currentTime !== last) { last = video.currentTime; still = 0; if (!atEnd()) { P.over = null; } return; }
+      if (atEnd()) { if ((still += gap) > 3000) { still = 0; finished(); } return; }
+      if ((still += gap) > 30000) { still = 0; if (!vodAgain() && !dropMp4('stod still')) { reconnect('stod still'); } }
     }, 1000));
   }
   function safePlay() {
@@ -2346,25 +3714,69 @@
     $('pWaitText').textContent = text || '';
   }
 
-  function stopPlayback() {
-    saveNow();
+  /* later: the player is being closed. Taking the library apart cost the TV up to 0.56 s, all of it before the page
+     it goes back to was drawn: now the picture stops at once, the page is drawn, and the rest is done after. (Something
+     opened meanwhile is left alone: the library lets go of the video only while it still has its own source.) */
+  function stopPlayback(quiet, later) {
+    var ts = Date.now();  // (the TV takes 0.3 s over this when changing channel: which part, its report says)
+    saveNow(); spent('stop save', ts);
     // Tell the server at once, so the film's encoder or the channel's transcriber lets go of the IPTV
     // connection and the GPU for whatever is opened next (it would otherwise wait a minute or more).
-    if (P.id && navigator.sendBeacon) {
+    if (P.id && navigator.sendBeacon && !quiet) {
       if (/^vod-/.test(P.id)) { navigator.sendBeacon('/api/iptv/vod/' + encodeURIComponent(P.id) + '/stop'); }
       else if (P.live) { navigator.sendBeacon('/api/live/' + encodeURIComponent(P.id) + '/leave'); }
     }
     P.timers.forEach(clearInterval); P.timers = [];
     clearTimeout(P.nextTimer); P.nextTimer = null;
-    stopEnglish();
-    if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
-    video.pause(); video.removeAttribute('src'); try { video.load(); } catch (e2) {}
-    clearTimeout(P.retryTimer); P.retryTimer = null; P.fails = 0; P.mediaRetry = 0; P.offline = false; P.url = null;
+    ts = Date.now(); stopEnglish(); spent('stop english', ts);
+    ts = Date.now();
+    if (later) {
+      var old = P.hls; P.hls = null;
+      video.pause();
+      (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(function () {  // (after the page is drawn)
+        setTimeout(function () {
+          var tl = Date.now();
+          if (old) { try { old.destroy(); } catch (e) {} }
+          if (!P.open) { video.removeAttribute('src'); try { video.load(); } catch (e2) {} }
+          spent('stop after', tl);
+        }, 0);
+      });
+    } else {
+      if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
+      spent('stop hls', ts); ts = Date.now();
+      video.pause(); video.removeAttribute('src'); try { video.load(); } catch (e2) {}
+      spent('stop video', ts);
+    }
+    clearTimeout(P.retryTimer); P.retryTimer = null; P.fails = 0; P.refused = false; P.mediaRetry = 0; P.offline = false; P.url = null;
   }
   if (!(playerEl.requestFullscreen || playerEl.webkitRequestFullscreen)) { $('pFull').classList.add('hidden'); }
+  /* A phone's lock screen, a headset's buttons and a keyboard's media keys: what is playing, and play, pause,
+     10 s back and on, the next channel or episode. (Not on the TV: its browser has none of this.) */
+  var MS = !IS_TV && navigator.mediaSession && window.MediaMetadata ? navigator.mediaSession : null;
+  function msShow() {
+    if (!MS) { return; }
+    try {
+      if (!P.open) { MS.metadata = null; return; }
+      var img = P.meta && P.meta.img;
+      MS.metadata = new window.MediaMetadata({ title: $('pShow').textContent || 'sven play', artist: $('pEp').textContent || '', album: 'sven play',
+        artwork: img ? [{ src: new window.URL(img, location.href).href }] : [] });
+    } catch (e) {}
+  }
+  function msAct(name, fn) { try { MS.setActionHandler(name, fn); } catch (e) {} }  // (an action a browser doesn't know of throws)
+  if (MS) {
+    msAct('play', function () { if (P.open && video.paused) { togglePlay(); } });
+    msAct('pause', function () { if (P.open && !video.paused) { togglePlay(); } });
+    msAct('seekbackward', function () { if (P.open) { skip(-10); } });
+    msAct('seekforward', function () { if (P.open) { skip(10); } });
+    msAct('previoustrack', function () { if (P.open && P.iptv) { zap(-1); } });
+    msAct('nexttrack', function () { if (P.open && P.iptv) { zap(1); } else if (P.open && P.meta && P.meta.next) { goNext(); } });
+    if (window.MutationObserver) { new window.MutationObserver(msShow).observe($('pTitle'), { childList: true, subtree: true, characterData: true }); }
+  }
   function closePlayer() {
-    stopPlayback();
+    stopPlayback(false, true);
+    pushNow();  // (where it was left: to the other devices)
     P.open = false; P.id = null;
+    msShow();
     playerEl.classList.add('hidden'); playerEl.setAttribute('aria-hidden', 'true');
     $('pMenu').classList.add('hidden');
     document.body.style.overflow = '';
@@ -2414,11 +3826,50 @@
   function toggleFull() {
     if (fsEl()) { fsExit(); } else { fsEnter(playerEl); }
   }
+  /* The sound, where there is a pointer (a computer): a phone and a TV have buttons of their own for it. */
+  var volBtn = null, volBar = null;
+  function volShow() {
+    var off = video.muted || video.volume === 0;
+    volBtn.innerHTML = off ? ICON.muted : ICON.sound;
+    volBtn.title = off ? 'Ljud på (M)' : 'Ljud av (M)';
+    volBar.value = String(off ? 0 : video.volume);
+  }
+  function setVol(v) {
+    v = Math.max(0, Math.min(1, Math.round(v * 20) / 20));
+    video.volume = v; video.muted = v === 0;
+    if (v > 0) { store('vol', v); }  // (the loudness chosen last, for the next film too)
+    volShow(); wake();
+  }
+  function toggleMute() {
+    if (video.muted || video.volume === 0) { video.muted = false; if (video.volume === 0) { video.volume = store('vol') || 0.5; } }
+    else { video.muted = true; }
+    volShow(); wake();
+  }
+  if (CAN_HOVER) {
+    volBtn = h('button', { id: 'pMute', class: 'icon', onclick: toggleMute });
+    volBar = h('input', { id: 'pVol', type: 'range', min: '0', max: '1', step: '0.05', 'aria-label': 'Volym' });
+    volBar.oninput = function () { setVol(parseFloat(volBar.value)); };
+    volBar.onchange = function () { volBar.blur(); };  // (the arrow keys go on skipping 10 s, not moving this)
+    $('pBar').insertBefore(volBar, $('pTime')); $('pBar').insertBefore(volBtn, volBar);
+    var vol0 = store('vol');
+    if (typeof vol0 === 'number' && vol0 > 0 && vol0 <= 1) { video.volume = vol0; }
+    volShow();
+  }
   video.addEventListener('playing', function () { wait(P.en && P.en.held ? $('pWaitText').textContent : ''); playerEl.classList.add('playing'); setIcons(); wake(); });
   video.addEventListener('pause', function () { playerEl.classList.remove('playing'); setIcons(); wake(); });
   video.addEventListener('waiting', function () { if (!(P.en && P.en.held)) { wait('Laddar…'); } });
   video.addEventListener('canplay', function () { if (!(P.en && P.en.held) && $('pWaitText').textContent === 'Laddar…') { wait(''); } });
-  video.addEventListener('ended', function () { saveNow(); if (P.meta && P.meta.next) { countdownNext(); } });
+  video.addEventListener('ended', finished);
+  /* The programme is over. The TV's browser doesn't always say so (no 'ended', and it doesn't pause): there the
+     picture standing still at the end says it (watchStill), or the stream was started again and again for ever. */
+  function atEnd() { return !P.live && (video.ended || (isFinite(video.duration) && video.duration > 60 && video.currentTime > video.duration - 4)); }
+  function finished() {
+    if (P.over === P.id) { return; }
+    P.over = P.id;
+    saveNow();
+    if (P.meta && P.meta.next) { countdownNext(); }
+    else if (IS_TV) { wake(); try { video.pause(); } catch (e) {} }  // (stops there, with the buttons shown: Back leaves)
+  }
   function setIcons() {
     var d = video.paused ? ICON.playPath : ICON.pause;
     $('pPlayIcon').setAttribute('d', d); $('pBigIcon').setAttribute('d', ICON.playPath);
@@ -2510,14 +3961,18 @@
     else if (k === 'ArrowRight' || k === 'l') { e.preventDefault(); skip(10); }
     else if (k === 'f') { toggleFull(); }
     else if (k === 'c') { cycleTrack(); }
+    else if (k === 'm' && volBtn) { toggleMute(); }
+    else if (volBtn && (k === 'ArrowUp' || k === 'ArrowDown') && e.target !== volBar) { e.preventDefault(); setVol((video.muted ? 0 : video.volume) + (k === 'ArrowUp' ? 0.1 : -0.1)); }
     else if (k === 's' && P.iptv) { nextCopy(false); }
     else if (k === 'Escape' || k === 'Backspace' || k === 'GoBack' || k === 'BrowserBack') {
       if (!$('pMenu').classList.contains('hidden')) { $('pMenu').classList.add('hidden'); }
       else if (!fsEl()) { e.preventDefault(); leave(); }
     }
     else if (k === 'MediaPlayPause') { togglePlay(); }
-    else if (P.iptv && (k === 'PageUp' || k === 'ChannelUp' || k === 'MediaTrackPrevious')) { e.preventDefault(); zap(-1); }
-    else if (P.iptv && (k === 'PageDown' || k === 'ChannelDown' || k === 'MediaTrackNext')) { e.preventDefault(); zap(1); }
+    // (On the TV, channel up is the next channel in the list, the higher number, as the user asked: the remote
+    //  sends Page Up, key code 33, for it. On a computer Page Up is the channel above.)
+    else if (P.iptv && (k === 'PageUp' || k === 'ChannelUp' || k === 'MediaTrackPrevious')) { e.preventDefault(); zap(IS_TV && k === 'PageUp' ? 1 : -1); }
+    else if (P.iptv && (k === 'PageDown' || k === 'ChannelDown' || k === 'MediaTrackNext')) { e.preventDefault(); zap(IS_TV && k === 'PageDown' ? -1 : 1); }
     else { wake(); }
   });
 
@@ -2531,12 +3986,17 @@
         var sdh = /sdh|hörsel|allt tal/i.test((r.type || '') + ' ' + (r.label || ''));
         P.tracks.push({ key: 'sv', label: r.label || (sdh ? 'Svenska (allt tal)' : 'Svenska'), url: r.url, cues: null });
       });
+      // A film or episode from an IPTV list has no Swedish of its own: the subtitle sites are asked when it is wanted.
+      if (/^vod-/.test(P.id)) { P.tracks.push({ key: 'sv', label: 'Svenska', note: '', cues: [], site: true }); }
     }
+    // The language chosen last is the one wanted everywhere: Swedish where there is any, else English.
     var want = store('subs') || 'en', pick = 0;
+    P.svWant = false;
     if (want === 'off') { pick = -1; }
-    else { P.tracks.forEach(function (t, i) { if (t.key === want && pick === 0 && want !== 'en') { pick = i; } }); }
+    else { P.tracks.forEach(function (t, i) { if (t.key === want && pick === 0 && want !== 'en' && !t.site) { pick = i; } }); }
     selectTrack(pick, true);
     startEnglish();
+    if (want === 'sv' && pick === 0) { wantSwedish(); }
     P.timers.push(setInterval(renderSubs, 150));
   }
   function liveSwedishTracks() {  // the stream's own text: SVT's Swedish, or an IPTV channel's subtitles and captions
@@ -2556,13 +4016,26 @@
       if (P.cur >= 0) { selectTrack(P.cur, true); return; }
     }
     var want = store('subs');
-    if ((want === 'sv' || want === 'ch') && P.cur <= 0) { var k = P.tracks.findIndex(function (t) { return t.key === want; }); if (k > 0) { selectTrack(k, true); return; } }
+    if ((want === 'sv' || want === 'ch') && P.cur <= 0) {
+      var k = P.tracks.findIndex(function (t) { return t.key === want; });
+      // (Swedish wanted, on a channel with text of its own: its Swedish, if it has any)
+      if (k < 0 && want === 'sv') { k = P.tracks.findIndex(function (t) { return t.key === 'ch' && /^(sv|swe)|svensk/i.test(t.label); }); }
+      if (k > 0) { selectTrack(k, true); return; }
+    }
     menuTracks();
   }
   video.textTracks.addEventListener('addtrack', function (e) { if (P.iptv && e.track && e.track.kind === 'captions') { liveSwedishTracks(); } });
   function selectTrack(i, quiet) {
-    P.cur = i;
     var t = i >= 0 ? P.tracks[i] : null;
+    if (t && t.site && !t.ready) {  // not found yet: remembered and looked for, and English stays until it is there
+      if (!quiet) { store('subs', 'sv'); }
+      wantSwedish();
+      if (!quiet) { toast(t.state === 'nothing' ? 'Ingen svensk text hittades – engelska visas' : 'Svensk text söks – engelska visas så länge', 2500); }
+      if (P.cur !== 0) { selectTrack(0, true); } else { menuTracks(); }
+      return;
+    }
+    if (!quiet) { P.svWant = false; }
+    P.cur = i;
     if (!quiet) { store('subs', t ? t.key : 'off'); }
     if (P.hls) { try { P.hls.subtitleTrack = t && t.hlsIndex !== undefined ? t.hlsIndex : -1; P.hls.subtitleDisplay = false; } catch (e) {} }
     [].forEach.call(video.textTracks, function (tt) { if (tt.kind === 'captions') { tt.mode = t && t.tt === tt ? 'hidden' : 'disabled'; } });
@@ -2570,10 +4043,42 @@
       t.cues = [];
       fetch(t.url).then(function (r) { return r.text(); }).then(function (txt) { t.cues = parseVtt(txt); }).catch(function () {});
     }
-    if (P.en) { P.en.selected = !!(t && t.key === 'en'); }
+    if (P.en) { P.en.selected = !!(t && t.key === 'en'); P.en.svShown = !!(t && t.site); }
     P.subsLast = null;
     menuTracks();
   }
+  /* Swedish from the subtitle sites (an IPTV film or episode). The server takes a file only when its words fit the
+     English, so English is shown, and heard, until then; the file then follows what is heard like the English one. */
+  function wantSwedish() {
+    var en = P.en, t = P.tracks.filter(function (x) { return x.site; })[0];
+    if (!en || !t) { return; }
+    P.svWant = true;
+    if (en.svOn) { return; }
+    en.svOn = true;
+    var gen = en.gen, have = '';
+    function note(n) { if (n !== t.note) { t.note = n; if (!$('pMenu').classList.contains('hidden')) { menuTracks(); } } }
+    function poll() {
+      if (en.gen !== gen) { return; }
+      if (!en.jobId) { en.svTimer = setTimeout(poll, 500); return; }
+      api('/api/jobs/' + en.jobId + '/swedish?have=' + encodeURIComponent(have)).then(function (d) {
+        if (en.gen !== gen) { return; }
+        t.state = d.state;
+        if (d.cues) { t.cues = d.cues; have = d.version; t.ready = true; P.subsLast = null; }
+        en.svFinal = !!d.final;
+        note(d.state === 'ready' ? SUB_SITES[d.source] || '' : d.state === 'checking' ? 'jämförs med talet…' : d.state === 'nothing' ? 'hittades inte' : 'söks…');
+        if (t.ready && P.svWant) {
+          P.svWant = false;
+          var k = P.tracks.indexOf(t);
+          if (k >= 0 && P.cur === 0) { selectTrack(k, true); }
+        }
+        if (d.state === 'nothing') { en.svOn = false; if (P.svWant) { P.svWant = false; } return; }  // (asked again by choosing it)
+        if (!d.final) { en.svTimer = setTimeout(poll, d.state === 'ready' ? 10000 : 3000); }
+      }).catch(function () { if (en.gen === gen) { en.svTimer = setTimeout(poll, 5000); } });
+    }
+    note('söks…');
+    poll();
+  }
+  var SUB_SITES = { opensubtitles: 'OpenSubtitles', subdl: 'SubDL', subsource: 'SubSource' };
   function cycleTrack() {
     var n = P.tracks.length + 1, i = ((P.cur + 1 + 1) % n + n) % n - 1;
     selectTrack(i);
@@ -2598,6 +4103,8 @@
   }
   function renderSubs() {
     var t = P.cur >= 0 ? P.tracks[P.cur] : null, lines = [], now = video.currentTime, i, c, k;
+    // The browser never draws the stream's own text itself (an old TV did, under ours: Swedish with English over it).
+    for (k = 0; k < video.textTracks.length; k++) { if (video.textTracks[k].mode === 'showing') { video.textTracks[k].mode = 'hidden'; } }
     if (t && t.tt) {
       for (i = 0; t.tt.activeCues && i < t.tt.activeCues.length; i++) { lines.push(t.tt.activeCues[i].text.replace(/<[^>]+>/g, '')); }
     } else if (t && t.hlsIndex !== undefined) {
@@ -2611,7 +4118,7 @@
         if (tt.kind !== 'captions' && tt.mode !== 'disabled' && tt.activeCues) { for (i = 0; i < tt.activeCues.length; i++) { lines.push(tt.activeCues[i].text.replace(/<[^>]+>/g, '')); } }
       }
     } else if (t && t.cues) {
-      var shift = t.key === 'en' ? P.en && P.en.base || 0 : 0;
+      var shift = t.key === 'en' ? P.en && P.en.base || 0 : P.en && P.en.user || 0;  // (the remote's −0,5 / +0,5 s moves Swedish text too)
       for (i = 0; i < t.cues.length; i++) {
         c = t.cues[i];
         if (c.s + shift > now) { break; }
@@ -2654,20 +4161,38 @@
     P.en.user = Math.round(((P.en.user || 0) + d) * 10) / 10;
     P.en.base = P.en.user - (P.live ? P.en.clock || 0 : 0);
     $('pShift').textContent = (P.en.user > 0 ? '+' : '') + P.en.user.toFixed(1).replace('.', ',') + ' s';
+    store('subShift', P.en.user);
     P.subsLast = null;
   }
   $('pEarlier').onclick = function () { shiftEnglish(-0.5); };
   $('pLater').onclick = function () { shiftEnglish(0.5); };
 
   /* ---------------- English: OpenSubtitles / Whisper via this PC */
-  function stopEnglish() { if (P.en) { P.en.gen = -1; clearTimeout(P.en.timer); } P.en = null; }
+  if (IS_TV) {  // for the TV's reports: [held, readyState, seeking, s since the server last answered, position sent, clock known, s of English ahead]
+    window.TV_EN = function () {
+      var en = P.en, t = video.currentTime, k, i, ahead = -1;
+      if (!en) { return null; }
+      k = P.live ? (en.clock === null ? NaN : en.clock) : 0;
+      for (i = 0; i < (en.covered || []).length; i++) { if (en.covered[i][0] - k <= t + 1 && en.covered[i][1] - k > t) { ahead = Math.round(en.covered[i][1] - k - t); } }
+      return [en.held ? 1 : 0, video.readyState, video.seeking ? 1 : 0, en.polled ? Math.round((Date.now() - en.polled) / 1000) : -1, en.steered ? 1 : 0, en.clock === null ? 0 : 1, ahead];
+    };
+  }
+  /* The TV's video element says "seeking, nothing ready" (readyState 1) even while the picture plays. There a
+     position counts once the picture has a size and the time has left 0. */
+  function ready(n) { return video.readyState >= n || (IS_TV && video.videoWidth > 0 && video.currentTime > 0); }
+  function seekingNow() { return video.seeking && !IS_TV; }
+  function stopEnglish() { if (P.en) { P.en.gen = -1; clearTimeout(P.en.timer); clearTimeout(P.en.svTimer); } P.en = null; }
   function startEnglish() {
     stopEnglish();
     // The first seconds play without waiting for Whisper (live: the first 30 s): the picture comes first, the text catches up.
-    var en = P.en = { gen: Math.random(), t0: Date.now(), version: '', source: null, covered: [], complete: false, held: false, user: 0, base: 0, clock: null,
+    // (The shift last chosen on this device stays: a TV that shows its picture late shows every text early by as much.
+    //  The LG TV did: lines measured on the PC within 0.3 s of the speech came 1.5 s early there, so it starts at that.)
+    var kept = store('subShift');
+    kept = kept === null ? (IS_TV ? 1.5 : 0) : +kept || 0;
+    var en = P.en = { gen: Math.random(), t0: Date.now(), version: '', source: null, covered: [], complete: false, held: false, user: kept, base: P.live ? 0 : kept, clock: null,
                       graceTo: P.live ? 0 : Math.max(0, resumeAt()) + 8, graceUntil: P.live ? Date.now() + 30000 : 0,
                       selected: P.cur >= 0 && P.tracks[P.cur].key === 'en', job: null, status: 'pending' };
-    $('pShift').textContent = '0,0 s';
+    $('pShift').textContent = (kept > 0 ? '+' : '') + kept.toFixed(1).replace('.', ',') + ' s';
     var track = P.tracks[0], gen = en.gen;
     if (P.live) {
       en.path = '/api/live/' + P.id + '/cues';
@@ -2700,13 +4225,18 @@
       if (en.gen !== gen) { return; }
       var pos = video.currentTime;
       if (P.live) {
-        var c = video.readyState >= 2 ? liveClock() : null;
+        var c = ready(2) ? liveClock() : null;
         if (c !== null && (en.clock === null || Math.abs(c - en.clock) > 0.25)) { en.clock = c; en.base = en.user - c; P.subsLast = null; }
         pos = en.clock === null ? NaN : pos + en.clock;
       }
-      var steer = en.selected && video.readyState >= 2 && !video.seeking && isFinite(pos), lost = false;
+      // (Swedish from a site, still being placed by ear, or waited for: the server must hear along as for English)
+      // (While the picture is held to wait for the English, the position is sent whatever state the video is in:
+      //  the server follows a channel only while it is told where the viewer is, and without that the wait never ends.)
+      var steer = (en.selected || (en.svShown && !en.svFinal)) && isFinite(pos) && (en.held || (ready(2) && !seekingNow())), lost = false;
+      en.steered = steer;
       api(en.path + '?have=' + encodeURIComponent(en.version) + (steer ? '&pos=' + pos.toFixed(1) : '')).then(function (d) {
         if (en.gen !== gen) { return; }
+        en.polled = Date.now();
         en.source = d.source; en.status = d.status; en.covered = d.covered || []; en.complete = !!d.complete; en.error = d.error || null;
         if (P.live && d.real && d.real.programme && P.meta.show) { $('pEp').textContent = d.real.programme; }  // keeps up when the programme changes
         if (d.cues) { track.cues = d.cues; en.version = d.version; P.subsLast = null; }
@@ -2747,14 +4277,19 @@
     var en = P.en;
     if (!P.open || !en) { return; }
     function release() { en.held = false; wait(''); safePlay(); }
-    if (!en.selected || en.source !== 'whisper' || en.status === 'error' || en.error) { if (en.held) { release(); } return; }
+    // (Live: where the picture is on the broadcast's clock has to be known first. Without it nothing counts as covered and
+    //  the server isn't told where to listen: holding the picture then only stops it. The TV learns the clock late.)
+    if (!en.selected || en.source !== 'whisper' || en.status === 'error' || en.error || (P.live && en.clock === null)) { if (en.held) { release(); } return; }
     var t = video.currentTime, now = Date.now();
-    if (!video.paused && !covered(t, 1) && !(en.noHoldUntil > now) && !(t < en.graceTo) && !(now < en.graceUntil)) { en.held = true; en.heldAt = now; video.pause(); wait('Översätter till engelska…'); }
+    // (A live picture is held for its lines only while it starts. Stopped in the middle of a programme it is a
+    //  hiccup, and worse than a line that comes late or not at all.)
+    var may = !P.live || now - en.t0 < 30000;
+    if (may && !video.paused && !covered(t, 1) && !(en.noHoldUntil > now) && !(t < en.graceTo) && !(now < en.graceUntil)) { en.held = true; en.heldAt = now; video.pause(); wait('Översätter till engelska…'); }
     else if (en.held && covered(t, 6)) { release(); }
     else if (en.held) {
       var ahead = P.live ? firstCoveredAfter(t) : null;
       if (ahead !== null) { video.currentTime = ahead; }  // live: the English starts later than the picture, so go there
-      else if (now - en.heldAt > 45000) { en.noHoldUntil = now + 60000; release(); }  // never freeze the picture for long
+      else if (now - en.heldAt > (P.live ? 12000 : 45000)) { en.noHoldUntil = now + (P.live ? 180000 : 60000); release(); }  // never freeze the picture for long, least of all a live one
     }
   }, 250);
 

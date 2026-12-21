@@ -25,6 +25,7 @@ log = logging.getLogger("whisper")
 SR = 16000
 AHEAD_LIMIT = 600   # stay at most 10 minutes ahead of the viewer
 IDLE_STOP = 300     # stop when no player has asked for 5 minutes
+SAVE_EVERY = 20     # what was heard is written to disk this often while listening
 RETRY_AFTER = 20.0  # seconds before a failed transcriber is started again
 
 # Make the pip-installed CUDA/cuDNN DLLs visible to CTranslate2 on Windows.
@@ -140,8 +141,12 @@ class LanguageGuess:
         return lang if lang == self.default or self.avg[lang] >= self.switch else self.default
 
 
-def translate(chunk: np.ndarray, offset: float, language: str | None = "sv") -> list[dict]:
-    """Speech in `chunk` (Swedish unless told otherwise) -> English cues, timed from `offset`."""
+def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", quick: bool = False) -> list[dict]:
+    """Speech in `chunk` (Swedish unless told otherwise) -> English cues, timed from `offset`.
+    quick: for a live channel, where the lines have to be there before the picture is. Whisper reads a stretch it
+    is unsure of again and again, up to six times (song is the usual case: 7 s of a Christmas concert took 19.5 s,
+    the lines ran out and the TV stopped the picture to wait for them). Live it reads once, and what it was
+    unsure of is left out."""
     model = get_model()
     with _gpu_lock:
         segments, _ = model.transcribe(
@@ -152,12 +157,15 @@ def translate(chunk: np.ndarray, offset: float, language: str | None = "sv") -> 
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
             condition_on_previous_text=False,
+            **({"temperature": 0.0} if quick else {}),
         )
         new = []
         for seg in segments:
             text = seg.text.strip()
             if not text or _HALLUCINATION.search(text):
                 continue
+            if quick and (getattr(seg, "compression_ratio", 0) > 2.4 or getattr(seg, "avg_logprob", 0) < -1.2):
+                continue  # (what a second reading would have been asked for: the same words over and over, or a guess)
             new += _split_long(offset + seg.start, offset + min(seg.end, len(chunk) / SR), text)
     return new
 
@@ -227,12 +235,18 @@ class LiveTranscriber:
         self._proc: subprocess.Popen | None = None
         self._skipped: list[int] = []  # pieces the running worker's ffmpeg skipped (an IPTV film's)
         self._gap_restart = 0.0
+        self._saved = time.time()
         self._load_cache()
 
     # ---- cache ----
     def _load_cache(self) -> None:
         if self.cache_file.exists():
-            d = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            try:
+                d = json.loads(self.cache_file.read_text(encoding="utf-8"))
+                d["cues"], d["covered"]
+            except (OSError, ValueError, KeyError, TypeError) as e:  # (a damaged file is heard again, not a job that fails)
+                log.info("what was heard before couldn't be read (%s): listening again", type(e).__name__)
+                return
             if "/iptv/v/" in self.audio_url and d.get("format", 1) < CACHE_FORMAT:
                 log.info("English for %s made before the clock fix: making it again", self.audio_url.split("/")[-2])
                 return
@@ -240,8 +254,11 @@ class LiveTranscriber:
             self.version = 1
 
     def _save_cache(self) -> None:
-        self.cache_file.write_text(json.dumps({"cues": self.cues, "covered": self.covered, "format": CACHE_FORMAT}),
-                                   encoding="utf-8")
+        self._saved = time.time()
+        # (never half a file, if the server stops now; a name of its own, as two listeners can share a file)
+        tmp = self.cache_file.with_name(f"{self.cache_file.name}.{id(self):x}.tmp")
+        tmp.write_text(json.dumps({"cues": self.cues, "covered": self.covered, "format": CACHE_FORMAT}), encoding="utf-8")
+        tmp.replace(self.cache_file)
 
     # ---- coverage ----
     def _is_covered(self, pos: float) -> bool:
@@ -350,6 +367,13 @@ class LiveTranscriber:
             if not stop.is_set():
                 self.head = end
             self.version += 1
+            # Kept as it goes, not only when the listening ends: a restart in the middle of a film lost all that
+            # was heard, and with it where each line of a subtitle file belongs.
+            if self.cues and time.time() - self._saved > SAVE_EVERY:
+                try:
+                    self._save_cache()
+                except OSError as e:
+                    log.info("what was heard wasn't kept: %s", e)
 
     def _run(self, start: float, stop: threading.Event) -> None:
         proc = None
@@ -405,7 +429,10 @@ class LiveTranscriber:
                 if proc:
                     self._uncover_skipped(list(skipped))
                 if self.cues:
-                    self._save_cache()
+                    try:
+                        self._save_cache()
+                    except OSError as e:  # (the file is open elsewhere: the next save has it)
+                        log.info("what was heard wasn't kept: %s", e)
 
     def snapshot(self) -> dict:
         with self._lock:

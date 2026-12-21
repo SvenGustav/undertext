@@ -99,6 +99,10 @@ def test_lines_from_where_the_player_starts_are_shown_first(fake_job):
     def counted(engine, cues, context=None):
         calls.append((engine, len(cues), cues[0]["s"]))
         if len(calls) == 2:  # the rest is being translated: the player already has the first lines
+            for _ in range(300):  # (or has them the moment the search, which goes on beside this, is done)
+                if job.os_cues:
+                    break
+                time.sleep(0.01)
             seen.append((job.source, list(job.os_cues)))
         return run(engine, cues, context)
     mp.setattr(main.translators, "run", counted)

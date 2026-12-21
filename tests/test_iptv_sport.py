@@ -214,7 +214,9 @@ def test_matches_keep_their_photo_and_do_not_share_one(tv):
 
 
 def test_every_sport_has_photos():
-    assert all(k in sport_pics.PHOTOS or v[0] in sport_pics.PHOTOS for k, v in sport.LEAGUES.items())
+    # (the sports from all over, sport_world.py, have none: their cards are a colour and the name, see app.css)
+    world = {w[0] for w in sport.sport_world.WORLD} - {"hb-landslag", "liiga"}
+    assert all(k in sport_pics.PHOTOS or v[0] in sport_pics.PHOTOS for k, v in sport.LEAGUES.items() if k not in world)
 
 
 def test_every_country_we_know_has_a_flag():

@@ -18,7 +18,7 @@ import time
 import unicodedata
 from datetime import date
 
-from . import catalog, config, iptv_vod, people
+from . import catalog, config, iptv_vod, people, quick
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("genres")
@@ -51,6 +51,7 @@ def _load() -> None:
         _facts.update(json.loads(FACTS_FILE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    _read.append(True)
 
 
 def _save() -> None:
@@ -107,8 +108,9 @@ def _targets() -> list[tuple[str, int]]:
         out.append((t["kind"], int(t["id"])))
     for kind, key in _iptv_keys():
         v = iptv_vod.movies.get(key) or iptv_vod.series.get(key)
-        if v and str(v.get("t") or "").isdigit():
-            out.append((kind, int(v["t"])))
+        t = iptv_vod.tmdb_id("m" if kind == "movie" else "s", v) if v else ""  # (its own, or the one found by its title)
+        if t:
+            out.append((kind, int(t)))
     return [x for x in out if not (x in seen or seen.add(x))]
 
 
@@ -126,7 +128,7 @@ def _iptv_keys() -> list[tuple[str, str]]:
     with iptv_vod._lock:
         for kind, d in (("m", iptv_vod.movies), ("s", iptv_vod.series)):
             for k, v in d.items():
-                if v["c"] in names.get(kind, ()):
+                if v["c"] in names.get(kind, ()) and not v.get("x18"):  # (one for adults is in no genre, and isn't asked about)
                     out.append(("movie" if kind == "m" else "tv", k))
     return out
 
@@ -182,9 +184,13 @@ def start_background() -> None:
     threading.Thread(target=loop, daemon=True, name="genres").start()
 
 
+_read: list = []  # (set once the facts kept on disk have been read)
+
+
 def stop() -> None:
     _stop.set()
-    _save()
+    if _read:  # a stop in the middle of a start, before they were read, would write an empty file over them
+        _save()
 
 
 def status() -> dict:
@@ -326,9 +332,10 @@ def _pool() -> list[dict]:
         out.append({"f": f, "card": card, "key": key})
     for kind, k in _iptv_keys():
         v = iptv_vod.movies.get(k) or iptv_vod.series.get(k)
-        if not v or not str(v.get("t") or "").isdigit():
+        t = iptv_vod.tmdb_id("m" if kind == "movie" else "s", v) if v else ""  # (its own, another copy's, or found by its title)
+        if not t:
             continue
-        key = f"{kind}:{int(v['t'])}"
+        key = f"{kind}:{int(t)}"
         f = _facts.get(key)
         if key in seen or not f or f.get("gone"):
             continue
@@ -370,6 +377,7 @@ def build(force: bool = False) -> list[dict]:
         _built.update(at=time.time(), key=key, cats=cats, by_id={c["id"]: c for c in cats}, titles={x["key"]: {
             "card": x["card"], "score": x["score"], "weight": math.log10(x["f"]["v"] + 10) * (3 if x["f"]["from"] & catalog.NORDIC else 1)} for x in pool})
         log.info("genres: %d categories in %.1f s", len(cats), time.time() - t0)
+        quick.later(people.ahead, _built["titles"])
         return cats
 
 

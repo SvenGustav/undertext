@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from . import iptv, sport_pics
+from . import iptv, quick, sport_pics, sport_world
 
 log = logging.getLogger("iptv.sport")
 router = APIRouter()
@@ -169,6 +169,14 @@ _WORDS = [(r"coppa italia|copa del rey|engelska ligacupen|carabao|fa[- ]cup|dfb[
           (r"\bdarts?\b", "dart"), (r"snooker|scottish open|uk championship|shenzhen open", "snooker"),
           (r"\bufc\b|\bmma\b|\[boxing\]|boxning|fight night", "kampsport"),
           (r"skandinavi\w+ cup|norgescup|v[äa]rldscup.*(skid|l[äa]ng)", "skidor")]
+# Sports and leagues from all over (sport_world.py): after the Swedish ones above, which know their clubs.
+_OLD_KEYS = set(LEAGUES)  # (the leagues there were before the world's: a choice made then doesn't know the new ones)
+_GENERIC: list[tuple[str, str]] = []  # a sport named and nothing else: tried when the clubs have told nothing (league_of)
+for _k, _sport, _label, _weight, _on, _min, _rx in sport_world.WORLD:
+    LEAGUES.setdefault(_k, (_sport, _label, _weight, _on, _min))
+    (_GENERIC if _k.endswith("-ovrigt") or _k == "fb-us-other" else _WORDS).append((_rx, _k))
+_WORDS.extend((rx, k) for rx, k in sport_world.MORE_WORDS)
+DEFAULT = [k for k, v in LEAGUES.items() if v[3]]
 _NOT = re.compile(r"(?i)press conference|presskonf|launch|highlight|h[öo]jdpunkt|review|preview|magasin|on the fly|whiparound|multiview|studio|shortcut|"
                   r"rallyradio|radio |f[öo]lg og h[øo]r|weigh[- ]?in|classic")
 _YOUTH = re.compile(r"(?i)\bU\s?-?(?:1\d|2\d)\s?[HFPD]?\b|\bjunior")
@@ -280,7 +288,9 @@ def league_of(service: str, title: str, a: str, b: str, start: float) -> str | N
             return "cup"  # same country, different divisions
         return "el" if day == 3 else "cl" if day in (1, 2) else None
     top = (fa | fb) & {"pl", "laliga", "seriea", "bundesliga", "ligue1"}
-    return "cup" if top else None  # a top club against one that isn't in any list: an early cup round
+    if top:
+        return "cup"  # a top club against one that isn't in any list: an early cup round
+    return next((k for rx, k in _GENERIC if re.search(rx, f"{service} {title}", re.I)), None)
 
 
 # ---------------------------------------------------------------- the matches
@@ -343,10 +353,13 @@ def _event(c: dict, now: float) -> dict | None:
     if two:
         title, a, b = two
         league = league_of(service, title, a, b, start)
+        if league and LEAGUES[league][0] in sport_world.SOLO_SPORTS:
+            two = None  # "Formula 1: Italian Grand Prix - Race" is no match between two
+            a = b = ""
     else:
         a = b = ""
         league = None if _NOT.search(title) or _YOUTH.search(title) else _by_words(f"{service} {title}")
-        if league and LEAGUES[league][0] != "Annat":
+        if league and LEAGUES[league][0] in sport_world.TEAM_SPORTS:
             league = None  # "NHL On The Fly": a programme about it, not a match
     if not league:
         return None
@@ -361,7 +374,7 @@ _BEGINS = re.compile(r'Matchen börjar:.*?data-start="(\d{9,11})"')
 def _from_guide(c: dict, now: float) -> list[dict]:
     """Matches the guide is sure about: it gives the start of the match itself, within the programme."""
     out = []
-    for a, b, title, desc in iptv.guide.get(c["id"]) or []:
+    for a, b, title, desc, *_ in iptv.guide.get(c["id"]) or []:
         if b < now or a > now + 24 * 3600:
             continue
         m = _BEGINS.search(desc or "")
@@ -379,7 +392,7 @@ def find(now: float | None = None) -> list[dict]:
     """Every match told of on the chosen channel groups from 5 h back to a day ahead, each once."""
     now = now or time.time()
     want = iptv.chosen_groups()
-    cs = [c for c in list(iptv.channels.values()) if (c.get("group") or "Övrigt") in want]
+    cs = [c for c in list(iptv.channels.values()) if (c.get("group") or "Övrigt") in want and not c.get("x18")]
     out: list[dict] = []
     for e in sorted((e for e in (_event(c, now) for c in cs) if e), key=lambda e: e["rank"]):
         for m in out:
@@ -404,13 +417,53 @@ _cache: dict = {"key": None, "at": 0.0, "all": []}
 _cache_lock = threading.Lock()
 
 
+def _key() -> tuple:
+    return (iptv._fam["gen"], len(iptv.guide), tuple(sorted(iptv.chosen_groups())))
+
+
+def _renew(key: tuple) -> None:
+    try:
+        found = find()
+        with _cache_lock:
+            _cache.update(all=found, key=key, at=time.time())
+    except Exception:
+        log.exception("couldn't put the matches together")
+        _cache["at"] = max(_cache["at"], time.time() - 30)  # (tried again in half a minute, not by every asker)
+    finally:
+        _cache["making"] = False
+
+
 def current() -> list[dict]:
-    with _cache_lock:
-        key = (iptv._fam["gen"], len(iptv.guide), tuple(sorted(iptv.chosen_groups())))
-        if _cache["key"] != key or time.time() - _cache["at"] > 60:
-            _cache.update(all=find(), key=key, at=time.time())
-        now = time.time()
-        return [m for m in _cache["all"] if m["stop"] > now]
+    """The matches on now or later today. Putting them together takes 0.1-0.9 s, and every channel that is opened
+    asks: so the list there is answers at once, and keep_fresh makes it again behind every two minutes (and when the
+    guide or the channels changed). Made while the asker waits only when there is none for this choice of channel
+    groups, or none younger than half an hour."""
+    key, now = _key(), time.time()
+    had, age = _cache["key"], now - _cache["at"]
+    if had is None or had[2] != key[2] or age > 1800:
+        with _cache_lock:
+            if _cache["key"] != key or time.time() - _cache["at"] > 1800:
+                _cache.update(all=find(), key=key, at=time.time())
+    elif age > 600 and not _cache.get("making"):  # (keep_fresh has stopped, or isn't running)
+        _cache["making"] = True
+        quick.later(_renew, key)
+    return [m for m in _cache["all"] if m["stop"] > now]
+
+
+def keep_fresh() -> None:
+    """The matches made again every two minutes, and at once when the guide or the channels changed, so nobody's
+    channel waits for them."""
+    def loop() -> None:
+        while True:
+            time.sleep(20)
+            try:
+                key = _key()
+                if not _cache.get("making") and (_cache["key"] != key or time.time() - _cache["at"] > 110):
+                    _cache["making"] = True
+                    _renew(key)
+            except Exception:
+                log.exception("couldn't keep the matches fresh")
+    threading.Thread(target=loop, daemon=True, name="sport-fresh").start()
 
 
 def match_on(cid: str, now: float | None = None) -> dict | None:
@@ -500,7 +553,8 @@ def chosen_leagues() -> list[str]:
     """The leagues ticked, else the usual big ones and those that have been watched."""
     picked = iptv.prefs.get("leagues")
     if picked is not None:
-        return [k for k in LEAGUES if k in picked]
+        known = set(iptv.prefs.get("leagues_known") or _OLD_KEYS)  # a new league that is on from the start joins a choice made before it was there
+        return [k for k in LEAGUES if k in picked or (k in DEFAULT and k not in known)]
     seen = learned()["leagues"]
     return [k for k in LEAGUES if k in DEFAULT or k in seen]
 
@@ -550,7 +604,7 @@ def _big(now: float, ahead: float) -> list[dict]:
         both = [sport_pics.badge(sport_of[m["cid"]], team_id(m["league"], t), t) for t in (m["a"], m["b"])] if m["b"] else []
         return both if all(both) else []
 
-    return [{"photo": photos.get(m["cid"]), "badges": badges(m), "id": m["cid"], "title": m["title"], "a": m["a"], "b": m["b"], "sport": LEAGUES[m["league"]][0], "league": _short(m["league"], m["a"], m["b"]),
+    return [{"photo": photos.get(m["cid"]), "badges": badges(m), "id": m["cid"], "title": m["title"], "a": m["a"], "b": m["b"], "sport": LEAGUES[m["league"]][0], "slug": sport_world.slug(sport_world.SHOWN.get(m["league"]) or LEAGUES[m["league"]][0]), "league": _short(m["league"], m["a"], m["b"]),
              "start": m["start"], "stop": m["stop"], "live": m["start"] <= now, "mine": mine, "where": m["copies"][0][1], "copies": len(m["copies"]),
              "channels": [x for x, _ in m["copies"]]} for m, mine in out]
 
@@ -565,7 +619,7 @@ def usual(now: float | None = None) -> list[dict]:
     best: dict[str, tuple] = {}
     for cid, progs in list(iptv.guide.items()):
         c = iptv.channels.get(cid)
-        if not c or c.get("drm"):
+        if not c or c.get("drm") or c.get("x18"):
             continue
         fam = of.get(cid, cid)
         for a, b, title, _ in progs:
@@ -578,7 +632,7 @@ def usual(now: float | None = None) -> list[dict]:
                 best[key] = (rank, fam, a, b, title.strip(), e["min"])
     rows = sorted(best.values(), key=lambda x: (x[0][0], -x[5] if not x[0][0] else x[2]))[:15]
     return [{"id": fam, "title": title, "start": a, "stop": b, "live": a <= now, "where": iptv._strip(iptv.channels[fam]["name"])[0],
-             "logo": iptv.channels[fam].get("logo") or ""} for _, fam, a, b, title, _ in rows if fam in iptv.channels]
+             "logo": iptv.logo_of(iptv.channels[fam])} for _, fam, a, b, title, _ in rows if fam in iptv.channels]
 
 
 # ---------------------------------------------------------------- API
@@ -595,7 +649,7 @@ def api_matches():
 
 @router.post("/api/iptv/watched/{cid}")
 def api_watched(cid: str):
-    if iptv.prefs.get("learn") is not False and cid in iptv.channels:
+    if iptv.prefs.get("learn") is not False and cid in iptv.channels and not iptv.channels[cid].get("x18"):
         note_minute(cid)
     return {"ok": True}
 
@@ -638,6 +692,7 @@ def api_set_sport(body: SportIn):
         p["learn"] = body.learn
     if body.leagues is not None:
         p["leagues"] = [k for k in LEAGUES if k in body.leagues]
+        p["leagues_known"] = list(LEAGUES)  # (what is ticked now is the choice: a league left out stays out)
     if body.teams is not None:
         p["teams"] = list(dict.fromkeys(t.strip()[:60] for t in body.teams if norm(t)))[:40]
     if body.reset_leagues:

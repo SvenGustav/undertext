@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 
-from . import config
+from . import config, quick
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("people")
@@ -26,7 +26,7 @@ MOST = {"actor": 20, "director": 6, "creator": 4, "writer": 5, "producer": 8, "c
 
 _lock = threading.RLock()
 _db: sqlite3.Connection | None = None
-_ranked: dict = {"at": 0.0, "n": -1, "jobs": {}}
+_ranked: dict = {"at": 0.0, "n": -1, "jobs": {}}  # and, once made: rows, index, titles, making
 
 
 def _con() -> sqlite3.Connection:
@@ -152,6 +152,47 @@ def _rank(titles: dict[str, dict]) -> dict[str, list]:
         n = _con().execute("SELECT COUNT(*) FROM title").fetchone()[0]
         if _ranked["jobs"] and (_ranked["n"] == n or time.time() - _ranked["at"] < 120) and time.time() - _ranked["at"] < 3600:
             return _ranked["jobs"]
+        if _ranked["jobs"] and (_ranked.get("titles") is titles or _ranked.get("making")):
+            if not _ranked.get("making"):  # (most of a second: what there is answers, and this is made behind it)
+                _ranked["making"] = True
+                quick.later(_rank_make, titles, n)
+            return _ranked["jobs"]
+    return _rank_make(titles, n)
+
+
+def ahead(titles: dict[str, dict]) -> None:
+    """What there is to watch was worked out again (in the background): so is who matters in it, before anyone
+    asks. Never the first time: that is whoever asks first, or the start."""
+    with _lock:
+        if not _ranked["jobs"]:
+            return
+        if _ranked.get("making"):
+            _ranked["next"] = titles  # (the one being made is of what there was before: this one after it)
+            return
+        _ranked["making"] = True
+        n = _con().execute("SELECT COUNT(*) FROM title").fetchone()[0]
+    _rank_make(titles, n)
+
+
+def _rank_make(titles: dict[str, dict], n: int) -> dict[str, list]:
+    try:
+        return _rank_now(titles, n)
+    finally:
+        with _lock:
+            after = _ranked.pop("next", None)
+            _ranked["making"] = after is not None
+        if after is not None:
+            quick.later(_rank_after, after)
+
+
+def _rank_after(titles: dict[str, dict]) -> None:
+    with _lock:
+        n = _con().execute("SELECT COUNT(*) FROM title").fetchone()[0]
+    _rank_make(titles, n)
+
+
+def _rank_now(titles: dict[str, dict], n: int) -> dict[str, list]:
+    with _lock:
         people = {i: (name, find, photo) for i, name, find, photo in _con().execute("SELECT id, name, find, photo FROM person")}
         credits = _con().execute("SELECT key, id, job, ord FROM credit").fetchall()
     sums: dict[tuple, list] = {}
@@ -165,21 +206,26 @@ def _rank(titles: dict[str, dict]) -> dict[str, list]:
     for (job, i), (count, w) in sums.items():
         name, find, photo = people[i]
         jobs[job].append((w * (1 if photo else .3), (i, name, find, photo, count)))
-    _ranked.update(at=time.time(), n=n, jobs={j: [x for _, x in sorted(v, key=lambda y: -y[0])] for j, v in jobs.items()})
-    return _ranked["jobs"]
+    made = {j: [x for _, x in sorted(v, key=lambda y: -y[0])] for j, v in jobs.items()}
+    rows, seen = {j: [x + (j,) for x in v] for j, v in made.items()}, set()
+    rows[""] = [x + (j,) for j in JOBS for x in made[j] if not (x[0] in seen or seen.add(x[0]))]  # anyone, once, under their first job
+    index = {j: quick.Index([" " + x[2] for x in v]) for j, v in rows.items()}  # (a space before each word: a word is found by its start)
+    _ranked.update(at=time.time(), n=n, jobs=made, rows=rows, index=index, pair=(rows, index), titles=titles)
+    return made
 
 
 def listing(titles: dict[str, dict], job: str = "actor", q: str = "", offset: int = 0, limit: int = 60) -> dict:
     """The people with one job (or with any, for job ""), the best known here first; q: words in the name."""
-    jobs = _rank(titles)
-    words = _plain(q).split()
-    out, seen = [], set()
-    for j in [job] if job in JOBS else JOBS:
-        for i, name, find, photo, count in jobs[j]:
-            if i not in seen and all(re.search(r"\b" + re.escape(w), find) for w in words):
-                seen.add(i)
-                out.append(_card(i, name, photo, (JOB_SV[j] + " · " if job not in JOBS else "") + ("1 titel" if count == 1 else f"{count} titlar")))
-    return {"count": len(out), "items": out[offset:offset + limit]}
+    _rank(titles)
+    job = job if job in JOBS else ""
+    rows_by, index_by = _ranked["pair"]  # (read together: a new ranking may replace both at any moment)
+    rows, words = rows_by[job], _plain(q).split()
+    hits = index_by[job].find([" " + w for w in words]) if words else range(len(rows))
+    out = []
+    for n in hits[offset:offset + limit]:  # (only the ones asked for are made into cards: there are 160 000)
+        i, name, _, photo, count, j = rows[n]
+        out.append(_card(i, name, photo, ("" if job else JOB_SV[j] + " · ") + ("1 titel" if count == 1 else f"{count} titlar")))
+    return {"count": len(hits), "items": out}
 
 
 def _bio(pid: str) -> dict:

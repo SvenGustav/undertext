@@ -10,6 +10,7 @@ import threading
 import time
 
 import httpx
+from . import net
 
 from . import config
 from .opensubs import OpenSubsError
@@ -51,7 +52,7 @@ class SubSource:
                     time.sleep(wait)
                 self._last = time.monotonic()
             try:
-                r = httpx.get(f"{API}{path}", params=params or {}, timeout=30, follow_redirects=True,
+                r = net.get(f"{API}{path}", params=params or {}, timeout=30, follow_redirects=True,
                               headers={"X-API-Key": config.SUBSOURCE_API_KEY, "Accept": "*/*" if raw else "application/json",
                                        "User-Agent": config.OPENSUBTITLES_USER_AGENT})
             except httpx.HTTPError as e:
@@ -79,7 +80,7 @@ class SubSource:
             raise SubSourceError("SubSource sent something that isn't JSON.")
 
     def search(self, query: str, season: int | None, episode: int | None, year: int | None, is_series: bool,
-               imdb: str = "") -> list[dict]:
+               imdb: str = "", lang: str = "en") -> list[dict]:
         """By title, or by IMDb id ("tt5603140") when one is given; hits found by id are marked "by_id"."""
         if not self.enabled:
             raise SubSourceError("No SUBSOURCE_API_KEY set in .env")
@@ -101,7 +102,7 @@ class SubSource:
         out = []
         for m in entries[:2]:
             title = m.get("title") or ""
-            listed = (self._get("/subtitles", {"movieId": m["movieId"], "language": "english", "limit": 100,
+            listed = (self._get("/subtitles", {"movieId": m["movieId"], "language": "swedish" if lang == "sv" else "english", "limit": 100,
                                                "sort": "popular"}) or {}).get("data") or []
             for s in listed:
                 names = [html.unescape(n) for n in s.get("releaseInfo") or [] if n]

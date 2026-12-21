@@ -2,6 +2,7 @@
 import threading
 
 import httpx
+from . import net
 
 from . import config
 
@@ -65,7 +66,7 @@ class OpenSubtitles:
             st["error"] = "No OPENSUBTITLES_API_KEY in .env"
         else:
             try:
-                with self._lock, httpx.Client(timeout=15, follow_redirects=True) as client:
+                with self._lock, net.client(timeout=15, follow_redirects=True) as client:
                     self._token = None
                     self._login(client)
                     if self._token:
@@ -83,17 +84,17 @@ class OpenSubtitles:
         return st
 
     def search(self, query: str, season: int | None, episode: int | None, year: int | None, is_series: bool,
-               imdb: str = "") -> list[dict]:
+               imdb: str = "", lang: str = "en") -> list[dict]:
         """By title, or with imdb ("tt5603140": the series' id for an episode) by id, which finds the
-        programme whatever the site calls it; hits found by id are marked "by_id"."""
+        programme whatever the site calls it; hits found by id are marked "by_id". lang: "en" or "sv"."""
         if not self.enabled:
             raise OpenSubsError("No OPENSUBTITLES_API_KEY set in .env")
         num = imdb.lower().removeprefix("tt").lstrip("0")
         if imdb:
-            params: dict = {"languages": "en", ("parent_imdb_id" if is_series else "imdb_id"): num}
+            params: dict = {"languages": lang, ("parent_imdb_id" if is_series else "imdb_id"): num}
             year = None  # the id says which one
         else:
-            params = {"languages": "en", "query": query.lower()}
+            params = {"languages": lang, "query": query.lower()}
         if is_series and episode is not None:
             params.update(type="episode", season_number=1 if season is None else season, episode_number=episode)
         elif not is_series:
@@ -103,7 +104,7 @@ class OpenSubtitles:
         # The API asks for alphabetically sorted parameters (it redirects otherwise).
         params = dict(sorted(params.items()))
         try:
-            with httpx.Client(timeout=20, follow_redirects=True) as client:
+            with net.client(timeout=20, follow_redirects=True) as client:
                 data = self._search(client, params)
                 if not data and not is_series and year:
                     # Year metadata often differs by one; retry without it.
@@ -151,7 +152,7 @@ class OpenSubtitles:
 
     def download(self, file_id: int) -> str:
         try:
-            with self._lock, httpx.Client(timeout=30, follow_redirects=True) as client:
+            with self._lock, net.client(timeout=30, follow_redirects=True) as client:
                 self._login(client)
                 r = client.post(f"{self._base}/download", json={"file_id": file_id, "sub_format": "srt"}, headers=self._headers())
                 if r.status_code == 401 and self._token:  # the login token expires after a day: log in again

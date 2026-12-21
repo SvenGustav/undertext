@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from app import iptv, iptv_vod
@@ -173,3 +175,305 @@ def test_a_copy_without_tmdb_id_borrows_its_twins(monkeypatch):
 def test_tmdb_id_zero_is_none(monkeypatch):
     monkeypatch.setattr(iptv_vod, "by_name", {})
     assert iptv_vod.tmdb_id("s", {"t": "0", "n": "Okänd"}) == ""
+
+
+# ---------------------------------------------------------------- the same film in a second list
+
+A, B = "aaaaaaaa", "bbbbbbbb"
+
+
+def _two_lists(monkeypatch):
+    def film(src, s, name, t="", y=2020, a=1):
+        return {"s": s, "n": name, "y": y, "t": t, "a": a, "src": src, "c": "Movies", "x": "mkv", "r": 0, "i": ""}
+    monkeypatch.setattr(iptv, "sources", [{"id": A, "name": "Första", "kind": "xtream"}, {"id": B, "name": "Andra", "kind": "xtream"}])
+    monkeypatch.setattr(iptv, "_health", {})
+    import contextvars
+    from app import lock
+    monkeypatch.setattr(lock, "who", contextvars.ContextVar("who", default="192.168.1.9"))  # the device these tests ask from
+    for name in ("_held", "_watchers", "_users"):
+        monkeypatch.setattr(iptv, name, {})
+    monkeypatch.setattr(iptv_vod, "movies", {
+        f"vod-{A}-m1": film(A, 1, "Mackan", "100"), f"vod-{B}-m7": film(B, 7, "Mackan", "100"), f"vod-{B}-m8": film(B, 8, "Mackan", "100", a=5),
+        f"vod-{A}-m2": film(A, 2, "Utan nummer"), f"vod-{B}-m9": film(B, 9, "utan nummer"), f"vod-{B}-m10": film(B, 10, "Utan nummer", y=1999),
+        f"vod-{A}-m3": film(A, 3, "Bara här", "300")})
+    monkeypatch.setattr(iptv_vod, "series", {f"ser-{A}-5": film(A, 5, "Serien", "500"), f"ser-{B}-6": film(B, 6, "Serien", "500")})
+    monkeypatch.setattr(iptv_vod, "by_name", {})
+    ep = lambda src, i, ser, sn, en, **kw: {"video": f"vod-{src}-e{i}-s{ser}", "sn": sn, "en": en, **kw}
+    monkeypatch.setattr(iptv_vod, "_info", {
+        f"ser-{A}-5": (0, {"seasons": [{"episodes": [ep(A, 11, 5, 1, 1), ep(A, 12, 5, 1, 2), ep(A, 13, 5, 1, 3, loose=True)]}], "also": []}),
+        f"ser-{B}-6": (9e12, {"id": f"ser-{B}-6", "seasons": [{"episodes": [ep(B, 21, 6, 1, 1), ep(B, 22, 6, 1, 2)]}], "also": []})})
+
+
+def _fail(sid, times=2):
+    for _ in range(times):
+        iptv.note_list(sid, "catalogue", False, hard=True)
+
+
+def test_the_same_film_in_the_other_list(monkeypatch):
+    _two_lists(monkeypatch)
+    assert iptv_vod.twin(f"vod-{A}-m1") == f"vod-{B}-m8"      # by TMDB id: the newest copy there
+    assert iptv_vod.twin(f"vod-{A}-m2") == f"vod-{B}-m9"      # no id: by name and year
+    assert iptv_vod.twin(f"vod-{A}-m3") is None
+    assert iptv_vod.twin(f"ser-{A}-5") == f"ser-{B}-6"
+    assert iptv_vod.twin(f"vod-{A}-e12-s5") == f"vod-{B}-e22-s6"   # the same episode number
+    assert iptv_vod.twin(f"vod-{A}-e13-s5") is None              # (its number isn't known)
+    assert iptv_vod.twin(f"vod-{A}-e99-s5") is None
+    _fail(B)
+    assert iptv_vod.twin(f"vod-{A}-m1") is None                # (the other list is down as well)
+
+
+def test_a_film_plays_from_the_other_list_only_while_its_own_is_down(monkeypatch):
+    _two_lists(monkeypatch)
+    monkeypatch.setattr(iptv_vod, "stop_others", lambda vid: None)
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"stream": vid})
+    monkeypatch.setattr(iptv_vod, "film_info", lambda vid: {"id": vid})
+    assert iptv_vod.api_play(f"vod-{A}-m1") == {"stream": f"vod-{A}-m1"}
+    assert iptv_vod.api_film(f"vod-{A}-m1")["id"] == f"vod-{A}-m1"
+    _fail(A, 1)
+    assert not iptv.down(A) and iptv_vod.api_play(f"vod-{A}-m1") == {"stream": f"vod-{A}-m1"}  # (once is a hiccup)
+    _fail(A, 1)
+    assert iptv.down(A)
+    assert iptv_vod.api_play(f"vod-{A}-m1") == {"instead": f"vod-{B}-m8"}
+    assert iptv_vod.api_play(f"vod-{A}-e11-s5") == {"instead": f"vod-{B}-e21-s6"}
+    assert iptv_vod.api_film(f"vod-{A}-m1")["id"] == f"vod-{B}-m8"
+    assert iptv_vod.api_series(f"ser-{A}-5")["id"] == f"ser-{B}-6"
+    assert iptv_vod.api_play(f"vod-{A}-m3") == {"stream": f"vod-{A}-m3"}  # only this list has it: tried as it is
+    iptv.note_list(A, f"vod-{A}-m3", True)  # it answered: the list is back
+    assert iptv_vod.api_play(f"vod-{A}-m1") == {"stream": f"vod-{A}-m1"}
+
+
+def test_two_lists_fill_one_row_and_a_title_is_there_once(monkeypatch):
+    t = iptv_vod.tidy_cat
+    assert t("[SW] SWEDISH MOVIES", "m") == "Movies: Swedish" and t("[SW] SERIES", "s") == "Series: Swedish"
+    assert t("[SW] NETFLIX", "s") == "Series: Swedish Netflix" and t("[SC] NORDIC KIDS MOVIES", "m") == "Movies: Nordic Kids"
+    assert t("[DK] DANISH MOVIES", "m") == "Movies: Danish" and t("[EN] NEW RELEASES", "m") == "[EN] NEW RELEASES"
+    assert t("Movies: Swedish", "m") == "Movies: Swedish" and iptv_vod.label(t("[SW] NETFLIX", "s"), "s") == "Svenska serier: Netflix"
+    for name in ("movies", "series", "cats", "by_tmdb", "by_name"):
+        monkeypatch.setattr(iptv_vod, name, {})
+    monkeypatch.setattr(iptv, "sources", [{"id": A, "name": "Första", "kind": "xtream"}, {"id": B, "name": "Andra", "kind": "xtream"}])
+    monkeypatch.setattr(iptv_vod.catalog, "svt_twin", lambda kind, tid: None)
+    f = lambda s, name, cat, t="", a=1, y=2020: {"s": s, "n": name, "y": y, "t": t, "a": a, "c": cat, "x": "mkv", "r": 0, "i": ""}
+    iptv_vod._load(A, {"movies": [f(1, "Mackan", "Movies: Swedish", "100", a=3), f(2, "Utan nummer", "Movies: Swedish", a=2), f(3, "Bara första", "Movies: Swedish", a=1),
+                                  f(4, "Mackan", "Movies: Swedish", "100", a=4)],
+                       "series": [f(5, "Serien", "Series: Swedish", "500", a=1), f(6, "Serien", "Series: Swedish", "500", a=2)]})
+    iptv_vod._load(B, {"movies": [f(7, "Mackan", "[SW] SWEDISH MOVIES", a=9), f(8, "utan nummer", "[SW] SWEDISH MOVIES", a=8), f(9, "Bara andra", "[SW] SWEDISH MOVIES", a=7)],
+                       "series": [f(10, "Serien", "[SW] SERIES", "500", a=9), f(11, "Bara andra", "[SW] SERIES", a=1)]})
+    ids = lambda key: [c["id"] for c in iptv_vod._items(key)]
+    # newest first; the film both lists have is the first list's copy, standing where the newest copy stood
+    assert ids("m:Movies: Swedish") == [f"vod-{A}-m4", f"vod-{A}-m2", f"vod-{B}-m9", f"vod-{A}-m3"]
+    # a series: the first list's two entries stay two, the second list's copy of it isn't a third
+    assert ids("s:Series: Swedish") == [f"ser-{A}-6", f"ser-{A}-5", f"ser-{B}-11"]
+    assert "m:[SW] SWEDISH MOVIES" not in iptv_vod.cats and iptv_vod.cats["m:Movies: Swedish"]["count"] == 7
+
+
+def test_a_title_without_a_number_is_found_by_its_name_and_a_kids_row_holds_only_kids_films(monkeypatch, tmp_path):
+    from app import genres
+    assert iptv_vod.tidy_cat("[SW] SWEED", "m") == "Movies: Swedish"
+    for name in ("movies", "series", "cats", "by_tmdb", "by_name", "_found"):
+        monkeypatch.setattr(iptv_vod, name, {})
+    monkeypatch.setattr(iptv_vod, "FOUND_FILE", tmp_path / "found.json")
+    monkeypatch.setattr(iptv, "sources", [{"id": A, "name": "Första", "kind": "xtream"}])
+    monkeypatch.setattr(iptv_vod.catalog, "svt_twin", lambda kind, tid: None)
+    f = lambda s, name, cat, t="": {"s": s, "n": name, "y": None, "t": t, "a": s, "c": cat, "x": "mkv", "r": 0, "i": ""}
+    iptv_vod._load(A, {"movies": [f(1, "I Rymden Finns Inga Känslor", "Movies: Swedish Kids"), f(2, "Bamse", "Movies: Swedish Kids", "20"),
+                                  f(3, "Okänd film", "Movies: Swedish Kids"), f(4, "Mackan", "Movies: Swedish", "40")], "series": []})
+    asked = []
+
+    class Tmdb:
+        enabled = True
+
+        def search(self, kind, q):
+            asked.append((kind, q))
+            return [{"id": 7, "title": "I rymden finns inga känslor (kortfilm)", "original_language": "sv"},
+                    {"id": 8, "title": "Simple Simon", "original_title": "I rymden finns inga känslor", "original_language": "en", "release_date": "1990-01-01"},
+                    {"id": 9, "title": "I rymden finns inga känslor", "original_language": "sv", "release_date": "2010-09-03"}] if "rymden" in q.lower() else []
+    monkeypatch.setattr(iptv_vod, "tmdb", Tmdb())
+    m = iptv_vod.movies
+    assert iptv_vod.tmdb_id("m", m[f"vod-{A}-m1"]) == ""
+    # exactly this name, and of two such the one in the category's language
+    assert iptv_vod.find_id("m", "I Rymden Finns Inga Känslor", None, "Movies: Swedish Kids") == "9"
+    assert iptv_vod.find_id("m", "I Rymden Finns Inga Känslor", 1990, "Movies: Swedish Kids") == "8"       # (of that year)
+    assert iptv_vod.find_id("m", "Okänd film", None) == "" and iptv_vod.find_id("m", "Okänd film", None) == ""
+    assert len(asked) == 3 and json.loads((tmp_path / "found.json").read_text(encoding="utf-8"))   # asked once each, and kept
+    assert iptv_vod.tmdb_id("m", m[f"vod-{A}-m1"]) == "9"
+    # what TMDB knows of it says whether it is a film for children
+    monkeypatch.setattr(genres, "_facts", {"movie:9": {"g": [35, 18]}, "movie:20": {"g": [16, 10751]}})
+    ids = lambda key: [c["id"] for c in iptv_vod._items(key)]
+    assert ids("m:Movies: Swedish Kids") == [f"vod-{A}-m3", f"vod-{A}-m2"]        # (nothing known of "Okänd film": it stays)
+    assert ids("m:Movies: Swedish") == [f"vod-{A}-m4", f"vod-{A}-m1"]
+    assert iptv_vod.shown_cat("m", m[f"vod-{A}-m2"], [35]) == "Movies: Swedish" and iptv_vod.shown_cat("m", m[f"vod-{A}-m4"]) == "Movies: Swedish"
+    # a children's film TMDB calls neither family nor animation stays ("Scooby-Doo", a Disney Channel film), a dark one doesn't
+    stays = lambda g: iptv_vod.shown_cat("m", m[f"vod-{A}-m2"], g) == "Movies: Swedish Kids"
+    assert stays([9648, 12, 35]) and stays([35, 10402, 10770]) and stays([12, 18, 14]) and not stays([12, 27]) and not stays([35, 18])
+
+
+def test_each_list_serves_a_viewer_of_its_own(monkeypatch):
+    import time
+    _two_lists(monkeypatch)
+    monkeypatch.setattr(iptv, "channels", {"iptv-0000000001": {"id": "iptv-0000000001", "source": A, "name": "SVT1", "group": "Sweden"}})
+    monkeypatch.setattr(iptv, "_using", {})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"stream": vid})
+
+    class Run:
+        def __init__(self, vid):
+            self.vid, self.stolen, self.proc, self.dead = vid, False, self, False
+
+        def running(self):
+            return not self.dead
+
+        def kill(self):
+            self.dead = True
+    runs = {v: Run(v) for v in (f"vod-{A}-m2", f"vod-{B}-m9", f"vod-{A}-m3")}
+    monkeypatch.setattr(iptv_vod, "_runs", runs)
+    # a film starting stops the other film of its own list, not the one another viewer has from the other list
+    assert iptv_vod.api_play(f"vod-{A}-m3") == {"stream": f"vod-{A}-m3"}
+    assert runs[f"vod-{A}-m2"].dead and runs[f"vod-{A}-m2"].stolen and not runs[f"vod-{B}-m9"].dead and not runs[f"vod-{A}-m3"].dead
+    # a channel of the first list is on another screen: a film both lists have plays from the second
+    iptv._using["iptv-0000000001"] = time.time()
+    assert iptv_vod.api_play(f"vod-{A}-m1") == {"instead": f"vod-{B}-m8"}
+    assert iptv_vod.api_play(f"vod-{A}-m3") == {"busy": "SVT1"}                  # only the first list has it: the viewer is asked
+    assert iptv_vod.api_play(f"vod-{A}-m3", force=1) == {"stream": f"vod-{A}-m3"}  # (and said yes)
+    iptv._using[f"vod-{B}-m9"] = time.time()                                      # (the second list is taken too)
+    assert iptv_vod.api_play(f"vod-{A}-m1") == {"busy": "SVT1"}
+    # a paused film that still reads gives its list up when a channel of that list is wanted, another list's film doesn't
+    runs = {v: Run(v) for v in (f"vod-{A}-m2", f"vod-{B}-m9")}
+    monkeypatch.setattr(iptv_vod, "_runs", runs)
+    monkeypatch.setattr(iptv, "_using", {f"vod-{A}-m2": time.time() - 60, f"vod-{B}-m9": time.time() - 60})
+    iptv_vod.film_yield("iptv-0000000001")
+    assert runs[f"vod-{A}-m2"].dead and not runs[f"vod-{B}-m9"].dead
+    runs[f"vod-{A}-m2"].dead = False
+    iptv._using[f"vod-{A}-m2"] = time.time()                                      # (being watched: it keeps its connection)
+    iptv_vod.film_yield("iptv-0000000001")
+    assert not runs[f"vod-{A}-m2"].dead
+
+
+def test_a_search_needs_no_swedish_letters_and_an_age_limit_keeps_titles_from_a_locked_device(monkeypatch, tmp_path):
+    from app import lock, quick
+    assert quick.fold("Jönssonligan & Mäster Åke – Blåbärsfälten") == "jonssonligan & master ake – blabarsfalten"
+    ix = quick.Index(["ronja rovardotter", "jonssonligan", "the jonsson gang", ""])
+    assert ix.find(["jonsson"]) == [1, 2] and ix.find(["gang", "jonsson"]) == [2] and ix.find(["x"]) == [] and ix.find([]) == []
+    assert quick.Index([]).find(["a"]) == []
+
+    def film(s, name, t, c="Movies: Swedish", a=1):
+        return {"s": s, "n": name, "y": 2020, "t": t, "a": a, "src": A, "c": c, "x": "mkv", "r": 0, "i": "", "x18": False}
+    monkeypatch.setattr(iptv, "sources", [{"id": A, "name": "Första", "kind": "xtream"}])
+    monkeypatch.setattr(iptv, "prefs", {"vod": ["m:Movies: Swedish"]})
+    monkeypatch.setattr(iptv_vod, "movies", {f"vod-{A}-m1": film(1, "Jönssonligan på Mallorca", "100", a=3), f"vod-{A}-m2": film(2, "Mördaren", "200", a=2),
+                                             f"vod-{A}-m3": film(3, "Okänd ålder", "300")})
+    monkeypatch.setattr(iptv_vod, "series", {})
+    monkeypatch.setattr(iptv_vod, "by_name", {})
+    monkeypatch.setattr(iptv_vod, "cats", {"m:Movies: Swedish": {"key": "m:Movies: Swedish", "name": "Movies: Swedish", "kind": "m", "label": "Svenska filmer", "count": 3, "x18": False}})
+    monkeypatch.setattr(iptv_vod, "_posters", {})
+    names = lambda q: [c["title"] for c in iptv_vod.api_search(q)]
+    assert names("jonssonligan") == names("JÖNSSONLIGAN mallorca") == ["Jönssonligan på Mallorca"] and names("mordaren") == ["Mördaren"]
+    assert names("a") == ["Jönssonligan på Mallorca", "Mördaren", "Okänd ålder"] and names(" ") == []     # (the newest first)
+
+    # the ratings as TMDB gives them: Sweden's first, a film's and a series' shape, words and numbers
+    assert iptv_vod._age_from("movie", {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "R"}]},
+                                                    {"iso_3166_1": "SE", "release_dates": [{"certification": ""}, {"certification": "15"}]}]}) == 15
+    assert iptv_vod._age_from("tv", {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}]}) == 17
+    assert iptv_vod._age_from("movie", {"results": [{"iso_3166_1": "SE", "release_dates": [{"certification": "Btl"}]}]}) == 0
+    assert iptv_vod._age_from("tv", {"results": []}) is None and iptv_vod._age_in_years("K-16") == 16 and iptv_vod._age_in_years("PG-13") == 13
+
+    monkeypatch.setattr(lock, "FILE", tmp_path / "lock.json")
+    monkeypatch.setattr(lock, "ROUNDS", 1000)
+    monkeypatch.setattr(lock, "_age", [None])
+    monkeypatch.setattr(lock, "age_changed", [])
+    monkeypatch.setattr(iptv_vod, "_ages", {"movie:100": [0, 7], "movie:200": [0, 15]})
+    row = lambda: [c["title"] for c in iptv_vod._items("m:Movies: Swedish")]
+    assert row() == ["Jönssonligan på Mallorca", "Mördaren", "Okänd ålder"]          # no limit chosen
+    lock.set_pin("4321")
+    lock.set_age(11)
+    assert lock.age_limit() == 11 and lock.too_old(15) and not lock.too_old(11) and not lock.too_old(None) and not lock.too_old(0)
+    assert row() == ["Jönssonligan på Mallorca", "Okänd ålder"] and names("mordaren") == []   # (a title of unknown age is shown)
+    assert iptv_vod._too_old(f"vod-{A}-m2") and not iptv_vod._too_old(f"vod-{A}-m1")
+    mark = lock._open.set(True)                                                     # a device that entered the code
+    try:
+        assert row() == ["Jönssonligan på Mallorca", "Mördaren", "Okänd ålder"] and names("mordaren") == ["Mördaren"]
+    finally:
+        lock._open.reset(mark)
+    lock.set_pin("")                                                                # the code taken away: the limit with it
+    assert lock.age_limit() == 0 and row() == ["Jönssonligan på Mallorca", "Mördaren", "Okänd ålder"]
+
+
+
+def test_a_list_s_names_are_cleaned_once_and_not_at_every_start(tmp_path, monkeypatch):
+    """300 000 names went through the clean-up at each start. The file now holds them cleaned and says so; a file
+    from before, or from another version of the clean-up, is cleaned as it is read."""
+    v = iptv_vod
+    monkeypatch.setattr(v, "_file", lambda sid: tmp_path / f"{sid}.vod.json")
+    monkeypatch.setattr(v, "movies", {})
+    monkeypatch.setattr(v, "series", {})
+    raw = {"movies": [{"s": 1, "n": "SE: Trespasses (2025)", "y": None, "i": "", "c": "[SW] SWEDISH MOVIES", "t": "", "x": "mp4", "a": 0, "r": 0}],
+           "series": []}
+    assert v._load("cccccccc", raw) is False
+    assert v.movies["vod-cccccccc-m1"]["n"] == "Trespasses" and v.movies["vod-cccccccc-m1"]["y"] == 2025
+    v._save_cleaned("cccccccc", raw)
+    kept = json.loads((tmp_path / "cccccccc.vod.json").read_text(encoding="utf-8"))
+    assert kept["clean"] == v._clean_mark() and kept["movies"][0]["n"] == "Trespasses" and kept["movies"][0]["y"] == 2025
+    assert "src" not in kept["movies"][0] and "x18" not in kept["movies"][0]
+    asked = []
+    clean = v.clean
+    monkeypatch.setattr(v, "clean", lambda name: asked.append(name) or clean(name))
+    assert v._load("cccccccc", kept) is True and asked == []          # the next start: nothing to clean
+    m = v.movies["vod-cccccccc-m1"]
+    assert (m["n"], m["y"], m["src"], m["x18"]) == ("Trespasses", 2025, "cccccccc", False)
+    kept["clean"] = "another"                                         # the clean-up was changed since
+    assert v._load("cccccccc", kept) is False and asked == ["Trespasses"]
+
+
+def test_a_film_s_copies_are_one_film_in_search_with_its_versions_on_its_page(monkeypatch, tmp_path):
+    """"About A Boy (SUB)" in two countries, "About A Boy - Un Ragazzo" and a plain one: one card in search, the
+    versions on the film's page, and a copy its list refused passed over for the next."""
+    from app import quick
+
+    def film(s, name, t, c, src=A, a=1, y=2002):
+        return {"s": s, "n": name, "y": y, "t": t, "a": a, "src": src, "c": c, "x": "mkv", "r": 0, "i": "", "x18": False}
+    films = {f"vod-{B}-m1": film(1, "About A Boy  (SUB)", "", "[NL] FILMS", B, a=5),
+             f"vod-{B}-m2": film(2, "About A Boy (SUB)", "", "[MT] MALTA MOVIES", B, a=4),
+             f"vod-{B}-m3": film(3, "About A Boy - Un Ragazzo", "", "[IT] DRAMMA ", B, a=3),
+             f"vod-{A}-m4": film(4, "About a Boy", "245", "Movies: Nordic [Multi-Sub]", a=2),
+             f"vod-{A}-m5": film(5, "About Time", "122906", "Movies: English", a=1, y=2013)}
+    monkeypatch.setattr(iptv, "sources", [{"id": A, "name": "Första", "kind": "xtream"}, {"id": B, "name": "Andra", "kind": "xtream"}])
+    monkeypatch.setattr(iptv, "prefs", {"vod": ["m:Movies: Nordic [Multi-Sub]"]})
+    monkeypatch.setattr(iptv_vod, "movies", films)
+    monkeypatch.setattr(iptv_vod, "series", {})
+    monkeypatch.setattr(iptv_vod, "by_name", {})
+    monkeypatch.setattr(iptv_vod, "_posters", {})
+    monkeypatch.setattr(iptv_vod, "_found", {})
+    monkeypatch.setattr(iptv_vod, "_refused", {})
+    monkeypatch.setattr(iptv_vod, "FOUND_FILE", tmp_path / "found.json")
+    monkeypatch.setattr(iptv_vod, "_same", {"gen": -1, "by": {}})
+    monkeypatch.setattr(iptv_vod, "cats", {f"m:{v['c']}": {"key": f"m:{v['c']}", "name": v["c"], "kind": "m", "label": v["c"], "count": 1, "x18": False}
+                                           for v in films.values()})
+    monkeypatch.setattr(iptv_vod.config, "TMDB_API_KEY", "")  # (nothing is asked outside)
+    monkeypatch.setattr(quick, "later", lambda fn, *a: fn(*a))
+    looked = []
+    monkeypatch.setattr(iptv_vod, "_look_up_later", looked.extend)
+    for k, v in films.items():  # the names without their tags, as a reading makes them
+        if v["t"]:
+            iptv_vod.by_name[("m", v["n"].casefold())] = v["t"]
+            iptv_vod.by_name[("m", "~" + iptv_vod._core(v["n"]))] = v["t"]
+
+    assert iptv_vod._core("About A Boy  (SUB)") == iptv_vod._core("About a Boy") == "about a boy"
+    names = lambda q: [c["title"] for c in iptv_vod.api_search(q)]
+    # "(SUB)" is known by its title without the tag; the Italian title isn't the same title, until its page found its id
+    assert names("about a boy") == ["About a Boy", "About A Boy - Un Ragazzo"]   # (the chosen category's copy first)
+    assert [k for _, k, _ in looked] == [f"vod-{B}-m3"]   # (looked up behind the search: the next one knows it)
+    iptv_vod.remember_id("m", films[f"vod-{B}-m3"], "245", f"vod-{B}-m3")
+    assert names("about a boy") == ["About a Boy"] and names("about") == ["About a Boy", "About Time"]
+    assert (tmp_path / "found.json").exists()  # (kept: a restart knows it)
+
+    vs = iptv_vod.versions(f"vod-{B}-m1")
+    assert [v["id"] for v in vs][0] == f"vod-{A}-m4" and len(vs) == 4   # the chosen category's first, then the newest
+    by = {v["id"]: v["label"] for v in vs}
+    assert by[f"vod-{B}-m1"] == "Nederländsk · textad" and by[f"vod-{B}-m2"] == "Maltesisk · textad"
+    assert by[f"vod-{B}-m3"] == "Italiensk · About A Boy - Un Ragazzo" and by[f"vod-{A}-m4"] == "Nordisk · flera textspråk"
+    assert all(v["list"] == "" for v in vs) and not any(v["refused"] for v in vs)   # (no two look the same: no list named)
+    assert [v["id"] for v in iptv_vod.versions(f"vod-{A}-m5")] == [f"vod-{A}-m5"]   # (one copy: its page shows no versions)
+
+    # its list refused the Italian copy: the next ask for it gets another (a free one, not refused itself)
+    assert iptv_vod._other_version(f"vod-{B}-m3") is None
+    iptv_vod._refused[f"vod-{B}-m3"] = __import__("time").time()
+    assert iptv_vod._other_version(f"vod-{B}-m3") == f"vod-{A}-m4"
+    assert [v["refused"] for v in iptv_vod.versions(f"vod-{B}-m3") if v["id"] == f"vod-{B}-m3"] == [True]

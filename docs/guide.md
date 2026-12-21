@@ -18,9 +18,10 @@ For each programme undertext uses the first of these that works:
 The search and translation start as soon as you open a programme's page or rest the pointer on it, so the
 English is usually ready before you press **Spela**.
 
-**Live channels** (Direkt) get Whisper's English as they are broadcast; the picture runs about 20 s behind
-live so the English keeps up. If the programme on air is also on SVT Play with subtitles, those are lined
-up with the broadcast and used instead.
+**Live channels** (Direkt): where the broadcast carries the programme's prepared Swedish subtitles, those are
+translated as they come. Where it has none, or only captions typed as it goes, Whisper listens and translates; the picture runs about 20 s behind live so the
+English keeps up. If the programme on air is also on SVT Play with subtitles, those are lined up with the
+broadcast and used instead.
 
 ## Settings
 
@@ -40,11 +41,15 @@ Without any subtitle key, everything uses SVT's subtitles or Whisper.
 ## Using it
 
 - **Subtitle menu** (the CC button, or C): English, Swedish or off, three sizes, and the English 0.5 s
-  earlier or later.
-- **Keyboard:** space pause/play, ← → 10 s, F full screen, C subtitles, Esc close, / search.
+  earlier or later. The language chosen is remembered on that device: with Swedish chosen, Swedish is shown wherever there is any (for an IPTV film or episode it is looked for on the subtitle sites and taken only when its words fit the English), and English otherwise.
+- **Keyboard:** space pause/play, ← → 10 s, F full screen, C subtitles, M sound off, ↑ ↓ volume, Esc close, / search.
+- **Phone:** add the page to the home screen (the browser's menu) and it opens like an app, without the address bar.
+  The lock screen and a headset's buttons show what is playing and can pause it.
 - **Granska** (`#/granska`, or "Granska texterna" in the subtitle menu) shows SVT's Swedish lines beside
   the English and flags lines that look missing, made up or different.
 - If the connection drops or undertext restarts, the player reconnects and goes on where it was.
+- **Fortsätt titta** is shared between your devices: start on the TV, go on at the phone. A device can keep
+  its own instead ("Dela inte härifrån" under Min lista).
 
 ## IPTV
 
@@ -52,9 +57,21 @@ Without any subtitle key, everything uses SVT's subtitles or Whisper.
 guide. Channels get the same live English as SVT's. An Xtream account's films and series appear as rows
 on the start page, and in A–Ö and search. A title SVT Play has too is shown from SVT Play. Channels with DRM, and video in a format the browser can't play, won't play.
 
+With more than one list, a channel or title that several have is shown once, and played from another list
+when one doesn't answer. A list usually allows one screen at a time: a second screen gets the other list's
+copy, or is asked first ("Spela här"), and the screen it took the list from is told so. What a list marks as for adults is hidden and can't be played until a code is
+entered on that device (**Hantera listor → Föräldralås**, where the code is chosen; it opens for four hours).
+An unlocked device can also set an age limit (7, 11 or 15) for locked ones, by TMDB's age ratings.
+A forgotten code: delete `data/lock.json`.
+
 The start page shows big matches that are on or start soon, read from the channels' own names and the
 guide. With nothing set up it goes by the largest leagues and what you watch; **Kanaler → Välj kanaler →
 Sport** picks leagues and teams. What was watched is kept in `data/iptv/watched.json` on your computer.
+**Sport** in the top bar lists everything that is on now in every sport and league, from all channels of all lists
+(not only the chosen groups): Formula 1, MotoGP, football from the world's leagues, NFL, tennis, golf, cycling and
+so on, the same match on several channels as one card. It reads the channels' names and the guide, leaves out repeats
+and summaries, and says "Pågår" instead of "Direkt" where the guide doesn't say that it is live. The words for the
+sports and leagues are in `app/sport_world.py`; what is on now is put together by `app/sport_live.py`.
 The team lists in `app/iptv_sport.py` are for the 2026–27 season. The photos on the matches come from
 Unsplash and Wikimedia Commons, the badges from TheSportsDB and flags from flagcdn.com: only team names are sent, a few a minute, and the
 pictures are kept in `data/iptv/teams`.
@@ -113,14 +130,18 @@ app/svt.py          SVT Play: streams and subtitles; app/browse.py: the catalogu
 app/opensubs.py, subdl.py, subsource.py, match.py, subtitles.py   subtitle sites, matching and syncing
 app/translate.py, hymt.py, translators.py                         opus-mt and Hy-MT3
 app/whisper_live.py, live_channel.py, live_subs.py                Whisper and live channels
-app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py            IPTV
+app/live_captions.py                                              SVT's live captions, translated
+app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py, lock.py   IPTV and its parental lock
+app/sport_world.py, sport_live.py                                 sports and leagues from all over, and what is on now
 app/tmdb.py, catalog.py, genres.py, trailers.py                   ratings, themed rows, categories
 app/lgtv.py         the LG TV version at /lg/
 static/web/         the web app (index.html, app.css, app.js); static/lg/ the TV layer; static/tv/ the older LG app
 tools/              setup_models.py, make_lg_ipk.py, make_release.py
 ```
 
-- Tests: `python -m pytest -q` (no keys needed).
+- Tests: `python -m pytest -q` (no keys needed). `python tools/browser_check.py` opens every page in headless
+  Edge at computer, phone and TV size against the running server, and fails on a script error, a page that
+  doesn't fit, or an answer slower than 0.1 s.
 - After changing `static/web/app.css` or `app.js`, raise their `?v=` number in `static/web/index.html`.
 - A release: push a tag such as `v1.0.1`. GitHub runs the tests, builds the Windows setup
   (`tools/make_setup.py`, Inno Setup) and the other downloads (`tools/make_release.py`), and publishes them.

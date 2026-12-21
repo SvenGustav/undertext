@@ -7,9 +7,11 @@ English sources, in order:
      lines wherever someone speaks another language).
 """
 import hashlib
+import contextvars
 import copy
 import json
 import os
+import asyncio
 import re
 from contextlib import asynccontextmanager
 import logging
@@ -21,6 +23,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+from . import net
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -31,15 +34,15 @@ from . import browse, config, live_channel, subtitles, svt, whisper_live
 from .opensubs import BadSubtitleFile, OpenSubsError, client as opensubs
 from .subdl import client as subdl
 from .subsource import client as subsource
-from . import genres, live_subs, people, searches, trailers, translate
+from . import genres, live_subs, people, progress, quick, searches, trailers, translate, youtube
 from . import hymt
 from . import match
 from . import catalog
 from . import evaluate
 from . import translators
-from . import lgtv
+from . import lgtv, lock
 from .translators import TranslateError
-from . import iptv, iptv_sport, iptv_vod, sport_pics
+from . import iptv, iptv_sport, iptv_vod, sport_live, sport_pics
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
@@ -111,6 +114,7 @@ class Job:
         self.lock = threading.Lock()
         self.tr_lock = threading.Lock()        # one translation of SVT's lines at a time (a second waits, then reuses it)
         self.tr_first: list[dict] = []         # opus-mt's first lines, from where the player starts, while the rest is done
+        self.swedish: dict | None = None       # Swedish from the subtitle sites, for what SVT has no lines for (see swedish_for)
 
     @property
     def cache(self):
@@ -159,14 +163,26 @@ def add_job(job: "Job") -> None:
 
 # ---------------------------------------------------------------- pipeline
 
+STILL_THERE = 45.0  # seconds since a player last asked about it: someone is still watching (a player asks every 15 s at least)
+
+
 def gpu_for(job: "Job | None" = None, channel: str | None = None) -> None:
-    """Only what is being watched is translated: stop Whisper for every other episode and channel."""
-    for other in list(jobs.values()):
-        if other is not job and other.transcriber and other.transcriber.running:
-            threading.Thread(target=other.transcriber.stop, daemon=True).start()
-    for name, ch in list(live_channel.channels.items()):
-        if name != channel and ch.running:
-            threading.Thread(target=ch.stop, daemon=True).start()
+    """Only what is being watched is translated: Whisper stops for every other episode and channel. But not for
+    one that another device is watching right now: the two then take turns at the GPU, a piece at a time
+    (whisper_live._gpu_lock), which it is quick enough for. Before, two viewers stopped each other's each time
+    their players asked, and neither got lines. (The device that asks has itself moved on from what it had; and
+    no more than one other is left going.)"""
+    me, now = lock.who.get(), time.time()
+    mine = job.transcriber if job is not None else live_channel.channels.get(channel or "")
+    if mine is not None and (me or not getattr(mine, "viewer", "")):
+        mine.viewer = me  # (asked from a thread of the server's own: whose it was stays)
+    others = [o.transcriber for o in list(jobs.values()) if o is not job and o.transcriber and o.transcriber.running]
+    others += [ch for name, ch in list(live_channel.channels.items()) if name != channel and ch.running]
+    watched = [t for t in others if me and getattr(t, "viewer", "") not in ("", me) and now - getattr(t, "last_seen", 0) < STILL_THERE]
+    keep = max(watched, key=lambda t: t.last_seen, default=None)
+    for t in others:
+        if t is not keep:
+            threading.Thread(target=t.stop, daemon=True).start()
 
 
 def _transcriber(job: Job) -> whisper_live.LiveTranscriber:
@@ -196,6 +212,10 @@ def use_whisper(job: Job, start_at: float | None = None) -> None:
         job.source = None
         job.status, job.message = "ready", "Copy-protected: Whisper can't hear encrypted audio, and no subtitle site had a match."
         return
+    if info.get("no_audio"):  # a guide's programme, or a YouTube video: there's nothing for Whisper to hear here
+        job.source = None
+        job.status, job.message = "ready", job.message or "No subtitle site had a match."
+        return
     if not info.get("audio_url"):
         job.status, job.message = "error", "No audio stream found for Whisper."
         return
@@ -215,8 +235,21 @@ def _file_cues(job: Job, file_id) -> list[dict]:
     prov = provider_of(file_id)
     name = f"opensubs_{file_id}.srt" if prov is opensubs else f"{prov.name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}.srt"
     path = job.cache / name
+    try:  # (a file noted as bad a day ago is asked for once more: a site that was unwell may have sent nothing)
+        if path.stat().st_size == 0 and time.time() - path.stat().st_mtime > 86400:
+            path.unlink()
+    except OSError:
+        pass
     if not path.exists():
-        path.write_text(prov.download(file_id), encoding="utf-8")
+        try:
+            text = prov.download(file_id)
+        except BadSubtitleFile:  # (empty, a broken zip, a season's pack without this episode: mostly it stays that way)
+            try:  # so it isn't fetched again today: each fetch counts against a daily limit
+                path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+            raise
+        path.write_text(text, encoding="utf-8")
     cues = subtitles.parse(path.read_text(encoding="utf-8"))
     if not cues:
         raise BadSubtitleFile("The subtitle file had no lines in it.")
@@ -281,6 +314,13 @@ def _as_long(job: Job, cues: list[dict]) -> bool:
     return bool(d) and -2 <= d - cues[-1]["e"] <= 0.06 * d
 
 
+def _length(job: Job) -> float:
+    """How long the video is, when that is measured (SVT's own, or read from a film's file): what a list or TMDB
+    says a film is about ("95 min") is no ground for telling a subtitle file's frame rate by."""
+    i = job.info or {}
+    return float(i.get("duration") or 0) if i.get("measured", not iptv_vod.is_vod(job.svt_id)) else 0.0
+
+
 def _hear(job: Job) -> None:
     """Compare the files on trial, or the chosen one, with what Whisper has heard so far. Called with job.lock held."""
     tr = job.transcriber
@@ -289,7 +329,7 @@ def _hear(job: Job) -> None:
     snap = tr.snapshot()
     heard = snap["cues"]
     if not job.trial:
-        moved = subtitles.follow(heard, job.file_cues) if job.source in DOWNLOADED else None
+        moved = subtitles.follow(heard, job.file_cues, length=_length(job)) if job.source in DOWNLOADED else None
         if moved and (len(moved) != len(job.os_cues) or any(abs(a["s"] - b["s"]) > 0.3 for a, b in zip(moved, job.os_cues))):
             _show_heard(job, moved)
         if moved and _as_long(job, job.file_cues) and sum(b - a for a, b in snap["covered"]) >= HEARD:
@@ -305,7 +345,7 @@ def _hear(job: Job) -> None:
             job.os_tried = job.os_tried and isinstance(e, BadSubtitleFile)  # a download limit: try again another time
             job.trial.pop(0)
             continue
-        moved = subtitles.follow(heard, cues)
+        moved = subtitles.follow(heard, cues, length=_length(job))
         if moved or snap["error"]:  # (Whisper can't run here: the file unchecked is better than nothing)
             job.trial, job.file_cues, job.selected_file, job.source = [], cues, file_id, provider_of(file_id).name
             job.status, job.message = "ready", ""
@@ -372,12 +412,13 @@ def listen_along(job: Job) -> None:
 _sites = ThreadPoolExecutor(max_workers=6, thread_name_prefix="subsites")
 
 
-def _site_search(p, q: str, imdb: str, i: dict, fresh: bool = False) -> list[dict]:
+def _site_search(p, q: str, imdb: str, i: dict, fresh: bool = False, lang: str = "en") -> list[dict]:
     """One site's hits, from disk when it was asked the same thing lately (not if fresh)."""
-    key = [p.name, q, imdb, i["season"], i["episode"], i["year"], i["is_series"]]
+    key = [p.name, q, imdb, i["season"], i["episode"], i["year"], i["is_series"]] + ([lang] if lang != "en" else [])
     hits = None if fresh else searches.get(key)
     if hits is None:
-        hits = p.search(q, i["season"], i["episode"], i["year"], i["is_series"], **({"imdb": imdb} if imdb else {}))
+        hits = p.search(q, i["season"], i["episode"], i["year"], i["is_series"], **({"imdb": imdb} if imdb else {}),
+                        **({"lang": lang} if lang != "en" else {}))
         searches.put(key, hits)
     return hits
 
@@ -492,6 +533,212 @@ def _pick(job: Job, auto_pick: bool) -> bool:
 
 def _speech(cues: list[dict]) -> float:
     return sum(c["e"] - c["s"] for c in cues)
+
+
+# ---------------------------------------------------------------- Swedish from the subtitle sites
+# A film or episode from an IPTV list has no lines from SVT. The same sites have Swedish files for many of them, but
+# nothing says whether one is for this version (or this episode at all). So a file is taken only when its words fit
+# the English shown: its lines are put into English here (opus-mt), and placed against the English file that was
+# heard to fit, or against what Whisper has heard, again as more is heard, like the English file itself. The answer
+# is kept beside the programme's other files: the next time it is there from the first second and no site is asked.
+SV_TRIES = 2          # files downloaded from each site, at most (they count downloads per day)
+SV_WAIT = 900.0       # seconds to wait for English to compare with (it comes as the programme is watched)
+SV_AGAIN = 20.0       # seconds between two placings of the file, while more is being heard
+SV_LATER = 900.0      # seconds until a search that couldn't be finished (a site down, no downloads left) is made again
+
+
+def _sv_file(job: Job):
+    return job.cache / "swedish.json"
+
+
+def _sv_reference(job: Job) -> tuple[list[dict], tuple, bool] | None:
+    """English known to be what is said, at the right times: (the lines, what they were made from, nothing more
+    will be heard). None while there isn't enough yet."""
+    if job.trial:
+        return None
+    if job.source in DOWNLOADED and job.os_cues and (job.sync or {}).get("verified"):
+        return job.os_cues, ("file", str(job.selected_file), job.os_version), job.settled == job.selected_file
+    tr = job.transcriber
+    if tr and job.source == "whisper":
+        snap = tr.snapshot()
+        if len(snap["cues"]) >= 25 and (snap["complete"] or sum(b - a for a, b in snap["covered"]) >= HEARD):
+            return snap["cues"], ("whisper", snap.get("version")), bool(snap["complete"])
+    return None
+
+
+def _sv_candidates(job: Job) -> tuple[list[dict], bool]:
+    """(the files to try, whether every site answered): with a site down, "none found" isn't "there is none"."""
+    i = job.info
+    if i["is_series"] and i["episode"] is None:
+        return [], True  # (the list doesn't say which episode this is)
+    ids, sure = None, True
+    try:
+        ids = catalog.ids_for_tmdb("tv" if i["is_series"] else "movie", i["tmdb"], i["title"]) if i.get("tmdb") \
+            else catalog.ids_for(i["title"], i["is_series"], i["year"])
+    except Exception as e:
+        log.info("TMDB ids for %s: %s", i["title"], e)
+        sure = False  # (searched by the list's own name only)
+    titles = [job.query or i["title"]] + ((ids or {}).get("titles") or [])
+    tries = ([("", ids["imdb"])] if ids and ids.get("imdb") else []) + [(q, "") for q in titles]
+    found: list[dict] = []
+    for q, imdb in tries:
+        asked = [(p, _sites.submit(_site_search, p, q, imdb, i, False, "sv")) for p in PROVIDERS if p.enabled]
+        for p, f in asked:
+            try:
+                hits = f.result()
+            except OpenSubsError as e:
+                log.info("Swedish subtitles: %s", e)
+                sure = False
+                continue
+            for c in hits:
+                c.setdefault("provider", p.name)
+                c["match"] = 1.0 if c.get("by_id") else max(max(match.score(t, c.get("title", ""), c.get("release", "")),
+                                                                 match.score(t, c.get("alt_title", ""))) for t in titles)
+            found += [c for c in hits if c["match"] >= match.GOOD]
+        if found:
+            break
+    out, n = [], {}
+    for c in found:  # a few from each site, in the sites' own order (human-made and popular first)
+        n[c["provider"]] = n.get(c["provider"], 0) + 1
+        if n[c["provider"]] <= SV_TRIES:
+            out.append(c)
+    return out, sure
+
+
+def _sv_english(job: Job, file_id) -> list[dict]:
+    """One Swedish file's lines in English, each with its Swedish as "sv" (kept on disk: translating takes a while).
+    Empty when the file isn't Swedish."""
+    prov = provider_of(file_id)
+    base = f"sv_{prov.name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}"
+    kept, srt = job.cache / (base + ".json"), job.cache / (base + ".srt")
+    if kept.exists():
+        return json.loads(kept.read_text(encoding="utf-8"))
+    if not srt.exists():
+        try:
+            srt.write_text(prov.download(file_id), encoding="utf-8")
+        except BadSubtitleFile as e:  # (a season's files without this episode, an empty file: not fetched again)
+            log.info("job %s: Swedish file %s: %s", job.id, file_id, e)
+            kept.write_text("[]", encoding="utf-8")
+            return []
+    cues, out = subtitles.parse(srt.read_text(encoding="utf-8")), []
+    if len(cues) >= 20 and subtitles.looks_swedish(cues):
+        english = translators.run("opus", cues)
+        if len(english) == len(cues):
+            out = [{"s": c["s"], "e": c["e"], "t": e["t"], "sv": c["t"]} for e, c in zip(english, cues)]
+    kept.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def _find_swedish(job: Job, st: dict) -> None:
+    try:
+        t0 = time.time()
+        while job.info is None or job.status in ("queued", "resolving"):  # (the player asked before the job was looked up)
+            if time.time() - t0 > 90:
+                return
+            time.sleep(0.5)
+        if not translators.available():  # nothing to compare a file with
+            st.update(state="nothing", again=time.time() + SV_LATER)
+            return
+        saved, chosen, english = _sv_file(job), None, None
+        kept = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None
+
+        def nothing() -> None:
+            saved.write_text(json.dumps({"at": time.time(), "cues": []}), encoding="utf-8")
+            st.update(state="nothing", again=time.time() + searches.NOTHING)
+
+        def for_now() -> None:
+            """Not known: a site didn't answer, or a file couldn't be fetched (the day's downloads are spent).
+            None for a while, and looked for again then (swedish_for), not written down as "there is none"."""
+            st.update(state="nothing", again=time.time() + SV_LATER)
+
+        if kept and kept.get("cues"):
+            if st["state"] != "ready":
+                st.update(state="ready", cues=kept["cues"], source=kept.get("source"), final=bool(kept.get("final")))
+                st["version"] += 1
+            if st["final"]:
+                return
+            chosen = kept.get("file")
+        elif kept and time.time() - kept.get("at", 0) < searches.NOTHING:
+            st.update(state="nothing", again=kept.get("at", 0) + searches.NOTHING)
+            return
+        files, sure = [chosen], True
+        if chosen is None:
+            found, sure = _sv_candidates(job)
+            files = [c["file_id"] for c in found]
+            if not files:
+                log.info("job %s: the sites have no Swedish subtitles for it%s", job.id, "" if sure else " (not every site answered)")
+                return nothing() if sure else for_now()
+            st["state"] = "checking"
+        seen = None
+        while _watched(job):
+            ref = _sv_reference(job)
+            if ref is None or ref[1] == seen:
+                if ref and ref[2] and st["state"] == "ready":
+                    break  # (all was heard, and the file is placed by it)
+                if st["state"] != "ready" and time.time() - t0 > SV_WAIT:
+                    return
+                time.sleep(3)
+                continue
+            lines, seen, final = ref
+            moved, read = None, 0
+            for f in files:
+                try:
+                    english = english if english and f == chosen else _sv_english(job, f)
+                except (OpenSubsError, TranslateError, ValueError) as e:
+                    log.info("job %s: Swedish file %s: %s", job.id, f, e)
+                    continue
+                read += 1
+                moved = subtitles.follow(lines, english, keep=("sv",)) if english else None
+                if moved:
+                    if chosen is None:
+                        log.info("job %s: Swedish file %s says what the English does (%d lines)", job.id, f, len(moved))
+                    chosen, files = f, [f]
+                    break
+                if chosen is None:
+                    log.info("job %s: Swedish file %s isn't this programme, or isn't Swedish", job.id, f)
+            if chosen is None:  # "there is none" only when every site answered and every file was read
+                return nothing() if sure and read == len(files) else for_now()
+            if moved:
+                cues = [{"s": round(c["s"], 2), "e": round(c["e"], 2), "t": c["sv"]} for c in moved]
+                old = st["cues"]
+                if len(cues) != len(old) or any(abs(a["s"] - b["s"]) > 0.3 for a, b in zip(cues, old)):
+                    st["cues"] = cues
+                    st["version"] += 1
+                st.update(state="ready", source=provider_of(chosen).name, final=final)
+                saved.write_text(json.dumps({"at": time.time(), "cues": st["cues"], "source": st["source"], "file": chosen,
+                                             "final": final}, ensure_ascii=False), encoding="utf-8")
+            if final and st["state"] == "ready":
+                break
+            time.sleep(SV_AGAIN if st["state"] == "ready" else 3)
+    except Exception as e:
+        log.info("job %s: Swedish subtitles couldn't be looked for: %s", job.id, e)
+    finally:
+        st["running"] = False
+        if st["state"] not in ("ready", "nothing") and job.swedish is st:
+            job.swedish = None  # nothing decided: asked again another time
+
+
+def swedish_for(job: Job, have: str = "") -> dict:
+    """Swedish for the player: {"state": "searching" | "checking" | "ready" | "nothing" | "svt", "version", "final",
+    "cues"?}. The search starts when a player first asks (someone chose Swedish), not for every programme. Until
+    "final" the player goes on telling where it is, as for English, so the file follows what is heard."""
+    if job.sv_cues:
+        return {"state": "svt", "version": "svt", "final": True}  # (SVT's own: the player has them from SVT)
+    if not iptv_vod.is_vod(job.svt_id):
+        return {"state": "nothing", "version": "none", "final": True}
+    with jobs_lock:
+        st = job.swedish
+        if st is None:
+            st = job.swedish = {"state": "searching", "cues": [], "source": None, "version": 0, "final": False, "running": False}
+        if st["state"] == "nothing" and not st["running"] and st.get("again") and time.time() > st["again"]:
+            st.update(state="searching", again=0)  # (what wasn't known then may be known now)
+        if not st["running"] and (st["state"] == "searching" or (st["state"] == "ready" and not st["final"])):
+            st["running"] = True
+            threading.Thread(target=_find_swedish, args=(job, st), daemon=True, name="swedish").start()
+    out = {"state": st["state"], "source": st["source"], "version": f"s{BOOT}{st['version']}", "final": st["final"]}
+    if st["state"] == "ready" and out["version"] != have:
+        out["cues"] = st["cues"]
+    return out
 
 
 def prepare_foreign(job: Job, open_cues: list[dict]) -> None:
@@ -798,6 +1045,12 @@ def _resolve(job: Job) -> None:
     if iptv_vod.is_vod(job.svt_id):  # a film or episode from an IPTV list
         job.status, job.message = "resolving", "Looking up the film…"
         job.info = iptv_vod.job_info(job.svt_id)
+    elif (job.svt_id or "").startswith("guide-"):  # a film or episode a channel's guide names
+        job.status, job.message = "resolving", "Looking up the programme on TMDB…"
+        job.info = live_subs.guide_info(job.svt_id, job.hints)
+    elif youtube.is_video(job.svt_id):  # a YouTube video
+        job.status, job.message = "resolving", "Looking up the video…"
+        job.info = youtube.job_info(job.svt_id, job.hints)
     else:
         job.status, job.message = "resolving", "Looking up the episode on SVT Play…"
         job.info = svt.resolve(job.url, job.svt_id, job.hints)
@@ -921,7 +1174,8 @@ def process(job: Job) -> None:
 
 
 def start(job: Job) -> None:
-    threading.Thread(target=process, args=(job,), daemon=True).start()
+    # (in the asker's context: which device it is decides whose Whisper may go on beside this one's, see gpu_for)
+    threading.Thread(target=contextvars.copy_context().run, args=(process, job), daemon=True).start()
 
 
 # ---------------------------------------------------------------- web app
@@ -952,7 +1206,7 @@ class SearchIn(BaseModel):
 
 def get_job(job_id: str) -> Job:
     job = jobs.get(job_id)
-    if not job:
+    if not job or progress._hidden(job.svt_id or ""):  # (not there for a device that hasn't entered the lock's code)
         raise HTTPException(404, "Unknown job")
     return job
 
@@ -980,29 +1234,93 @@ def check_opensubs() -> None:
         log.info("No subtitle site configured, so English comes from Whisper.")
 
 
+# A start reads the film lists for 8-16 s. A channel that is being watched needs none of that: its playlist and
+# pieces are answered as soon as the channels are read, and every other request waits here until the rest is (as
+# it waited for the server itself before). So a restart takes a channel off the screen for that much less.
+_started = threading.Event()
+_started.set()  # (cleared while a start is going on)
+_LIVE_PATH = re.compile(r"/iptv/iptv-[0-9a-f]+/")
+
+
+class _WaitForStart:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and not _started.is_set() and not _LIVE_PATH.match(scope.get("path", "")):
+            for _ in range(24000):  # (until it is done, as before when the server didn't answer: 20 min at most)
+                if _started.is_set():
+                    break
+                await asyncio.sleep(0.05)
+        return await self.app(scope, receive, send)
+
+
 def on_startup() -> None:
-    whisper_live.preload()
-    catalog.start_background()
-    iptv.start_background()
-    iptv_vod.start()  # before the saved jobs: a job for an IPTV film needs the film list loaded
+    took, t0 = [], time.time()
+
+    def step(name: str, fn) -> None:  # (what a start waits for, in the log: it has crept up before)
+        t = time.time()
+        fn()
+        took.append(f"{name} {time.time() - t:.1f}")
+    _started.clear()
+    try:
+        step("whisper", whisper_live.preload)
+        step("catalogue", catalog.start_background)
+        step("channels", iptv.start_background)
+    except BaseException:
+        _started.set()
+        raise
+
+    def rest() -> None:
+        try:
+            _start_rest(step, took, t0)
+        except Exception:
+            log.exception("The start didn't finish.")
+        finally:
+            _started.set()
+    threading.Thread(target=rest, daemon=True, name="start").start()  # (channels are answered from here on)
+
+
+def _start_rest(step, took: list, t0: float) -> None:
+    try:
+        step("films", iptv_vod.start)  # before the saved jobs: a job for an IPTV film needs the film list loaded
+    except Exception:  # (SVT, the channels and the saved jobs still start)
+        log.exception("The film lists couldn't be read: the rest starts without them.")
     threading.Timer(3, _prebuild_home).start()  # so the first visit after a restart doesn't wait ~10 s
+    t = time.time()
     try:
         saved = json.loads(JOBS_FILE.read_text(encoding="utf-8")) if JOBS_FILE.exists() else []
     except ValueError:
         log.warning("jobs.json was unreadable; starting with an empty list")
         saved = []
     if saved:
+        again = []
         for d in saved:
             job = Job(d["url"], d.get("query", ""), d["id"], d.get("created"), d.get("svt_id"), d.get("hints"))
             job.source, job.selected_file = d.get("source"), d.get("selected_file")
             job.os_tried = d.get("os_tried", False)
             job.hand_picked = d.get("hand_picked", False)
             add_job(job)
-            start(job)
-    genres.start_background()
+            again.append(job)
+
+        def bring_back() -> None:
+            # The newest first, and one after the other: all thirty at once took the start 2-7 s (thirty threads
+            # reading their lines back while the server was still starting), for jobs nobody may ask about today.
+            # Each is waited for, but not for long: one that translates or listens goes on beside the next.
+            for job in again:
+                t = threading.Thread(target=process, args=(job,), daemon=True, name="job-again")
+                t.start()
+                t.join(4)
+        threading.Thread(target=bring_back, daemon=True, name="jobs-again").start()
+    took.append(f"jobs {time.time() - t:.1f}")
+    step("genres", genres.start_background)
+    quick.later(sport_pics.small_ahead)
+    browse.keep_warm()
     threading.Thread(target=check_opensubs, daemon=True).start()
     if sys.platform == "win32":
         threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()
+        threading.Thread(target=first_in_line_loop, daemon=True, name="first-in-line").start()
+    log.info("Started in %.1f s (%s)", time.time() - t0, ", ".join(took))
     log.info("Open this in any browser on the home network: %s", lan_url())
 
 
@@ -1020,9 +1338,13 @@ async def lifespan(_app):
 app = FastAPI(title="SVT Sven Gustav: English subtitles", lifespan=lifespan)
 app.include_router(iptv.router)
 app.include_router(iptv_vod.router)
+app.include_router(youtube.router)
 app.include_router(iptv_sport.router)
+app.include_router(sport_live.router)
 app.include_router(sport_pics.router)
 app.include_router(lgtv.router)  # /lg/: the web app for old LG TVs
+app.include_router(lock.router)
+app.include_router(progress.router)  # "Fortsätt titta", from one device to the next
 
 
 class _GzipSome:
@@ -1039,6 +1361,8 @@ class _GzipSome:
 
 
 app.add_middleware(_GzipSome)
+app.add_middleware(lock.Middleware)  # whether the device asking has entered the parental lock's code
+app.add_middleware(_WaitForStart)
 
 # ---------------------------------------------------------------- keep the PC awake while watching
 
@@ -1073,6 +1397,29 @@ def keep_awake_loop() -> None:
         time.sleep(20)
 
 
+def first_in_line_loop() -> None:
+    """While someone watches, this server's work goes before the PC's other programs, and back to its usual place
+    two minutes after. Other programs taking every core (test runs, a virtual machine) left the lines for a live
+    channel late, the TV's pages slow and a start three minutes long. Its own priority only: nothing else on the
+    PC is touched."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    first = False
+    while True:
+        want = time.time() - last_watch < 120
+        if want != first:
+            ok = k32.SetPriorityClass(k32.GetCurrentProcess(), 0x8000 if want else 0x20)  # above normal / normal
+            log.info("Someone is watching: this server goes first." if want else "Nobody is watching: back in line.") if ok else None
+            first = want
+        time.sleep(5)
+
+
 def lan_url() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -1096,12 +1443,20 @@ def api_info():
 def api_queue():
     with jobs_lock:
         listed = sorted((j for j in jobs.values() if not j.prepared), key=lambda j: -j.created)
-    return [j.summary() for j in listed]
+    return [j.summary() for j in listed if not progress._hidden(j.svt_id or "")]
+
+
+def _not_for_this_device(id: str) -> None:
+    """A channel or film for adults, asked for by a device that hasn't entered the parental lock's code."""
+    c = iptv.channels.get(id or "")
+    if progress._hidden(id or ""):
+        raise HTTPException(404, "Not found.")
 
 
 @app.post("/api/queue")
 def api_add(body: QueueIn):
     """Get (or start) English subtitles for a video: by the id the TV app plays, or by an svtplay.se link."""
+    _not_for_this_device(body.svt_id)
     url = body.url.strip()
     if not body.svt_id and "svtplay.se" not in url:
         raise HTTPException(400, "Paste an svtplay.se link.")
@@ -1203,6 +1558,13 @@ def api_cues(job_id: str, pos: float | None = None, have: str = ""):
     return out
 
 
+@app.get("/api/jobs/{job_id}/swedish")
+def api_swedish(job_id: str, have: str = ""):
+    job = get_job(job_id)
+    job.view_at = time.time()
+    return swedish_for(job, have)
+
+
 @app.post("/api/live/{channel}/leave")
 def api_live_leave(channel: str):
     """The player left the channel: stop following it now rather than a minute later (it frees the GPU and,
@@ -1210,7 +1572,7 @@ def api_live_leave(channel: str):
     ch = live_channel.channels.get(channel) if live_channel.CHANNEL_RE.match(channel) else None
     if ch and ch.running:
         threading.Thread(target=ch.stop, daemon=True).start()
-    iptv.released(channel)  # reading ahead may use the connection again
+    iptv.left(channel)  # reading ahead may use the connection again
     return {"ok": True}
 
 
@@ -1220,12 +1582,16 @@ def api_live_cues(channel: str, pos: float | None = None, have: str = ""):
     time of the frame the player shows (left out while English isn't the chosen track)."""
     if not live_channel.CHANNEL_RE.match(channel):
         raise HTTPException(404, "Unknown channel.")
+    _not_for_this_device(channel)
     ch = live_channel.get_channel(channel)
     if pos is not None and abs(pos - time.time()) > 3 * 3600:
         raise HTTPException(400, "pos must be wall-clock Unix seconds.")
     # Real subtitles (or SVT's translated text) need a subtitle site or the translation model.
-    real = live_subs.get(channel, live_job) if (subs_enabled() or translate.available()) and not channel.startswith("iptv-") else None
+    real = live_subs.get(channel, live_job) if subs_enabled() or translate.available() else None
     found = real.output(pos) if real else None
+    if found and pos is not None and real.keeps_listening():
+        gpu_for(channel=channel)  # Whisper goes on listening, to notice an advert break
+        ch.ensure(pos)
     if found:
         # Real subtitles placed on the broadcast clock: Whisper isn't needed (it stops by itself).
         out = {"source": found["source"], "status": "ready", "cues": found["cues"], "version": f"{BOOT}{found['version']}",
@@ -1241,6 +1607,8 @@ def api_live_cues(channel: str, pos: float | None = None, have: str = ""):
         real.poke(ch.snapshot)  # find / place this programme's subtitles, and notice when it changes
     if real:
         out["real"] = real.status()
+        if ch.caps is not None:
+            ch.caps.about = out["real"].get("programme") or ""  # (what the programme is, for Hy-MT3)
     if out["version"] == have:
         del out["cues"]
     return out
@@ -1342,10 +1710,27 @@ _home = {"at": 0.0, "body": None}
 _home_lock = threading.Lock()
 
 
+HOME_TV = 40  # cards in a row, for the TV
+
+
+def _home_part(body: bytes, start: int, n: int) -> dict:
+    """A few of the start page's rows, without what the TV doesn't draw. An LG TV from 2017 reads 1 KB of an
+    answer in about 15 ms (its own reports say so): the whole page, 350 KB, stopped it for five seconds."""
+    kept = _home.get("part")
+    if not kept or kept[0] is not body:
+        d = json.loads(body)
+        lean = [{**r, "items": [{k: v for k, v in c.items() if k != "blur" and v is not None} for c in r["items"][:HOME_TV]]}
+                for r in d["rows"]]
+        kept = _home["part"] = (body, d.get("hero") or [], lean)
+    _, hero, lean = kept
+    return {"hero": hero if start <= 0 else [], "rows": lean[max(0, start):max(0, start) + n], "more": max(0, len(lean) - max(0, start) - n)}
+
+
 @app.get("/api/browse/home")
-def browse_home():
+def browse_home(rows: int = 0, start: int = 0):
     """The start page's rows, kept ready: built again in the background once a minute old, so no visit
-    waits for SVT (~1.5 s when its copy expires) or for turning 1,200 cards into JSON (~0.2 s)."""
+    waits for SVT (~1.5 s when its copy expires) or for turning 1,200 cards into JSON (~0.2 s).
+    rows, start: only that many rows from there on (the TV asks for a few at a time)."""
     if _home["body"] is None:
         with _home_lock:
             if _home["body"] is None:
@@ -1360,6 +1745,8 @@ def browse_home():
             finally:
                 _home_lock.release()
         threading.Thread(target=again, name="home", daemon=True).start()
+    if rows > 0:
+        return _home_part(_home["body"], start, rows)
     return Response(_home["body"], media_type="application/json")
 
 
@@ -1368,6 +1755,22 @@ def _prebuild_home() -> None:
         browse_home()
     except Exception as e:
         log.info("start page not built ahead: %s", e)
+    try:
+        people.listing(genres.titles(), "", "", 0, 1)  # who matters in it: most of a second, once
+    except Exception as e:
+        log.info("people not ranked ahead: %s", e)
+    try:
+        _ao_letters()
+    except Exception as e:
+        log.info("A–Ö not put together ahead: %s", e)
+    try:
+        iptv_sport.current()  # today's matches: a channel opened after a start waited 0.1-0.9 s for them
+        iptv_sport.keep_fresh()
+        sport_live.current()  # (and what is on now in every sport: the Sport page opens at once)
+        sport_live.keep_fresh()
+        iptv._seek_ids("a", time.time(), 1)  # what a channel search looks in: the first one after a start took 0.1 s
+    except Exception as e:
+        log.info("matches not put together ahead: %s", e)
 
 
 def _home_json() -> bytes:
@@ -1405,6 +1808,8 @@ def browse_title(path: str):
     e = catalog.entry(d.get("path"))
     if e:
         d["rating"], d["votes"] = e["rating"], e["votes"]
+    kind, _, tid = (catalog.key_of(d.get("path")) or "").partition(":")
+    d["iptv"] = iptv_vod.copy_of(kind, tid)  # (played instead when SVT has no stream for it: not out yet, or gone)
     return d
 
 
@@ -1426,7 +1831,7 @@ def eval_list():
     """Programmes with English lines to look at, newest first."""
     out = []
     for j in sorted(list(jobs.values()), key=lambda j: -j.created):
-        if not j.info:
+        if not j.info or progress._hidden(j.svt_id or ""):
             continue
         w, _ = _whisper_lines(j)
         if not w and j.source not in TEXT_SOURCES:
@@ -1556,6 +1961,7 @@ def people_list(job: str = "", q: str = "", offset: int = 0, limit: int = 60):
 def people_of(path: str = "", id: str = ""):
     """The cast and crew of an SVT programme (path) or a film or series of the lists (id)."""
     kind, tid = "", ""
+    _not_for_this_device(id)
     if id in iptv_vod.movies:
         kind, tid = "movie", iptv_vod.film_info(id)["tmdb"]
     elif id in iptv_vod.series:
@@ -1583,24 +1989,25 @@ def browse_category_pics():
 
 
 @app.get("/api/browse/themes")
-def browse_themes():
-    """The themed rows there are now, for the Kategorier page."""
+def browse_themes(lean: int = 0):
+    """The themed rows there are now, for the Kategorier page. lean: their names only (the TV asks for each
+    row's programmes as it draws the row)."""
     out, used = [], set()
     for r in catalog.themes():
         # Each tile its own picture: the best-rated programme not already on an earlier tile.
         pick = next((x for x in r["items"] if x["path"] not in used), r["items"][0])
         used.add(pick["path"])
         out.append({"id": r["theme"], "title": r["title"], "count": r["count"], "img": pick.get("img"),
-                    "items": r["items"]})
+                    "items": [] if lean else r["items"]})
     return out
 
 
 @app.get("/api/browse/theme/{theme_id}")
-def browse_theme(theme_id: str):
+def browse_theme(theme_id: str, n: int = 0):
     rows = catalog.themes(full=True, only=theme_id)
     if not rows:
         raise HTTPException(404, "No such theme (or not enough programmes for it yet).")
-    return rows[0]
+    return {**rows[0], "items": rows[0]["items"][:n]} if n > 0 else rows[0]
 
 
 @app.get("/api/browse/category/{cat_id}")
@@ -1609,7 +2016,10 @@ def browse_category(cat_id: str):
 
 
 @app.get("/api/browse/search")
-def browse_search(q: str = ""):
+def browse_search(q: str = "", fast: int = 0):
+    """fast: the programmes whose name matches, from what is known already (at once); else SVT's own search."""
+    if fast:
+        return _browse(lambda: [{**x, "img": catalog.picture_of(x["path"])} for x in browse.search_names(q)])
     return _browse(browse.search, q)
 
 
@@ -1619,9 +2029,83 @@ def catalog_status():
 
 
 @app.get("/api/browse/programs")
-def browse_programs():
-    """Every programme A–Ö, each with its picture once the catalogue knows it."""
-    return [{**g, "items": [{**x, "img": catalog.picture_of(x["path"])} for x in g["items"]]} for g in _browse(browse.programs)]
+def browse_programs(request: Request):
+    """Every programme A–Ö, each with its picture once the catalogue knows it (kept ready: 3 000 of them)."""
+    try:
+        groups = browse.programs()
+    except svt.SvtError as e:
+        raise HTTPException(502, str(e))
+    # (One version: the list is renewed each hour and the catalogue fills for a while after a start, and neither
+    #  is worth making 3 000 cards anew inside someone's request. Made again behind an answer, every five minutes.)
+    return quick.answer(request, ("svt-programs",), bool(groups), lambda: [
+        {**g, "items": [{**x, "img": catalog.picture_of(x["path"])} for x in g["items"]]} for g in _browse(browse.programs)], fresh=300, keep=6 * 3600)
+
+
+_AO_ORDER = "ABCDEFGHIJKLMNOPQRSTUVWXYZÅÄÖ#"
+_AO_FOLD = str.maketrans({"É": "E", "È": "E", "Ê": "E", "Ü": "U", "Ú": "U", "Æ": "Ä", "Ø": "Ö"})
+_AO_SORT = str.maketrans({"å": "{", "ä": "|", "ö": "}", "é": "e", "è": "e", "ü": "u", "æ": "|", "ø": "}"})  # (å ä ö after z)
+_ao = {"at": 0.0, "letters": {}}
+_ao_lock = threading.Lock()
+
+
+def _ao_letters() -> dict[str, list]:
+    """Everything A–Ö from SVT Play and the chosen IPTV categories, by first letter, as short rows:
+    [title, link, 1 for IPTV, 1 for a series]. Kept for five minutes; after that the list there is is given
+    once more while a new one is put together behind it (0.1 s for 9 000 titles, which nobody waits for)."""
+    if _ao["letters"]:
+        if time.time() - _ao["at"] >= 300 and not _ao.get("making"):
+            _ao["making"] = True
+            threading.Thread(target=_ao_make, daemon=True).start()
+        return _ao["letters"]
+    return _ao_make()
+
+
+def _ao_make() -> dict[str, list]:
+    try:
+        return _ao_build()
+    except Exception as e:
+        if not _ao["letters"]:
+            raise
+        log.info("A–Ö not put together anew: %s", e)
+        return _ao["letters"]
+    finally:
+        _ao["making"] = False
+
+
+def _ao_build() -> dict[str, list]:
+    with _ao_lock:
+        if time.time() - _ao["at"] < 300 and _ao["letters"]:
+            return _ao["letters"]
+        by: dict[str, list] = {}
+
+        def add(title: str, href: str, src: int, kind: str) -> None:
+            c = (title or "#")[:1].upper().translate(_AO_FOLD)
+            by.setdefault(c if c in _AO_ORDER[:-1] else "#", []).append([title, href, src, 1 if re.search("Series|Show", kind or "") else 0])
+        for g in browse.programs():
+            for x in g["items"]:
+                add(x["title"], "#/titel" + x["path"], 0, x.get("type"))
+        try:
+            for x in lock.as_locked(iptv_vod.api_ao):  # (kept for every device)
+                add(x["title"], x["href"], 1, x.get("type"))
+        except Exception as e:  # SVT's list alone
+            log.info("A–Ö without the IPTV list: %s", e)
+        for items in by.values():
+            items.sort(key=lambda t: t[0].lower().translate(_AO_SORT))
+        _ao.update(at=time.time(), letters={k: by[k] for k in _AO_ORDER if k in by})
+        return _ao["letters"]
+
+
+@app.get("/api/browse/ao")
+def browse_ao(letter: str = ""):
+    """A–Ö for the TV, a letter at a time (the two whole lists are 1.7 MB, which it can't read): without a
+    letter, each letter with how many it has [SVT series, SVT other, IPTV series, IPTV other]."""
+    try:
+        letters = _ao_letters()
+    except svt.SvtError as e:
+        raise HTTPException(502, str(e))
+    if letter:
+        return {"letter": letter, "items": letters.get(letter, [])}
+    return [{"letter": k, "n": [sum(1 for t in v if t[2] == s and t[3] == k2) for s in (0, 1) for k2 in (1, 0)]} for k, v in letters.items()]
 
 
 @app.get("/api/browse/channels")
@@ -1634,7 +2118,7 @@ def svtproxy(path: str, request: Request):
     """svtplay.se pages for the app's fallback data path (that site sends no CORS headers)."""
     url = "https://www.svtplay.se/" + path + (f"?{request.url.query}" if request.url.query else "")
     try:
-        r = httpx.get(url, headers=svt.UA, timeout=20, follow_redirects=True)
+        r = net.get(url, headers=svt.UA, timeout=20, follow_redirects=True)
     except httpx.HTTPError as e:
         raise HTTPException(502, f"svtplay.se unreachable: {e}")
     return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "text/html"))

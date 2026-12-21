@@ -5,6 +5,7 @@ import threading
 import time
 
 import httpx
+from . import net
 
 from . import config
 
@@ -29,7 +30,7 @@ class Tmdb:
         if self._client is None:
             key = config.TMDB_API_KEY
             bearer = len(key) > 60  # the long "API Read Access Token"; the short "API Key" goes as a parameter
-            self._client = httpx.Client(base_url=API, timeout=20,
+            self._client = net.client(base_url=API, timeout=20,
                                         headers={"Accept": "application/json", **({"Authorization": f"Bearer {key}"} if bearer else {})},
                                         params={} if bearer else {"api_key": key})
         return self._client

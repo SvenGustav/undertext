@@ -39,6 +39,8 @@ SUBSOURCE_API_KEY = os.environ.get("SUBSOURCE_API_KEY", "")
 
 # TMDB (themoviedb.org), for ratings and themed rows: a free "API Key" or "API Read Access Token".
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
+# YouTube Data API (free, from a Google Cloud project), for searching YouTube. Without it a pasted link still plays.
+YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "")
 # Translating SVT's Swedish subtitles (optional; the local opus-mt model works without either)
 
 # Whisper. large-v3 supports the sv->en "translate" task well; the turbo

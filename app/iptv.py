@@ -16,6 +16,8 @@ Modelled on what iptvnator (github.com/4gray/iptvnator, MIT) offers for live TV,
 """
 from __future__ import annotations
 
+import contextvars
+import functools
 import gzip
 import hashlib
 import json
@@ -25,6 +27,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -35,11 +38,12 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from . import net
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import config
+from . import config, kept, lock, quick
 
 log = logging.getLogger("iptv")
 
@@ -85,19 +89,122 @@ def idle_for() -> float:
     return time.time() - _last_use[0]
 
 
+_users: dict[str, str] = {}             # channel or film id -> the address of the device that asked for it
+_watchers: dict[str, dict[str, float]] = {}  # channel or film id -> {a device watching it: when it last asked}
+# Whose turn a list's one connection is: what was started on it last, and by which device. While that is being
+# watched, another screen's player that still asks for something else from the list is told so (409) instead of
+# being let in: before, each of the two took the connection back with every piece it asked for, and neither played.
+_held: dict[str, tuple[str, str]] = {}  # list id -> (the channel or film, the device that started it)
+_turn_lock = threading.Lock()
+taken_hooks: list = []                  # called with the id when a device takes a list over: what else reads it stops
+
+
+def lost(what: str) -> str:
+    """What another screen is playing from this one's list, when that screen has the list's turn ("" otherwise)."""
+    held = _held.get(list_of(what))
+    if not held or held[0] == what:
+        return ""
+    if held[1] == lock.who.get() and not watched_by_others(held[0]):
+        return ""  # the same device changing channel: its own turn (unless another screen is watching that with it)
+    return held[0] if time.time() - _using.get(held[0], 0) < 15 else ""
+
+
+def take(what: str) -> None:
+    """The device asking chose to play this, whatever else its list is playing (it was asked "Spela här?")."""
+    sid = list_of(what)
+    if not sid:
+        return
+    now, me = time.time(), lock.who.get()
+    with _turn_lock:
+        _held[sid] = (what, me)
+        _using[what], _users[what] = now, me  # (its turn from now, before its first piece is asked for)
+        _watchers.setdefault(what, {})[me] = now
+    for f in list(taken_hooks):
+        try:
+            f(what)
+        except Exception:
+            log.exception("taking the list over for %s", what)
+
+
 def using(what: str) -> None:
-    _using[what] = time.time()
+    """A player asks for a piece of this. Answered 409 when another screen has its list's turn."""
+    now, me, sid = time.time(), lock.who.get(), list_of(what)
+    with _turn_lock:  # (asked and noted in one go: a piece asked for just as another screen takes the list doesn't take it back)
+        other = lost(what)
+        if not other:
+            held = _held.get(sid)
+            _using[what] = now
+            _users[what] = me
+            _watchers.setdefault(what, {})[me] = now
+            if len(_watchers) > 300:  # (what nobody has asked for in a minute)
+                for k in [k for k, w in list(_watchers.items()) if all(now - t > 60 for t in w.values())]:
+                    _watchers.pop(k, None)
+            if sid and (not held or held[0] != what or not watched_by_others(what)):
+                _held[sid] = (what, me)  # the list was free, or this device moved on to this: its turn
+    if other:
+        raise HTTPException(409, f"Listan används på en annan skärm ({name_of(other)}).")
     claim(what)
 
 
+def watched_by_others(what: str) -> bool:
+    """Whether a device other than the one asking is watching it too (two screens on one film or channel share
+    its connection)."""
+    now, me = time.time(), lock.who.get()
+    return any(d != me and now - t < 15 for d, t in list(_watchers.get(what, {}).items()))
+
+
 def released(what: str) -> None:
+    """The device asking left it. It stays in use while another screen is watching the same thing."""
+    _watchers.get(what, {}).pop(lock.who.get(), None)
+    if watched_by_others(what):
+        return
+    _watchers.pop(what, None)
     _using.pop(what, None)
+    _users.pop(what, None)
+    sid = list_of(what)
+    if _held.get(sid, ("",))[0] == what:
+        _held.pop(sid, None)
 
 
 def busy(but: str = "") -> bool:
     """A player (here or on another screen) used the connection for something else in the last 15 s."""
     now = time.time()
     return any(k != but and now - t < 15 for k, t in list(_using.items()))
+
+
+def list_of(what: str) -> str:
+    """The list a channel, film or episode comes from."""
+    c = channels.get(what)
+    if c:
+        return c["source"]
+    m = re.match(r"(?:vod|ser)-([0-9a-f]{8})-", what or "")
+    return m.group(1) if m else ""
+
+
+def used_by(sid: str, but=()) -> str:
+    """What another screen played from this list in the last 15 s (a film's or a channel's id), "" when nothing:
+    the list has one connection, and opening one more thing from it would cut that off. What the device asking
+    played itself doesn't count: it is leaving that (zapping) and the word of it may be a moment behind."""
+    now, me = time.time(), lock.who.get()
+    for k, t in list(_using.items()):
+        if now - t < 15 and k not in but and list_of(k) == sid:
+            w = _watchers.get(k)  # (every screen on it, not only the one that asked last: two may share a channel)
+            if any(d != me and now - at < 15 for d, at in list(w.items())) if w else not (me and _users.get(k) == me):
+                return k
+    return ""
+
+
+def in_use(sid: str, but=()) -> bool:
+    return bool(used_by(sid, but))
+
+
+def name_of(what: str) -> str:
+    """What to call a channel, film or episode that is playing somewhere."""
+    c = channels.get(what)
+    if c:
+        return _strip(c["name"])[0]
+    from . import iptv_vod  # noqa: films and series register themselves there
+    return iptv_vod.name_of(what)
 
 
 _channel_ahead = [0.0]  # when a channel was last read ahead (a pointer rests on it: it is about to play)
@@ -183,7 +290,7 @@ def parse_m3u(text: str) -> tuple[list[str], list[dict]]:
 
 
 def _get(url: str, **kw) -> httpx.Response:
-    r = httpx.get(url, headers={"User-Agent": UA}, follow_redirects=True, timeout=kw.pop("timeout", 60), **kw)
+    r = net.get(url, headers={"User-Agent": UA}, follow_redirects=True, timeout=kw.pop("timeout", 60), **kw)
     r.raise_for_status()
     return r
 
@@ -242,6 +349,15 @@ def _source(sid: str) -> dict:
     raise HTTPException(404, "No such playlist.")
 
 
+def _chosen_renamed() -> None:
+    """Groups chosen under the name a list gave them ("EU | SWEDEN SPORT") stay chosen under the tidy one."""
+    g = prefs.get("groups")
+    if g and any(_BAR_GROUP.match(x) and " - " not in x for x in g):
+        names = _country_names("")
+        prefs["groups"] = sorted({tidy_group(x, names) for x in g})
+        save_prefs()
+
+
 def refresh(src: dict, guide_too: bool = True, names_only: bool = False) -> None:
     """Read the playlist again (and the programme guide). names_only: just the channels, between the full
     reads; a failure then changes nothing."""
@@ -251,18 +367,21 @@ def refresh(src: dict, guide_too: bool = True, names_only: bool = False) -> None
     try:
         loader = _load_xtream if src["kind"] == "xtream" else _load_m3u
         guides, items = loader(src)
-        with _lock:
-            for cid in [k for k, c in channels.items() if c["source"] == src["id"]]:
-                del channels[cid]
-            for c in items:
-                c["source"] = src["id"]
-                channels[c["id"]] = c
-            _changed()
-            src.update(count=len(items), error=None, guide_urls=guides, names_at=time.time())
-            if not names_only:
-                src["refreshed"] = time.time()
-            (DIR / f"{src['id']}.channels.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-            _save_sources()
+        with _fam_making:  # (who asks for the families meanwhile gets them as they were)
+            with _lock:
+                items = _tidy(items, src["id"])
+                for cid in [k for k, c in channels.items() if c["source"] == src["id"]]:
+                    del channels[cid]
+                for c in items:
+                    c["source"] = src["id"]
+                    channels[c["id"]] = c
+                _changed()
+                src.update(count=len(items), error=None, guide_urls=guides, names_at=time.time())
+                if not names_only:
+                    src["refreshed"] = time.time()
+                (DIR / f"{src['id']}.channels.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+                _save_sources()
+            _make_families()
         log.info("playlist %s: %d channels", src["name"], len(items))
     except Exception as e:
         log.warning("playlist %s failed: %s", src.get("name"), _scrub(str(e), src))
@@ -357,8 +476,16 @@ def _read_xmltv(f, by_id, by_name, xml_to_ours, out, now) -> None:
                 if a and b and b > now - GUIDE_BACK and a < now + GUIDE_AHEAD:
                     title = (el.findtext("title") or "").strip()
                     desc = (el.findtext("desc") or "").strip()[:400]
+                    # What says which film or episode it is (for finding its subtitles, live_subs.py)
+                    more = {k: v for k, v in (
+                        ("sub", (el.findtext("sub-title") or "").strip()[:200]),
+                        ("date", (el.findtext("date") or "").strip()[:8]),
+                        ("cat", " / ".join((c.text or "").strip() for c in el.findall("category"))[:120]),
+                        ("ep", next(((e.text or "").strip() for e in el.findall("episode-num") if e.get("system") == "xmltv_ns"), "")),
+                        ("onscreen", next(((e.text or "").strip()[:40] for e in el.findall("episode-num") if e.get("system") != "xmltv_ns"), "")),
+                    ) if v}
                     for cid in ours:
-                        out.setdefault(cid, []).append([a, b, title, desc])
+                        out.setdefault(cid, []).append([a, b, title, desc] + ([more] if more else []))
             el.clear()
 
 
@@ -371,7 +498,7 @@ def refresh_guide(src: dict) -> None:
     for url in urls[:3]:
         path = DIR / f"{src['id']}.guide"
         try:
-            with httpx.stream("GET", url, headers={"User-Agent": UA}, follow_redirects=True, timeout=180) as r:
+            with net.stream("GET", url, headers={"User-Agent": UA}, follow_redirects=True, timeout=180) as r:
                 r.raise_for_status()
                 with open(path, "wb") as f:
                     for chunk in r.iter_bytes(1 << 16):
@@ -421,13 +548,14 @@ def start_background() -> None:
     for s in sources:
         f = DIR / f"{s['id']}.channels.json"
         if f.exists():
-            for c in json.loads(f.read_text(encoding="utf-8")):
+            for c in _tidy(json.loads(f.read_text(encoding="utf-8")), s["id"]):
                 c["source"] = s["id"]
                 channels[c["id"]] = c
             _changed()
         g = DIR / f"{s['id']}.guide.json"
         if g.exists():
             guide.update(json.loads(g.read_text(encoding="utf-8")))
+    _chosen_renamed()
     threading.Thread(target=_upkeep, daemon=True, name="iptv-upkeep").start()
 
 
@@ -439,6 +567,13 @@ def _has_events(src: dict) -> bool:
 
 
 def _upkeep() -> None:
+    families()  # (made before the first page asks)
+    try:  # and the chosen channels once, as a page asks for them: the first to open Kanaler after a start doesn't wait
+        if channels:
+            api_channels(pick=1)
+            _seek_again("x", time.time())
+    except Exception as e:
+        log.info("the channel list wasn't made ahead: %s", e)
     while True:
         for s in list(sources):
             try:
@@ -499,14 +634,17 @@ def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = None, playlist: str = "index") -> str:
+def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = None, playlist: str = "index",
+            mp4: bool = False) -> str:
     """A playlist with every address pointing back here; a media playlist also gets wall-clock times.
     A segment is named by its place in the stream (`playlist` and its sequence number), not by the
     provider's address for it, so the player sees the same name on every reload (hls.js stops when the
-    same segment number has another address: "media sequence mismatch")."""
+    same segment number has another address: "media sequence mismatch").
+    With `mp4`, MPEG-TS pieces are named as MP4 ones, which this PC makes of them (see "MP4 pieces")."""
     lines = text.splitlines()
     master = any(l.startswith(("#EXT-X-STREAM-INF", "#EXT-X-MEDIA:")) for l in lines)
     out: list[str] = []
+    mp4 = mp4 and mp4_wanted(cid)
 
     def local(uri: str, kind: str, key: str | None = None) -> str:
         full = urljoin(base, uri)
@@ -515,11 +653,12 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
         return f"/iptv/{cid}/{kind}/{_token(full, headers, key)}{ext}"
 
     if master:
+        q = "?mp4=1" if mp4 else ""
         for l in lines:
             if l.startswith("#") and 'URI="' in l:
-                l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "m")}"', l)
+                l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "m")}{q}"', l)
             elif l and not l.startswith("#"):
-                l = local(l, "m")
+                l = local(l, "m") + q
             out.append(l)
         return "\n".join(out) + "\n"
 
@@ -552,14 +691,32 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
         if len(known) > 3000:
             for s in sorted(known)[:-2000]:
                 del known[s]
+    # As MP4: only plain MPEG-TS pieces (not ones already MP4, encrypted, or parts of one long file).
+    uris = [l.strip() for l in lines if l and not l.startswith("#")]
+    mp4 = bool(mp4 and segs and uris and not any(l.startswith(("#EXT-X-MAP:", "#EXT-X-BYTERANGE:")) or
+                                                  (l.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in l) for l in lines)
+               and all(re.search(r"\.(m4s|mp4|m4v|m4a|cmf[av]?|aac|vtt|webvtt)$", urlparse(urljoin(base, u)).path) is None for u in uris))
+    if mp4:  # the piece the player starts with (as in _segs_ahead) gives the header all the pieces share
+        target = next((float(l.split(":", 1)[1] or 10) for l in lines if l.startswith("#EXT-X-TARGETDURATION:")), 10.0)
+        at, first = max(0.0, sum(d for _, d in segs) - 5 * target), 0
+        while first < len(uris) - 1 and first < len(segs) - 1 and at >= segs[first][1]:
+            at -= segs[first][1]
+            first += 1
+        seed = urljoin(base, uris[first])
+        _mp4_state(cid, playlist)["seed"] = (seed, lambda: _piece_bytes(seed, headers))
     k = 0
     for i, l in enumerate(lines):
+        if mp4 and i == segs[0][0]:
+            out.append(f'#EXT-X-MAP:URI="/iptv/{cid}/f/init-{playlist}.mp4"')
         if i in starts:
             out.append(f"#EXT-X-PROGRAM-DATE-TIME:{_iso(starts[i])}")
         if l.startswith(("#EXT-X-MAP:", "#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")) and 'URI="' in l:
             l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "s")}"', l)
         elif l and not l.startswith("#"):
-            l = local(l, "s", f"{cid}|{playlist}|{seq + k}")
+            if mp4:
+                l = f"/iptv/{cid}/f/{_token(urljoin(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
+            else:
+                l = local(l, "s", f"{cid}|{playlist}|{seq + k}")
             k += 1
         out.append(l)
     return "\n".join(out) + "\n"
@@ -567,7 +724,7 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
 
 def _fetch_playlist(url: str, headers: dict) -> tuple[str | None, str]:
     """(playlist text, final address), or (None, address) when the address isn't a playlist."""
-    with httpx.Client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
+    with net.client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
         with c.stream("GET", url) as r:
             if r.status_code >= 400:
                 raise HTTPException(502, f"The channel answered {r.status_code}.")
@@ -588,14 +745,26 @@ def audio_playlist_url(cid: str) -> str:
     """For the live transcriber (live_channel.py): an address on this PC for a media playlist of
     the channel with its audio, carrying wall-clock times."""
     c = channel(cid)
-    text, final = _fetch_playlist(c["url"], c["headers"])
+    hit = _seen_pl.get(cid)
+    text, final = (hit[1], hit[2]) if hit and time.time() - hit[0] < SEEN_FOR else _fetch_playlist(c["url"], c["headers"])
     local = f"http://127.0.0.1:{config.PORT}"
     if text is None:
         _remux_start(cid)
         return f"{local}/iptv/{cid}/r/index.m3u8"
-    if "#EXT-X-STREAM-INF" not in text:
-        return f"{local}/iptv/{cid}/m/{_token(final, c['headers'])}.m3u8"
-    best = None  # an audio rendition (the default one first), else the smallest variant
+    return f"{local}/iptv/{cid}/a.m3u8"
+
+
+# The address the provider's playlist ends up at stops answering after about a minute (509) while the player's own
+# reloads, each asked from the start, go on working. The transcriber used to follow that one address: its text
+# stopped a minute into every channel, and the player then held the picture to wait for it. Now it reads what the
+# player's reloads fetched, so it asks the provider for no playlist of its own while someone watches.
+_seen_pl: dict[str, tuple[float, str, str]] = {}  # channel -> (when, its playlist as last read, the address that gave it)
+SEEN_FOR = 12.0
+
+
+def _audio_variant(text: str, final: str) -> str:
+    """From a master playlist: the address of an audio rendition (the default one first), else of the smallest variant."""
+    best = None
     lines = text.splitlines()
     for l in lines:
         if l.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in l:
@@ -613,7 +782,327 @@ def audio_playlist_url(cid: str) -> str:
                     best = (score, urljoin(final, lines[i + 1].strip()))
     if best is None:
         raise RuntimeError("The channel's playlist has no streams.")
-    return f"{local}/iptv/{cid}/m/{_token(best[1], c['headers'])}.m3u8"
+    return best[1]
+
+
+# ---------------------------------------------------------------- MP4 pieces
+# An old TV's browser unpacks MPEG-TS in script, and far slower than the stream plays: the LG TV needed 24 s for
+# each 12 s piece of a 1080p channel, so the picture stopped again and again. Asked with ?mp4=1, a playlist names
+# its pieces /iptv/<channel>/f/<name>.mp4, and this PC repackages each one as fragmented MP4 (picture and sound
+# untouched), which the TV hands to its decoder as it is, like SVT's own streams.
+# The pieces share one header (EXT-X-MAP), made from the piece the player starts with. A piece whose own header
+# says something else (the channel changed its picture size) is sent with that header in front of it.
+MP4_KEEP = 45.0     # a made piece is kept this long (the player asks twice when a download breaks)
+MP4_BAD = 600.0     # a channel whose pieces couldn't be made is given as MPEG-TS for this long
+_mp4_made: dict[str, dict] = {}    # what it was made of (an address or a file) -> {"t", "done": Event, "out": (header, rest)}
+_mp4_states: dict[tuple[str, str], dict] = {}  # (channel, playlist) -> {"seed": (what the header is made of, how to get it), "sig"}
+_mp4_bad: dict[str, float] = {}    # channel -> when a piece of it couldn't be made
+_mp4_lock = threading.Lock()
+# (delay_moov: the header is written once the first packets are known, or it lacks the sound's decoder settings;
+#  the rest keeps each piece's own timestamps, which line the pieces up one after the other.)
+_FFMPEG_MP4 = ["-avoid_negative_ts", "disabled", "-use_editlist", "0", "-f", "mp4",
+               "-movflags", "+frag_keyframe+delay_moov+default_base_moof+frag_discont+skip_trailer", "pipe:1"]
+
+
+_MP4_IN = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-copyts", "-i", "pipe:0", "-map", "0:v:0?", "-map", "0:a:0?"]
+_MP4_COPY = ["-c", "copy", "-bsf:a", "aac_adtstoasc"]
+# Made as it arrives, ffmpeg looks at the first megabyte before it begins, not the first five (most of a piece:
+# nothing came out until half of it or more was here). What comes out is the same, byte for byte, but for the
+# bit rates the header mentions; a header that then lacks the sound is not used (the piece is made whole).
+_MP4_SOON = _MP4_IN[:5] + ["-probesize", "1000000"] + _MP4_IN[5:]
+
+
+class _Flow:
+    """Bytes that are still arriving, for any number of readers, each from the beginning."""
+
+    def __init__(self) -> None:
+        self.parts: list[bytes] = []
+        self.done, self.error = False, None
+        self.made, self.begun = time.time(), False  # (begun: its download is no longer waiting for its turn)
+        self.cond = threading.Condition()
+
+    def add(self, b: bytes) -> None:
+        if b:
+            with self.cond:
+                self.parts.append(b)
+                self.cond.notify_all()
+
+    def end(self, error: BaseException | None = None) -> None:
+        with self.cond:
+            if not self.done:
+                self.done, self.error = True, error
+            self.cond.notify_all()
+
+    def read(self, wait: float = 25.0):
+        i = 0
+        while True:
+            with self.cond:
+                while i >= len(self.parts) and not self.done:
+                    if not self.cond.wait(wait):
+                        raise TimeoutError("nothing more arrived")
+                new, i = self.parts[i:], len(self.parts)
+                if not new:
+                    if self.error is not None:
+                        raise RuntimeError(f"it broke off: {self.error}")
+                    return
+            yield b"".join(new)
+
+
+# A piece that is still arriving from the provider (a channel just started: its first pieces, see _segs_ahead) is
+# made MP4 as it arrives and sent on as it is made. Made whole first, a TV waited for the download (2 s for a
+# 1080p piece of 8 MB), then for ffmpeg, and only then began receiving the 8 MB over its own slow link (3-4 s).
+_arriving: dict[str, _Flow] = {}    # provider address of a piece being fetched ahead -> its bytes so far
+_flow_bad: dict[str, float] = {}    # channel -> when making a piece as it arrived failed (made whole for a while)
+
+
+def _mp4_flowing(key: str, cid: str, get) -> dict | None:
+    """The piece's entry in _mp4_made when it is being (or was) made as it arrives; None when it isn't arriving
+    now (it is here already, or nobody fetched it ahead): then it is made whole, as before."""
+    with _mp4_lock:
+        e = _mp4_made.get(key)
+        if e is not None:
+            return e if e.get("flow") is not None else None
+        if time.time() - _flow_bad.get(cid, 0.0) < MP4_BAD:
+            return None
+        src = _arriving.get(key)
+        if src is None or src.done or not src.begun:  # (not begun: it waits behind another piece, and so would this)
+            return None
+        e = _mp4_made[key] = {"t": time.time(), "done": threading.Event(), "out": None,
+                              "flow": _Flow(), "head": threading.Event(), "init": None, "failed": False}
+    threading.Thread(target=_mp4_follow, args=(key, cid, e, src, get), daemon=True, name="mp4-flow").start()
+    return e
+
+
+def _mp4_follow(key: str, cid: str, e: dict, src: _Flow, get) -> None:
+    flow, buf, proc, ok, bad, fed = e["flow"], bytearray(), None, False, False, {"lost": False}
+    try:
+        proc = subprocess.Popen(_MP4_SOON + _MP4_COPY + _FFMPEG_MP4, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+        def feed() -> None:
+            try:
+                for chunk in src.read():
+                    proc.stdin.write(chunk)
+                proc.stdin.close()
+            except Exception as x:
+                fed["lost"] = src.error is not None or isinstance(x, (TimeoutError, RuntimeError))  # the download's fault
+                proc.kill()  # (the download broke off, or ffmpeg ended: either way what came out isn't the piece)
+        threading.Thread(target=feed, daemon=True, name="mp4-feed").start()
+        while True:
+            b = proc.stdout.read1(1 << 16)
+            if not b:
+                break
+            if e["init"] is not None:
+                flow.add(b)
+                continue
+            buf += b  # the header ends where the first fragment begins
+            whole = bytes(buf)
+            cut = next((a for kind, a, _ in _boxes(whole) if kind == b"moof"), None)
+            if cut is not None:
+                if not any(kind == b"moov" for kind, _, _ in _boxes(whole, 0, cut)) or whole[:cut].count(b"trak") < 2:
+                    bad = True  # (no header, or one without picture or sound)
+                    proc.kill()  # (at once: it would write on into a pipe nobody reads, and be waited for)
+                    break
+                e["init"] = whole[:cut]
+                flow.add(whole[cut:])
+                e["head"].set()
+        ok = not bad and proc.wait(timeout=15) == 0 and e["init"] is not None and src.done and src.error is None
+    except Exception as x:
+        log.info("%s: a piece made as it arrived: %s", cid, type(x).__name__)
+    with _mp4_lock:
+        if _arriving.get(key) is src:
+            del _arriving[key]  # (followed to its end: what it held is in the answer now)
+    if ok:
+        e["out"] = (e["init"], b"".join(flow.parts))
+        flow.end()
+    else:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        e["failed"] = True
+        flow.end(RuntimeError("the piece wasn't made"))  # (who was being sent it is cut off, and asks again)
+        if not fed["lost"] and src.error is None:  # the piece came (or was coming): ffmpeg couldn't copy it this way
+            _flow_bad[cid] = time.time()            # (sound that isn't AAC, a header without the sound)
+        try:
+            e["out"] = ts_to_mp4(get())  # whole, as before
+        except Exception as x:
+            e["error"] = x  # (told to who waits as what it is: a provider that didn't answer says nothing about MP4)
+            log.info("%s: a piece made whole after that: %s", cid, type(x).__name__)
+            with _mp4_lock:
+                if _mp4_made.get(key) is e:
+                    del _mp4_made[key]
+    e["head"].set()
+    e["done"].set()
+
+
+def mp4_wanted(cid: str) -> bool:
+    return time.time() - _mp4_bad.get(cid, 0.0) > MP4_BAD
+
+
+def _mp4_state(cid: str, playlist: str) -> dict:
+    with _mp4_lock:
+        return _mp4_states.setdefault((cid, playlist), {})
+
+
+def _boxes(b: bytes, start: int = 0, end: int | None = None):
+    """(type, start, end) of each box in a stretch of an MP4 file."""
+    end = len(b) if end is None else end
+    while start + 8 <= end:
+        size, kind = int.from_bytes(b[start:start + 4], "big"), b[start + 4:start + 8]
+        if size == 1 and start + 16 <= end:
+            size = int.from_bytes(b[start + 8:start + 16], "big")
+        elif size == 0:
+            size = end - start
+        if size < 8 or start + size > end:
+            return
+        yield kind, start, start + size
+        start += size
+
+
+def ts_to_mp4(ts: bytes) -> tuple[bytes, bytes]:
+    """An MPEG-TS piece as fragmented MP4, keeping its own timestamps: (the header, the fragments).
+    The picture and the sound are copied as they are; sound that isn't AAC (which MP4 in a browser needs) is made AAC."""
+    err = b""
+    for codecs in (_MP4_COPY, ["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]):
+        try:
+            r = subprocess.run(_MP4_IN + codecs + _FFMPEG_MP4, input=ts, capture_output=True, timeout=30,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("ffmpeg took too long")
+        out, err = r.stdout, r.stderr
+        cut = next((a for kind, a, _ in _boxes(out) if kind == b"moof"), 0)
+        if r.returncode == 0 and cut and any(kind == b"moov" for kind, _, _ in _boxes(out, 0, cut)):
+            return out[:cut], out[cut:]
+    raise RuntimeError(err.decode("utf-8", "replace").strip()[-200:] or "no MP4 came out")
+
+
+def mp4_signature(init: bytes) -> tuple:
+    """What a decoder is set up with by an MP4 header: two pieces with the same signature can share one header.
+    (Whole headers differ from piece to piece in the bit rates they mention.)"""
+    sig = []
+    for name in (b"avcC", b"hvcC", b"esds", b"dac3", b"dec3", b"mdhd"):
+        at = init.find(name)
+        while at >= 4:
+            size = int.from_bytes(init[at - 4:at], "big")
+            box = init[at + 4:at - 4 + size]
+            if name == b"esds":  # only the decoder's own settings (after tag 5), not the bit rates before them
+                k = box.rfind(b"\x05\x80\x80\x80")
+                box = box[k:] if k >= 0 else box[-8:]
+            elif name == b"mdhd":  # the track's clock (after the dates, which are 4 or 8 bytes each)
+                box = box[20:24] if box[:1] == b"\x01" else box[12:16]
+            sig.append((name, bytes(box)))
+            at = init.find(name, at + 4)
+    return tuple(sig)
+
+
+def _piece_bytes(url: str, headers: dict) -> bytes:
+    """A whole piece from the provider, downloaded once however many ask for it at the same time
+    (the player, the English transcriber): the list allows one connection."""
+    mine = fut = None
+    with _ahead_lock:
+        now = time.time()
+        for u, e in list(_shared.items()):
+            if now - e["t"] > 90:
+                del _shared[u]
+        e = _shared.get(url)
+        if e is None:
+            mine = _shared[url] = {"t": now, "done": threading.Event(), "data": None}
+            hit = _ahead_seg.pop(url, None)
+            if hit and now - hit[0] < AHEAD_SEG:
+                fut = hit[1]
+    if mine is None:
+        if e["done"].wait(25) and e["data"]:
+            return e["data"]
+        return _fetch_bytes(url, headers)  # (the other download broke off)
+    try:
+        if fut is not None:
+            try:
+                mine["data"] = fut.result(timeout=20)  # fetched ahead (or still arriving)
+            except Exception:
+                pass
+        if mine["data"] is None:
+            mine["data"] = _fetch_bytes(url, headers)
+        return mine["data"]
+    finally:
+        mine["done"].set()
+
+
+def _as_mp4(key: str, get, cid: str = "") -> tuple[bytes, bytes]:
+    """(header, fragments) of the piece `get()` gives, made once for all who ask."""
+    e = _mp4_flowing(key, cid, get)
+    if e is not None:  # being made as it arrives
+        if e["done"].wait(40) and e["out"]:
+            return e["out"]
+        if isinstance(e.get("error"), (httpx.HTTPError, HTTPException)):
+            raise e["error"]
+        if not e["done"].is_set():
+            raise HTTPException(504, "The piece didn't come.")
+        raise RuntimeError("the piece wasn't made")
+    with _mp4_lock:
+        now = time.time()
+        for k, e in list(_mp4_made.items()):
+            if now - e["t"] > MP4_KEEP:
+                del _mp4_made[k]
+        e = _mp4_made.get(key)
+        mine = None
+        if e is None:
+            mine = e = _mp4_made[key] = {"t": now, "done": threading.Event(), "out": None}
+    if mine is None:
+        if e["done"].wait(40) and e["out"]:
+            return e["out"]
+        raise RuntimeError("the piece wasn't made")
+    try:
+        mine["out"] = ts_to_mp4(get())
+        return mine["out"]
+    except Exception:
+        with _mp4_lock:
+            _mp4_made.pop(key, None)  # (asked again, it is tried again)
+        raise
+    finally:
+        mine["done"].set()
+
+
+def _mp4_failed(cid: str, e: Exception) -> HTTPException:
+    if not isinstance(e, (httpx.HTTPError, HTTPException)):  # (the provider not answering says nothing about MP4)
+        if mp4_wanted(cid):
+            log.warning("%s: a piece couldn't be made MP4 (%s): MPEG-TS for the next %d minutes", cid, str(e)[:160], MP4_BAD // 60)
+        _mp4_bad[cid] = time.time()
+    return HTTPException(502, "The piece couldn't be made MP4.")
+
+
+def mp4_init(cid: str, playlist: str) -> bytes:
+    """The header the playlist's pieces share: that of the piece the player starts with."""
+    st = _mp4_state(cid, playlist)
+    seed = st.get("seed")
+    if not seed:
+        raise HTTPException(404, "Expired")
+    e = _mp4_flowing(seed[0], cid, seed[1])
+    if e is not None and e["head"].wait(25) and e["init"] and not e["failed"]:
+        init = e["init"]  # (known as soon as its first second is here: the rest of the piece isn't waited for)
+    else:
+        init, _ = _as_mp4(seed[0], seed[1], cid)
+    st["sig"] = mp4_signature(init)
+    return init
+
+
+def mp4_piece_coming(cid: str, playlist: str, key: str, get):
+    """The piece as mp4_piece gives it, in parts as they are made, when it is still arriving; else None."""
+    e = _mp4_flowing(key, cid, get)
+    if e is None or e["done"].is_set() or not e["head"].wait(25) or not e["init"] or e["failed"]:
+        return None
+    first = b"" if _mp4_state(cid, playlist).get("sig") == mp4_signature(e["init"]) else e["init"]
+
+    def parts():
+        if first:
+            yield first
+        yield from e["flow"].read()
+    return parts()
+
+
+def mp4_piece(cid: str, playlist: str, key: str, get) -> bytes:
+    """A piece as MP4 for a playlist that names a shared header: without its own, unless that one differs."""
+    init, rest = _as_mp4(key, get, cid)
+    st = _mp4_state(cid, playlist)
+    return rest if st.get("sig") == mp4_signature(init) else init + rest
 
 
 # ffmpeg repackaging, for streams that aren't HLS
@@ -661,6 +1150,34 @@ def _stop_idle_remux(idle: float = 90) -> None:
                 del _remux[cid]
 
 
+def _remux_yield(what: str) -> None:
+    """A screen took the list over: a channel being repackaged from it for another screen stops reading."""
+    sid = list_of(what)
+    with _remux_lock:
+        for cid in [k for k in _remux if k != what and list_of(k) == sid]:
+            r = _remux.pop(cid)
+            if r["proc"].poll() is None:
+                r["proc"].terminate()
+            shutil.rmtree(r["dir"], ignore_errors=True)
+
+
+taken_hooks.append(_remux_yield)
+
+
+def left(cid: str) -> None:
+    """The device asking left the channel: it is free for the next thing at once. A channel that had to be
+    repackaged held the list's connection for a minute and a half after its player was gone."""
+    released(cid)
+    if watched_by_others(cid):
+        return
+    with _remux_lock:
+        r = _remux.pop(cid, None)
+    if r:
+        if r["proc"].poll() is None:
+            r["proc"].terminate()
+        shutil.rmtree(r["dir"], ignore_errors=True)
+
+
 def stop_all() -> None:
     _stop_idle_remux(idle=-1)
 
@@ -673,7 +1190,7 @@ COUNTRY_SV = {"Sweden": "Sverige", "Norway": "Norge", "Denmark": "Danmark", "Fin
               "Belgium": "Belgien", "Poland": "Polen", "Austria": "Österrike", "Switzerland": "Schweiz",
               "Portugal": "Portugal", "Canada": "Kanada", "Australia": "Australien", "Baltic": "Baltikum"}
 UK_SPORT = re.compile(r"(?i)sport|league|championship|red button")
-_PREFIX = re.compile(r"^\s*(?:\|[A-Z]{2,3}\|\s*|[A-Z]{2,3}\s*[:|]\s*)")
+_PREFIX = re.compile(r"^\s*(?:\|[A-Z]{2,3}\|\s*|[A-Z]{2,3}\s*:\s*|[A-Z0-9][A-Z0-9/-]{1,9}\s*\|\s*)")  # "SE: ", "|UK| ", "SW| ", "24/7-AR| "
 
 
 def country_of(group: str) -> str:
@@ -691,13 +1208,16 @@ def clean_name(name: str) -> str:
 # Big lists carry each channel several times ("SVT 1 FHD", "SVT 1 HD", "SVT 1", "TV4 Fotboll FHD (T2)"):
 # other qualities, and spares for when one stream fails or stutters. Kanaler lists each channel once
 # (its best copy) and the player switches to another copy by hand or when the stream fails.
-_TAG_RE = re.compile(r"(?i)\[[^\]]*\]|\((?:T\d|B|backup|alt|skygo|\d)\)|\b(?:UHD|4K|FHD|HD|SD|HEVC|H\.?26[45]|HDR|P50|P60|50\s?FPS|RAW|SkyGo)\b|\s(?:B|ᴴᴰ|ᶠᴴᴰ)$")
+_TAG_RE = re.compile(r"(?i)\[[^\]]*\]|\((?:T\d|B|backup|alt|skygo|\d)\)|\b(?:UHD|4K|FHD|HD|SD|HEVC|H\.?26[45]|HDR|P50|P60|50\s?FPS|RAW|SkyGo)\b|\s(?:B|BK\d?|ᴴᴰ|ᶠᴴᴰ)$")
+_SPARE = re.compile(r"\(T\d\)|\(B\)|\bB$|SKYGO|BACKUP|\bBK\d?\b")
+_EVENT_ONLY = re.compile(r"(?i)^(?:LIVE DURING|EVENTS? ONLY|LIVE[- ]EVENTS?|NO EVENT)")
 _COUNTRY_END = re.compile(r"(?i)\s+(?:Sweden|Sverige|Norway|Norge|UK)$")
-_fam: dict = {"gen": 0, "built": -1, "of": {}, "members": {}}
+_fam: dict = {"gen": 0, "built": -1, "of": {}, "members": {}, "spread": {}}
 
 
 def _changed() -> None:
     _fam["gen"] += 1
+    _kinds_of.clear()
 
 
 def _strip(name: str) -> tuple[str, list[str]]:
@@ -722,10 +1242,15 @@ def copy_tags(name: str) -> tuple[str, list[str]]:
 
 def _rank(c: dict, tags: list[str]) -> tuple:
     """Which copy to show and try first: full HD, then HD, then unmarked; spares after; 4K last (heavy)."""
+    return (bool(c.get("drm")), _mark_rank(tags), c.get("num") or 0)
+
+
+def _mark_rank(tags) -> int:
     t = " ".join(tags).upper()
-    q = 50 if re.search(r"UHD|4K", t) else 0 if "FHD" in t else 10 if re.search(r"\bHD\b|ᴴᴰ", t) else 30 if "SD" in t else 20
-    spare = 40 if "LIVE DURING" in t else 5 if re.search(r"\(T\d\)|\(B\)|\bB$|SKYGO|BACKUP", t) else 0
-    return (bool(c.get("drm")), q + spare + (1 if re.search(r"P50|P60|50\s?FPS", t) else 0), c.get("num") or 0)
+    # (HEVC after everything else: an old TV's browser can't show it)
+    q = 60 if re.search(r"HEVC|H\.?265", t) else 50 if re.search(r"UHD|4K", t) else 0 if "FHD" in t else 10 if re.search(r"\bHD\b|ᴴᴰ", t) else 30 if "SD" in t else 20
+    spare = 40 if any(_EVENT_ONLY.match(x.strip("[]() ")) for x in tags) else 5 if _SPARE.search(t) else 0
+    return q + spare + (1 if re.search(r"P50|P60|50\s?FPS", t) else 0)
 
 
 def _copy_label(tags: list[str]) -> str:
@@ -733,31 +1258,353 @@ def _copy_label(tags: list[str]) -> str:
     out = []
     for t in tags:
         u = t.strip("[]() ").upper()
-        out.append("evenemang" if u.startswith("LIVE DURING") else "flera ljud" if u.startswith("MULTI")
-                   else "reserv" if u in ("B", "BACKUP", "ALT") else f"reserv {u[1:]}" if re.fullmatch(r"T\d", u)
+        out.append("evenemang" if _EVENT_ONLY.match(u) else "flera ljud" if u.startswith("MULTI")
+                   else "reserv" if u in ("B", "BK", "BACKUP", "ALT") else f"reserv {u[-1]}" if re.fullmatch(r"T\d|BK\d", u)
                    else "SkyGo" if u == "SKYGO" else "50 fps" if u in ("P50", "50FPS", "50 FPS") else t.strip("[]() "))
     return " · ".join(dict.fromkeys(out)) or "Standard"
 
 
+# ---------------------------------------------------------------- one channel on several lists
+
+# With two lists (two providers), a channel that both carry is one channel with copies from both: Kanaler shows
+# it once, and the player's change of copy (by hand, or when a stream fails) goes from one list to the other.
+# Lists name things differently ("SE: SVT1 FHD" in "Sweden - Nationella", "SW| SVT 1 HD" in "EU | SWEDEN"), so
+# across lists a channel is its country and its name without spaces, marks and each list's own spelling. One
+# whose country isn't told is joined only when its name is in a single country on the other lists ("Eurosport 1"
+# is in several: it stays by itself). What the names alone don't settle, the guide id both lists give it may.
+_LAND_WORDS = {
+    "se": "se sw swe sv sweden sverige swedish svenska svensk", "no": "no nor norway norge norwegian norsk",
+    "dk": "dk den dnk denmark danmark danish dansk", "fi": "fi fin finland suomi finnish", "is": "is isl ic iceland icelandic",
+    "uk": "uk gb gbr eng england britain british", "ie": "ie irl ireland irish", "us": "us usa america american",
+    "de": "de ger deu germany deutschland german", "fr": "fr fra france french", "es": "es esp spain spanish españa",
+    "it": "it ita italy italia italian", "nl": "nl ned nld netherland netherlands nederland holland dutch",
+    "be": "be bel belgium belgique belgie", "pl": "pl pol poland polska polish", "pt": "pt por portugal portuguese",
+    "at": "at aut austria österreich", "ch": "ch che sh switzerland schweiz suisse swiss",
+    "tr": "tr tur turkey türkiye turkiye turkish", "ca": "ca can canada", "au": "au aus australia", "nz": "nz",
+    "gr": "gr gre grc greece greek", "al": "al alb albania albanie", "bg": "bg bgr bulgaria", "cz": "cz cze czech czechia",
+    "sk": "sk svk slovakia", "hu": "hu hun hungary", "ro": "ro rou romania", "rs": "rs srb serbia srbija",
+    "hr": "hr hrv cro croatia hrvatska", "si": "si svn slo slovenia", "ba": "ba bih bosnia", "mk": "mk mkd macedonia makedonia",
+    "ua": "ua ukr ukraine", "ru": "ru rus russia", "ee": "ee est estonia", "lv": "lv lva latvia", "lt": "lt ltu lithuania",
+    "il": "il isr israel hebrew", "in": "in ind india indian", "pk": "pk pak pakistan", "br": "br bra brazil brasil",
+    "mx": "mx mex mexico", "ag": "arg argentina", "co": "col colombia", "cl": "chile", "pe": "peru", "cy": "cy cyp cyprus",
+    "mt": "mt mlt malta", "ge": "geo georgia", "am": "arm armenia", "az": "aze azerbaijan", "ir": "irn iran",
+    "jp": "jp jpn japan", "cn": "china", "kr": "korea", "th": "th tha thailand", "vn": "vn vietnam", "ph": "ph philippines",
+    "id": "indonesia", "my": "malaysia", "bd": "bd bangladesh", "eg": "egy egypt", "ma": "morocco maroc", "za": "za"}
+_LAND_OF = {w: land for land, words in _LAND_WORDS.items() for w in words.split()} | {
+    "united kingdom": "uk", "united states": "us", "new zealand": "nz", "south africa": "za"}
+_NAME_LAND = re.compile(r"^\s*(?:\|([A-Z]{2,3})\||\[([A-Z]{2,3})\]|([A-Z]{2,3})\s*[:|])")
+_GROUP_LAND = re.compile(r"^\s*[\[|(]?([A-Za-z]{2,3})[\]|)]?\s*(?:[:|/-]|$)")
+
+
+def _land(c: dict) -> str:
+    """The country a channel belongs to ("se"): the one its group is named for ("Sweden - Sport"), else the
+    "SE: …" in its name, else what the group starts with; "" if none tells. (The group first: a list's own
+    two letters can mean another country on the next list, "SW" is Sweden on one and Switzerland on another.)"""
+    g = (c.get("group") or "").strip()
+    whole = country_of(g).lower()
+    if whole in _LAND_OF and (len(whole) > 3 or " - " in g):
+        return _LAND_OF[whole]
+    m = _NAME_LAND.match(c.get("name") or "")
+    if m and next(x for x in m.groups() if x).lower() in _LAND_OF:
+        return _LAND_OF[next(x for x in m.groups() if x).lower()]
+    if whole in _LAND_OF:
+        return _LAND_OF[whole]
+    m = _GROUP_LAND.match(g)
+    if m and m.group(1).lower() in _LAND_OF:
+        return _LAND_OF[m.group(1).lower()]
+    first = (re.findall(r"[^\W_]+", whole) or [""])[0]
+    return _LAND_OF.get(first, "") if len(first) >= 4 else ""  # "Sweden Sport", not "No signal"
+
+
+# A list that names its groups "EU | SWEDEN CINEMA" gets them as "Sweden - Cinema": one country for the choosing
+# of groups and Kanaler's side list, and "EU | SWEDEN SPORT" is then the "Sweden - Sport" another list has.
+_REGION = {"EU": "Europe", "AM": "America", "AR": "Arabic", "AF": "Africa", "AS": "Asia"}
+_LAND_NAME = {"se": "Sweden", "no": "Norway", "dk": "Denmark", "fi": "Finland", "is": "Iceland", "uk": "United Kingdom",
+              "ie": "Ireland", "us": "USA", "de": "Germany", "fr": "France", "es": "Spain", "it": "Italy", "nl": "Netherland",
+              "be": "Belgium", "pl": "Poland", "at": "Austria", "ch": "Switzerland", "pt": "Portugal", "ca": "Canada",
+              "au": "Australia", "tr": "Türkiye", "nz": "New Zealand", "za": "South Africa"}
+_BAR_GROUP = re.compile(r"^\s*([A-Za-z0-9/]{2,5})\s*\|\s*(\S.*?)\s*$")
+
+
+_SHORT = set("PPV UK USA EFL EPL TNT NBC NFL NBA NHL MLB UFC WWE DAZN ESPN UEFA FIFA EXYU DSTV HBO BBC ITV TV FPS HD FHD UHD VIP MTV RTL PDC".split())
+
+
+def _words_case(words: list[str]) -> str:
+    """"SVENSK HOCKEY PPV" -> "Svensk Hockey PPV": what a list shouts is written as a name, short forms kept."""
+    return " ".join(w if w in _SHORT or any(x.isdigit() for x in w) or not w.isupper() else w.capitalize() for w in words)
+
+
+def tidy_group(group: str, names: dict | None = None) -> str:
+    """"EU | SWEDEN CINEMA" -> "Sweden - Cinema"; a group in any other form stays as it is. `names`: what the
+    other lists call a country ({"nl": "Netherland"}), so that one country isn't there under two names."""
+    m = _BAR_GROUP.match(group or "")
+    if not m or " - " in group:
+        return group
+    region, rest = m.group(1).upper(), m.group(2)
+    words = rest.split()
+    low = [w.lower().strip("()[]") for w in words]
+    hit = next(((i, 2) for i in range(len(low) - 1) if " ".join(low[i:i + 2]) in _LAND_OF), None) or next(
+        ((i, 1) for i, w in enumerate(low) if w in _LAND_OF and (len(w) >= 4 or w in ("uk", "usa"))), None)
+    if hit:
+        land = _LAND_OF[" ".join(low[hit[0]:hit[0] + hit[1]])]
+        words = words[:hit[0]] + words[hit[0] + hit[1]:]
+    elif region.lower() in _LAND_OF and region not in _REGION:
+        land = _LAND_OF[region.lower()]
+    else:
+        area = _REGION.get(region, region)
+        if len(words) > 1 and words[0].lower() == area.lower():
+            words = words[1:]  # "AF | AFRICA SPORT"
+        return f"{area} - {_words_case(words)}"
+    country = (names or {}).get(land) or _LAND_NAME.get(land) or next(w for w in _LAND_WORDS[land].split() if len(w) >= 4).capitalize()
+    return f"{country} - {_words_case(words)}" if words else country
+
+
+def _country_names(but: str) -> dict:
+    """What the lists other than `but` call each country in their "Country - Kind" groups."""
+    out = {}
+    for g in {c.get("group") or "" for c in channels.values() if c.get("source") != but}:
+        if " - " in g and country_of(g).lower() in _LAND_OF:
+            out.setdefault(_LAND_OF[country_of(g).lower()], country_of(g))
+    return out
+
+
+# Rows that are no channel: "✦●✦ |SW| SPORTS ✦●✦", "===== Sweden =====".
+_DIVIDER = re.compile(r"[✦●★☆■◆♦▬═]{2,}|^\s*[#=*~_-]{3,}.*[#=*~_-]{3,}\s*$|^[\W_]*$")
+
+
+def _tidy(items: list[dict], sid: str) -> list[dict]:
+    """A list's channels as they are kept: without the divider rows, their groups in one form."""
+    names, done = _country_names(sid), {}
+    out = []
+    for c in items:
+        if _DIVIDER.search(c.get("name") or ""):
+            continue
+        g = c.get("group") or ""
+        if g not in done:
+            done[g] = tidy_group(g, names)
+        if done[g] != g:
+            c["group"] = done[g]
+        if lock.adult_channel(c.get("name") or "", done[g]):
+            c["x18"] = True  # for adults: behind the parental lock
+        else:
+            c.pop("x18", None)
+        out.append(c)
+    return out
+
+
+# One channel under each list's own spelling. Words first, then the name written together.
+_WORD_AS = {"sports": "sport", "movies": "movie", "films": "film", "documentaries": "documentary", "junior": "jr", "jnr": "jr",
+            "xtra": "extra", "docu": "documentary", "geo": "geographic", "nat": "national"}
+_NORDIC = {"se", "no", "dk", "fi"}
+_KEY_AS = [(None, re.compile(r"^(?:id)?(?:investigationdiscovery|discoveryinvestigation)$|^discoveryid$"), "investigationdiscovery"),
+           (None, re.compile(r"^(?:sky)?history2$"), "h2"),
+           (None, re.compile(r"^skymovie"), "skycinema"),
+           (None, re.compile(r"^skysportnfl(?:action)?$"), "skysportaction"),
+           # Viaplay's channels: "Viasat Sport Premium", "Viaplay Sport Premium" and "V Sport Premium" are one
+           (_NORDIC, re.compile(r"^(?:viasat|viaplay)(?=sport|film|serie|fotboll|football|motor|golf|vinter|ultra|hockey|fight|crime|classic)"), "v"),
+           (_NORDIC, re.compile(r"^vsport(?=vinter|ultra|motor|golf|fotboll|football)"), "v"),
+           (_NORDIC, re.compile(r"^vfootball"), "vfotboll"),
+           (_NORDIC, re.compile(r"^vsport$"), "vsport1"),
+           (_NORDIC, re.compile(r"^aljazeeraenglish$"), "aljazeera"),
+           (_NORDIC, re.compile(r"^dwenglish$"), "dw"),
+           ({"se"}, re.compile(r"^svtbarnkanalen$"), "svtbarn"),
+           ({"se"}, re.compile(r"^svtkunskapskanalen$"), "kunskapskanalen"),
+           ({"se"}, re.compile(r"^svt24b$"), "svt24"),
+           ({"se"}, re.compile(r"^sjuan7$"), "sjuan"),
+           ({"se"}, re.compile(r"^tv4sportlive"), "tv4live"),
+           ({"se"}, re.compile(r"^dagensindustri$"), "di"),
+           ({"no"}, re.compile(r"^eurosportn$"), "eurosport"),
+           ({"no"}, re.compile(r"^max$"), "rex")]
+_PLAIN = str.maketrans({"ø": "o", "æ": "ae", "ß": "ss", "đ": "d", "ł": "l"})
+
+
+def _words(base: str, land: str) -> list[str]:
+    """"TV 4 Fakta Sverige" -> ["tv", "4", "fakta"]: a name's words, plain letters, without what only some lists add."""
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", base.lower().translate(_PLAIN)) if not unicodedata.combining(ch))
+    words = [_WORD_AS.get(w, w) for w in re.findall(r"[^\W_]+", plain.replace("&", " and ").replace("+", " plus "))]
+    while len(words) > 1 and (words[-1] in ("tv", "channel") or (land and _LAND_OF.get(words[-1]) == land)):  # "Eurosport 1 SE", "Axess TV"
+        if "".join(words[:-1]).isdigit():
+            break  # "24 TV"
+        words.pop()
+    return words
+
+
+def _tight(base: str, land: str) -> str:
+    """"tv4 fakta" and "TV 4 Fakta" -> "tv4fakta"; "" for a name too short to tell a channel by."""
+    key = "".join(_words(base, land))
+    for lands, rx, to in _KEY_AS:
+        if lands is None or land in lands:
+            key = rx.sub(to, key)
+    return key if len(key) >= (2 if land else 3) and not key.isdigit() else ""
+
+
+@functools.lru_cache(maxsize=200_000)
+def _told(name: str, group: str) -> tuple:
+    """What a channel's name and group tell: (the name its copies share, this copy's marks, its country, the name
+    as every list would spell it, where this copy comes among them). Kept: the lists are read again every hour
+    and nearly all of it is the same."""
+    base, tags = copy_tags(name)
+    land = _land({"name": name, "group": group})
+    return base, tuple(tags), land, _tight(base, land), _mark_rank(tags)
+
+
+def _says(a: list[str], b: list[str]) -> bool:
+    """Whether the shorter name says nothing the longer doesn't ("Sjuan" and "Sjuan 7", "SVT Barn" and "SVT
+    Barnkanalen"), numbers agreeing where both have them ("TV4 Live 1" isn't "TV4 Sport Live 2")."""
+    small, big = sorted((a, b), key=len)
+    na, nb = {w for w in a if w.isdigit()}, {w for w in b if w.isdigit()}
+    if not small or (na and nb and na != nb):
+        return False
+    return all(any(x == y or (min(len(x), len(y)) >= 3 and not x.isdigit() and (x.startswith(y) or y.startswith(x))) for y in big) for x in small)
+
+
+def _across(fams: list[dict], order: dict, chs: dict) -> list[dict]:
+    """Join the families that are one channel on different lists. Each list's own families stay as they are."""
+    fams.sort(key=lambda f: order.get(f["first"], 99))  # (stable: every list in its own order, the first list first)
+    out, heads, named, loose = [], {}, {}, []
+    for f in fams:
+        land, key = f["land"], f["key"]
+        if not key:
+            out.append(f)
+        elif not land:
+            loose.append((f, key))
+        elif (land, key) not in heads:
+            heads[(land, key)] = f
+            named.setdefault(key, []).append(f)
+            out.append(f)
+        elif f["first"] == heads[(land, key)]["first"]:
+            out.append(f)  # twice on one list (in two groups): two channels, as before
+        else:  # (another list's, in however many of its groups: all of them copies of the one channel)
+            heads[(land, key)]["src"].add(f["first"])
+            heads[(land, key)]["parts"] += f["parts"]
+    for f, key in loose:
+        found = named.get(key) or []
+        if len(found) == 1 and f["first"] != found[0]["first"]:
+            found[0]["src"].add(f["first"])
+            found[0]["parts"] += f["parts"]
+        else:
+            out.append(f)
+    return _by_guide_id(out, chs)
+
+
+def _by_guide_id(fams: list[dict], chs: dict) -> list[dict]:
+    """Join what is left alone and has one guide id on two lists ("sjuan.se": "Sjuan 7" and "Sjuan"), when one
+    name says all the other does. The id alone isn't enough: lists put a wrong one on a channel now and then."""
+    by: dict[str, list] = {}
+    for f in fams:
+        for t in {(chs[cid].get("tvg_id") or "").strip().lower() for part in f["parts"] for _, cid, _ in part} - {""}:
+            by.setdefault(t, []).append(f)
+    gone = set()
+    for fs in by.values():
+        if not 2 <= len(fs) <= 4:
+            continue  # (an id on many channels tells nothing)
+        for i, a in enumerate(fs):
+            for b in fs[i + 1:]:
+                if id(a) in gone or id(b) in gone or b["first"] in a["src"] or (a["land"] and b["land"] and a["land"] != b["land"]):
+                    continue
+                if _says(_words(a["base"], a["land"]), _words(b["base"], b["land"])):
+                    a["src"] |= b["src"]
+                    a["parts"] += b["parts"]
+                    gone.add(id(b))
+    return [f for f in fams if id(f) not in gone]
+
+
+_fam_making = threading.Lock()
+
+
 def families() -> tuple[dict, dict]:
-    """({channel id: id of its family's first copy}, {first copy's id: [(id, label), …] in order})."""
-    if _fam["built"] == _fam["gen"]:
-        return _fam["of"], _fam["members"]
+    """({channel id: id of its family's first copy}, {first copy's id: [(id, label), …] in order}). While they
+    are being made again after a list was read, whoever asks gets them as they were: nobody waits for it."""
+    if _fam["built"] != _fam["gen"] and _fam_making.acquire(blocking=False):
+        try:
+            if _fam["built"] != _fam["gen"]:
+                _make_families()
+        finally:
+            _fam_making.release()
+    return _fam["of"], _fam["members"]
+
+
+def _make_families() -> None:
     with _lock:
-        gen = _fam["gen"]
-        groups: dict[tuple, list] = {}
-        for c in channels.values():
-            base, tags = copy_tags(c["name"])
-            groups.setdefault((c["source"], c.get("group") or "", base or c["id"]), []).append((_rank(c, tags), c["id"], tags))
-        of, members = {}, {}
-        for fam in groups.values():
-            fam.sort()
-            first = fam[0][1]
-            members[first] = [(cid, _copy_label(tags)) for _, cid, tags in fam]
-            for _, cid, _ in fam:
-                of[cid] = first
-        _fam.update(of=of, members=members, built=gen)
-    return of, members
+        gen, chs, srcs = _fam["gen"], dict(channels), list(sources)
+    groups: dict[tuple, list] = {}
+    for c in chs.values():
+        base, tags, land, same, mark = _told(c["name"], c.get("group") or "")
+        # (within a group, one channel under two spellings is one too: "V Sport Premium", "Viaplay Sport Premium")
+        groups.setdefault((c["source"], c.get("group") or "", land, same or base or c["id"]), []).append(
+            ((bool(c.get("drm")), mark, c.get("num") or 0), c["id"], tags, base, same))
+    fams = []
+    for (sid, _, land, _), fam in groups.items():
+        fam.sort()
+        fams.append({"first": sid, "src": {sid}, "base": fam[0][3], "land": land, "key": fam[0][4], "parts": [[x[:3] for x in fam]]})
+    if len(srcs) > 1:
+        fams = _across(fams, {s["id"]: i for i, s in enumerate(srcs)}, chs)
+    names = {s["id"]: s.get("name") or "" for s in srcs}
+    of, members, spread = {}, {}, {}
+    for f in fams:
+        # One list's copies in their order; with several lists they take turns (the first list's best, the
+        # second list's best, …): when a stream fails, the next one tried comes from another provider.
+        rows = sorted((r[0], j, i, cid, tags) for i, part in enumerate(f["parts"]) for j, (r, cid, tags) in enumerate(part))
+        first, many = rows[0][3], len(f["src"]) > 1
+        members[first] = [(cid, " · ".join(x for x in (_copy_label(tags) if tags else "", names.get(chs[cid]["source"], "")) if x)
+                           or "Standard" if many else _copy_label(tags)) for _, _, _, cid, tags in rows]
+        for _, _, _, cid, _ in rows:
+            of[cid] = first
+        if many:
+            spread[first] = set(f["src"])
+    _fam.update(of=of, members=members, spread=spread, built=gen)
+
+
+# ---------------------------------------------------------------- a list that isn't answering
+
+# What a player is told to skip while another list has the channel. A list counts as down when two of its
+# channels in a row failed (or the same one twice without any connection), until one of them answers again;
+# after five minutes one stream is let through to try it.
+DOWN_FOR = 300.0
+_health: dict[str, dict] = {}  # list id -> {"bad": {channel id: when}, "hard": times no connection, "until", "tripped"}
+
+
+def _note(cid: str, ok: bool, hard: bool = False) -> None:
+    c = channels.get(cid)
+    if c:
+        note_list(c["source"], cid, ok, hard)
+
+
+def note_list(sid: str, cid: str, ok: bool, hard: bool = False) -> None:
+    """A list answered (or didn't) for `cid`: a channel, a film, or its catalogue."""
+    now = time.time()
+    h = _health.setdefault(sid, {"bad": {}, "hard": 0, "until": 0.0, "tripped": False})
+    if ok:
+        if h["tripped"]:
+            log.info("playlist %s answers again", next((s.get("name") for s in sources if s["id"] == sid), sid))
+        if h["tripped"] or h["bad"] or h["hard"]:
+            h.update(bad={}, hard=0, until=0.0, tripped=False)
+        return
+    h["bad"] = {k: t for k, t in h["bad"].items() if now - t < 600} | {cid: now}
+    if hard:  # (two with no connection count together only within ten minutes, like two channels)
+        h["hard"] = (h["hard"] if now - h.get("hard_at", 0.0) < 600 else 0) + 1
+        h["hard_at"] = now
+    if h["tripped"] or len(h["bad"]) >= 2 or h["hard"] >= 2:
+        if now >= h["until"]:
+            log.warning("playlist %s isn't answering: for %d min its channels play from another list where there is one",
+                        next((s.get("name") for s in sources if s["id"] == sid), sid), DOWN_FOR // 60)
+        h.update(tripped=True, until=now + DOWN_FOR)
+
+
+def down(sid: str) -> bool:
+    h = _health.get(sid)
+    return bool(h and time.time() < h["until"])
+
+
+def _asked(cid: str, fetch):
+    """Ask a channel's list for something, noting whether it answered."""
+    try:
+        out = fetch()
+    except (HTTPException, httpx.HTTPError) as e:
+        _note(cid, False, hard=isinstance(e, httpx.TransportError))
+        raise
+    _note(cid, True)
+    return out
 
 
 def family_of(cid: str) -> str:
@@ -771,9 +1618,61 @@ def default_groups() -> list[str]:
                   or (country_of(g) == "United Kingdom" and UK_SPORT.search(g)))
 
 
+# One set of categories for every list. Each list names its groups its own way ("Sweden - Barn", "EU | SWEDEN
+# KIDS"): a group is a country and one of these kinds, so "Sverige: Barn" can be chosen once, for every list.
+KINDS = [("allmant", "Allmänt"), ("sport", "Sport"), ("film", "Film och serier"), ("barn", "Barn"), ("nyheter", "Nyheter"),
+         ("dok", "Dokumentär och livsstil"), ("musik", "Musik"), ("underh", "Underhållning"), ("regional", "Regionalt"),
+         ("radio", "Radio"), ("vuxet", "Vuxet"), ("ovrigt", "Tjänster och övrigt")]
+_KIND_RULES = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("sport", r"sport|spor\b|deport|desporto|urheilu|dazn|espn|bein|\bflo\b|ppv|event|hockey|\bn[hb]l\b|\bnba\b|\bnfl\b|ncaa|\bmi?lb\b|\bf1\b|motogp"
+              r"|\bufc\b|uefa|\befl\b|league|\bliga|ligue|championship|bandy|handboll|padel|fanseat|red button|veikkaus|leijonat|victory\+|\bbtn\b"
+              r"|triller|golf|tennis|fight|boxing|\bwwe\b|racing|cricket|rugby|football|fotboll|soccer|\bsbl\b|\bess play|ettan|allsvenskan|viaplay"
+              r"|tv2 play|play tv2|tv4 play|telia play|direktesport|\btod\b|liiga|ligaen|matsi|\becb\b|spfl|gaago|matchroom|\bpdc\b|dart"
+              r"|laliga|bundesliga|\bmls\b|\bwnba\b|\bahl\b|formula|nascar|indycar|rally|wrestling|cycling|biathlon|motor"),
+    ("barn", r"kids|\bbarn|\bbørn|enfant|children|infantil|kinder|lapset|dzieci|bambini|cartoon|junior|jeunesse|çocuk"),
+    ("film", r"cinema|\bcine\b|movie|film|sinema|κινηματογραφος|serie|dizi|elokuva|sarjat|\bhbo\b|netflix|blackbox|box office|\bkino"),
+    ("nyheter", r"news|nyhet|nyhed|uutiset|notici|nachricht|actualit|haber|\binfo\b"),
+    ("dok", r"docu|dokument|livsstil|lifestyle|discovery|nature|wissen|culture|kultur|histor|belgesel"),
+    ("radio", r"radio"),
+    ("musik", r"musi[ickq]|müzik|muzyka"),
+    ("underh", r"entert|viihde|entart|underh|divertis|entreten|unterhalt|rozrywk|variety|\bshow"),
+    ("regional", r"regional|lokal|local|autonómic|vlaanderen|wallonie"),
+    ("allmant", r"^$|general|kansallis|gjeneral|nation|nasjon|\bfta\b|\bgeral\b|^(?:u?hd|fhd|4k|sd)$|terrestr|public"))]
+_FLAG_AS = {"uk": "gb", "ag": "ar"}  # (our own short names for two countries)
+_kinds_of: dict[str, str] = {}       # group -> "Country|kind", for every group there is (emptied when the lists change)
+
+
+def kind_of(group: str) -> str:
+    """"Sweden - Barn" and "Sweden - Kids" -> "barn"; "Sweden" -> "allmant"; a service's own name -> "ovrigt"."""
+    if lock.adult_group(group):
+        return "vuxet"
+    rest = group.split(" - ", 1)[1].strip() if " - " in group else ""
+    return next((k for k, rx in _KIND_RULES if rx.search(rest)), "ovrigt")
+
+
+def flag_of(country: str) -> str:
+    """The two letters of a country's flag ("Sweden" -> "se"), "" for what isn't a country ("VIP", "Arabic")."""
+    code = _LAND_OF.get(country.lower(), "")
+    return _FLAG_AS.get(code, code)
+
+
+def _group_kinds() -> dict[str, str]:
+    if not _kinds_of:
+        for g in {c.get("group") or "Övrigt" for c in list(channels.values())}:
+            _kinds_of[g] = f"{country_of(g)}|{kind_of(g)}"
+    return _kinds_of
+
+
 def chosen_groups() -> set[str]:
+    """The groups Kanaler shows: those picked one by one, and every group of a chosen country's kind
+    ("Sweden|sport"), whichever list it comes from, but for those taken out of it by hand."""
     g = prefs.get("groups")
-    return set(default_groups() if g is None else g)
+    out = set(default_groups() if g is None else g)
+    kinds = prefs.get("kinds")
+    if kinds:
+        want = set(kinds)
+        out |= {name for name, ck in _group_kinds().items() if ck in want}
+    return out - set(prefs.get("skip") or ())
 
 
 def save_prefs() -> None:
@@ -785,7 +1684,14 @@ def save_prefs() -> None:
 
 # ---------------------------------------------------------------- API
 
-router = APIRouter()
+async def _guard(request: Request) -> None:
+    """A channel for adults isn't there for a device that hasn't entered the code: not its page, not its stream."""
+    c = channels.get(request.path_params.get("cid") or "")
+    if c and lock.hidden(c.get("x18")):
+        raise HTTPException(404, "No such channel.")
+
+
+router = APIRouter(dependencies=[Depends(_guard)])
 
 
 def _public(src: dict) -> dict:
@@ -798,6 +1704,10 @@ def _public(src: dict) -> dict:
         out["where"] = "fil"
     out["busy"] = src["id"] in _busy
     out["has_guide"] = bool(src.get("epg_url") or src.get("guide_urls"))
+    if len(sources) > 1:
+        families()
+        out["shared"] = sum(1 for on in _fam["spread"].values() if src["id"] in on)  # channels another list has too
+        out["down"] = down(src["id"])
     return out
 
 
@@ -859,6 +1769,7 @@ def api_delete_source(sid: str):
         for cid in [k for k, c in channels.items() if c["source"] == sid]:
             channels.pop(cid, None)
             guide.pop(cid, None)
+        _health.pop(sid, None)
         _changed()
         _save_sources()
     for suffix in (".m3u", ".channels.json", ".guide.json"):
@@ -881,11 +1792,16 @@ def _guide_id(cid: str) -> str:
     return next((m for m, _ in members.get(of.get(cid, cid), []) if m in guide), cid)
 
 
+@functools.lru_cache(maxsize=100_000)
+def _short(name: str) -> str:
+    return _strip(name)[0]
+
+
 def _brief(c: dict, now: float) -> dict:
     gid = _guide_id(c["id"])
     cur, nxt = now_next(gid, now)
     copies = families()[1].get(c["id"]) or []
-    out = {"id": c["id"], "name": _strip(c["name"])[0], "logo": c.get("logo") or "",
+    out = {"id": c["id"], "name": _short(c["name"]), "logo": logo_of(c),
            "group": c.get("group") or "Övrigt", "num": c.get("num"), "source": c["source"], "has_guide": gid in guide}
     if len(copies) > 1:
         out["copies"] = len(copies)
@@ -898,53 +1814,296 @@ def _brief(c: dict, now: float) -> dict:
     return out
 
 
+_picked: dict = {}  # (the lists and the choice, which list, the device's own extra channels) -> the ids of its list
+_seek = {"at": None, "gen": None, "plain": [], "ids": [], "index": None}
+_seek_lock = threading.Lock()
+
+
+def _seek_ids(q: str, now: float, most: int = 0) -> list[str] | None:
+    """The channels whose name, group or programme now holds every word of q (None: q has no words), in the
+    lists' order. One search in one text: made again each minute, as the programmes are part of it.
+    most: no more than that many (a single letter is in 60 000 names: the first of them are what is shown)."""
+    words = quick.fold(q).split()
+    if not words:
+        return None
+    with _seek_lock:
+        gen = (_fam["gen"], id(channels), len(channels))
+        if _seek["gen"] != gen:
+            order = {s["id"]: i for i, s in enumerate(sources)}
+            _seek.update(gen=gen, plain=[(c["id"], quick.fold(f"{clean_name(c['name'])} {c.get('group') or ''}"))
+                                         for c in sorted(list(channels.values()), key=lambda c: (order.get(c["source"], 99), c.get("num") or 0))])
+        at = (gen, len(guide), int(now // 60))
+        if _seek["at"] != at and _seek["index"] is not None and _seek["at"][0] == gen and not _seek.get("making") and not _seek_now.get():
+            _seek["making"] = True  # only the minute is new: the last minute's answers, and this one's is made behind it
+            quick.later(_seek_again, q, now)
+        elif _seek["at"] != at:
+            of, on, lines = families()[0], {}, []
+            for gid in list(guide):  # a channel's own programme, else that of another copy of it
+                cur = now_next(gid, now)[0]
+                if cur:
+                    on[gid] = t = quick.fold(cur[2])
+                    on.setdefault("fam " + of.get(gid, gid), t)
+            for cid, s in _seek["plain"]:
+                t = on.get(cid) or on.get("fam " + of.get(cid, cid))
+                lines.append(f"{s} {t}" if t else s)
+            _seek.update(at=at, ids=[r[0] for r in _seek["plain"]], index=quick.Index(lines), making=False)
+        ids, index = _seek["ids"], _seek["index"]
+    return [ids[i] for i in index.find(words, most)]
+
+
+_seek_now: contextvars.ContextVar[bool] = contextvars.ContextVar("seek_now", default=False)
+
+
+def _seek_again(q: str, now: float) -> None:
+    mark = _seek_now.set(True)
+    try:
+        _seek_ids(q, now)
+    except Exception:
+        log.exception("the channel search could not be made again")
+        _seek["making"] = False
+    finally:
+        _seek_now.reset(mark)
+
+
+def _list_ver() -> tuple:
+    """What the channel lists are made from: the lists as read and joined, their order, and what is chosen."""
+    return (_fam["gen"], _fam["built"], tuple(s["id"] for s in sources), json.dumps(prefs, sort_keys=True, default=str), len(guide))
+
+
 @router.get("/api/iptv/channels")
+def _channels(request: Request, source: str = "", pick: int = 0, also: str = "", q: str = "", limit: int = 0):
+    if q:  # (a search is quick as it is, and is asked once)
+        return api_channels(source, pick, also, q, limit)
+    # (the page sends its favourites and last channels in the order they were played: the same ones are the same list)
+    also = ",".join(sorted({x for x in also.split(",") if x}))
+    if _seek["gen"] != (_fam["gen"], id(channels), len(channels)) and not _seek.get("making"):
+        _seek["making"] = True  # the list is being looked at: what a search in it needs is made meanwhile
+        quick.later(_seek_again, "x", time.time())
+    return quick.answer(request, ("channels", source, pick, also, limit, lock.is_open()), _list_ver(),
+                        lambda: api_channels(source, pick, also, "", limit), fresh=15,
+                        keep=quick.WARM_FOR if pick else 120, warm=60 if pick else 0, ver=_list_ver,
+                        owner=(lock.who.get(), source, limit) if pick else None)  # (it says what is on now: the chosen channels are kept at hand)
+
+
 def api_channels(source: str = "", pick: int = 0, also: str = "", q: str = "", limit: int = 0):
     """Channels, in playlist order. pick=1: only the chosen groups (plus the ids in `also`, e.g.
     favourites from other groups). q: a search in every channel's name, group and programme."""
     now = time.time()
     order = {s["id"]: i for i, s in enumerate(sources)}
     of, _ = families()
-    cs = [c for c in channels.values() if (not source or c["source"] == source) and of.get(c["id"], c["id"]) == c["id"]]
-    if pick:
-        want, extra = chosen_groups(), {of.get(x, x) for x in also.split(",")} if also else set()
-        cs = [c for c in cs if (c.get("group") or "Övrigt") in want or c["id"] in extra]
-    if q:
-        words = q.lower().split()
+    most = limit * 8 if q and limit and not pick else 0  # (a search shows its first `limit`: no need to find them all)
+    found = _seek_ids(q, now, most) if q else None  # (None also for a search with no word in it, " " or "´": every channel)
+    memo = None if q else (_list_ver(), source, pick, also, lock.is_open())
+    kept = _picked.get(memo) if memo else None
 
-        def hay(c):
-            cur, _ = now_next(c["id"], now)
-            return f"{clean_name(c['name'])} {c.get('group') or ''} {cur[2] if cur else ''}".lower()
-        cs = [c for c in cs if all(w in hay(c) for w in words)]
+    def fits(c):
+        return (not source or c["source"] == source) and of.get(c["id"], c["id"]) == c["id"] and not lock.hidden(c.get("x18"))
+    base_memo = (memo[0], source, pick, "", memo[4]) if memo and pick else None
+    base = _picked.get(base_memo) if base_memo and kept is None else None
+    if kept is not None:  # (which channels the list holds changes only with the lists and the choice: not looked through again)
+        cs = [channels[x] for x in kept if x in channels]
+    elif base is not None:
+        cs = []  # (the chosen ones are known: see below)
+    else:
+        cs = [c for c in (channels.values() if found is None else [channels[x] for x in found if x in channels]) if fits(c)]
+        if most and found is not None and len(found) >= most and len(cs) < limit:  # (too few of the first were shown ones: all of them, then)
+            cs = [c for c in [channels[x] for x in _seek_ids(q, now) if x in channels] if fits(c)]
+    if pick and kept is None:
+        # The chosen groups' channels are the same for every device; a device's favourites and last channels are
+        # added to them. So a channel played for the first time doesn't mean going through all 60 000 again.
+        if base is None:
+            want, spread = chosen_groups(), _fam["spread"]
+
+            def wanted(c):  # (a channel on two lists: chosen if either list's group is)
+                return (c.get("group") or "Övrigt") in want or (
+                    c["id"] in spread and any((channels[m].get("group") or "Övrigt") in want for m, _ in families()[1][c["id"]] if m in channels))
+            chosen = [c for c in cs if wanted(c)]
+            if base_memo and also:
+                if len(_picked) >= 12:
+                    _picked.pop(next(iter(_picked)))
+                _picked[base_memo] = [c["id"] for c in chosen]
+        else:
+            chosen = [channels[x] for x in base if x in channels]
+        have = {c["id"] for c in chosen}
+        extra = {of.get(x, x) for x in also.split(",")} if also else set()
+        cs = chosen + [channels[x] for x in extra if x in channels and x not in have and fits(channels[x])]
     cs.sort(key=lambda c: (order.get(c["source"], 99), c.get("num") or 0))
+    if memo and kept is None:
+        if len(_picked) >= 12:
+            _picked.pop(next(iter(_picked)))
+        _picked[memo] = [c["id"] for c in cs]
     if limit:
         cs = cs[:limit]
     moved = {x: of[x] for x in also.split(",") if x in of and of[x] != x} if also else {}
-    return {"sources": [_public(s) for s in sources], "channels": [_brief(c, now) for c in cs], "total": len(channels),
-            "custom": prefs.get("groups") is not None, "moved": moved}
+    shown = [_brief(c, now) for c in cs]
+    return {"sources": [_public(s) for s in sources], "channels": shown, "total": len(channels),
+            "custom": prefs.get("groups") is not None or bool(prefs.get("kinds")), "moved": moved,
+            "flags": {k: f for k in {country_of(c["group"]) for c in shown} for f in [flag_of(k)] if f}}
+
+
+# ---------------------------------------------------------------- channel logos, from this PC
+# A list's logos lie on a couple of dozen servers of others, some of them gone: every device asked each of them,
+# each time. Now a logo is fetched once (the first to ask for it is sent to where it lies, as before, while it is
+# fetched), kept in data/iptv/logos and served from here; one that can't be had is not asked for again that day.
+
+LOGOS = DIR / "logos"
+_LOGO_KINDS = ((b"\x89PNG", "png", "image/png"), (b"\xff\xd8", "jpg", "image/jpeg"), (b"GIF8", "gif", "image/gif"), (b"RIFF", "webp", "image/webp"))
+_logo_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="logo")
+_logo_at: dict[str, tuple[Path, str]] = {}  # a logo's mark -> (its file, its kind)
+_no_logo: dict[str, float] = {}             # -> when it couldn't be had
+_logo_asked: set[str] = set()
+
+
+@functools.lru_cache(maxsize=100_000)
+def _logo_mark(url: str) -> str:
+    return hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def logo_of(c: dict) -> str:
+    """Where the app gets a channel's logo: from here ("" without one)."""
+    url = c.get("logo") or ""
+    if not url.startswith(("http://", "https://")):
+        return ""
+    mark = _logo_mark(url)
+    if time.time() - _no_logo.get(mark, 0) < 86400:
+        return ""  # asked for and not there (a day ago at most): the app draws the channel's name, and doesn't ask again
+    return f"/api/iptv/logo/{c['id']}?v={mark[:6]}"
+
+
+def _logo_find(mark: str) -> tuple[Path, str] | None:
+    for _, ext, kind in _LOGO_KINDS + ((b"", "svg", "image/svg+xml"),):
+        f = LOGOS / f"{mark}.{ext}"
+        if f.exists():
+            _logo_at[mark] = (f, kind)
+            return _logo_at[mark]
+    return None
+
+
+def _logo_gone(mark: str) -> bool:
+    if mark not in _no_logo:
+        hit = kept.get("nologo:" + mark)
+        _no_logo[mark] = hit[0] if hit else 0.0
+    return time.time() - _no_logo[mark] < 86400
+
+
+def _logo_fetch(url: str, mark: str) -> None:
+    try:
+        data, until = b"", time.monotonic() + 15
+        with net.stream("GET", url, timeout=8, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            for chunk in r.iter_bytes():
+                data += chunk
+                if len(data) > 1_500_000:
+                    raise ValueError("too big for a logo")
+                if time.monotonic() > until:  # (a host sending a few bytes now and then would hold a fetcher for hours)
+                    raise ValueError("too slow for a logo")
+        kind = next(((ext, k) for magic, ext, k in _LOGO_KINDS if data.startswith(magic)), None)
+        if not kind and b"<svg" in data[:800].lower():
+            kind = ("svg", "image/svg+xml")
+        if not kind:
+            raise ValueError("not a picture")
+        LOGOS.mkdir(parents=True, exist_ok=True)
+        f = LOGOS / f"{mark}.{kind[0]}"
+        tmp = f.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(f)
+        _logo_at[mark] = (f, kind[1])
+    except Exception:  # gone, slow, or no picture: the channel is shown by its name
+        _no_logo[mark] = time.time()
+        kept.put("nologo:" + mark, 1)
+    finally:
+        _logo_asked.discard(mark)
+
+
+@router.get("/api/iptv/logo/{cid}")
+def api_logo(cid: str):
+    c = channels.get(cid)
+    url = (c or {}).get("logo") or ""
+    if not c or lock.hidden(c.get("x18")) or not url.startswith(("http://", "https://")):
+        raise HTTPException(404)
+    mark = _logo_mark(url)
+    hit = _logo_at.get(mark) or _logo_find(mark)
+    if hit:  # (shown as a picture only, never as a page of this site)
+        return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff",
+                                                                "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"})
+    if _logo_gone(mark):  # (the browser keeps the "no" too: it doesn't ask again each time the channels are shown)
+        raise HTTPException(404, headers={"Cache-Control": "public, max-age=43200"})
+    if mark not in _logo_asked:
+        _logo_asked.add(mark)
+        _logo_pool.submit(_logo_fetch, url, mark)
+    return RedirectResponse(url, 307, headers={"Cache-Control": "no-store"})
+
+
+FLAGS = DIR / "flags"
+_no_flag: dict[str, float] = {}  # code -> when asking for it failed
+
+
+@router.get("/api/iptv/flag/{code}")
+def api_flag(code: str):
+    """A country's flag as a small picture: fetched once from flagcdn.com (only the two letters are sent) and kept."""
+    if not re.fullmatch(r"[a-z]{2}", code):
+        raise HTTPException(404)
+    f = FLAGS / f"{code}.png"
+    if not f.exists():
+        if time.time() - _no_flag.get(code, 0) < 3600:
+            raise HTTPException(404)
+        try:
+            r = net.get(f"https://flagcdn.com/w80/{code}.png", timeout=10, follow_redirects=True)
+            r.raise_for_status()
+            FLAGS.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_bytes(r.content)
+            tmp.replace(f)
+        except (httpx.HTTPError, OSError):
+            _no_flag[code] = time.time()
+            raise HTTPException(404)
+    return FileResponse(f, media_type="image/png", headers={"Cache-Control": "public, max-age=2592000"})
+
+
+_countries: dict = {"for": None, "list": []}
+
+
+def _prefs_countries() -> list[dict]:
+    """The countries and their groups, with how many channels each has: counted once for the lists as they are
+    (62 000 channels take 50 ms to count, each time the chooser was opened)."""
+    mark = (_fam["gen"], id(channels), len(channels), tuple(s["id"] for s in sources), lock.is_open())
+    if _countries["for"] == mark:
+        return _countries["list"]
+    count: dict[str, int] = {}
+    order, where = {s["id"]: i for i, s in enumerate(sources)}, {}
+    for c in channels.values():
+        if lock.hidden(c.get("x18")):
+            continue
+        g = c.get("group") or "Övrigt"
+        count[g] = count.get(g, 0) + 1
+        where.setdefault(g, set()).add(order.get(c["source"], 0))
+    by: dict[str, list] = {}
+    for g, n in count.items():  # ("lists": which of the lists have the group, when there are several)
+        by.setdefault(country_of(g), []).append({"name": g, "count": n, "kind": kind_of(g), "lists": sorted(where[g])})
+    first = ["Sweden", "Norway", "United Kingdom", "Denmark", "Finland"]
+    countries = sorted(by.items(), key=lambda kv: (first.index(kv[0]) if kv[0] in first else 99, not flag_of(kv[0]), -sum(x["count"] for x in kv[1])))
+    out = [{"name": k, "label": COUNTRY_SV.get(k, k), "flag": flag_of(k), "count": sum(x["count"] for x in v),
+            "groups": sorted(v, key=lambda x: x["name"])} for k, v in countries]
+    _countries.update({"for": mark, "list": out})
+    return out
 
 
 @router.get("/api/iptv/prefs")
 def api_prefs():
     """What can be chosen (countries and their groups, film and series categories) and what is chosen."""
-    count: dict[str, int] = {}
-    for c in channels.values():
-        g = c.get("group") or "Övrigt"
-        count[g] = count.get(g, 0) + 1
-    by: dict[str, list] = {}
-    for g, n in count.items():
-        by.setdefault(country_of(g), []).append({"name": g, "count": n})
-    first = ["Sweden", "Norway", "United Kingdom", "Denmark", "Finland"]
-    countries = sorted(by.items(), key=lambda kv: (first.index(kv[0]) if kv[0] in first else 99, -sum(x["count"] for x in kv[1])))
     from . import iptv_vod  # noqa: films and series register themselves there
-    return {"groups": sorted(chosen_groups()), "custom": prefs.get("groups") is not None,
-            "countries": [{"name": k, "label": COUNTRY_SV.get(k, k), "count": sum(x["count"] for x in v),
-                           "groups": sorted(v, key=lambda x: x["name"])} for k, v in countries],
-            "vod": iptv_vod.chosen_cats(), "vod_cats": iptv_vod.all_cats()}
+    custom = prefs.get("groups") is not None
+    return {"groups": sorted(prefs["groups"] if custom else default_groups()), "custom": custom,
+            "kinds": sorted(prefs.get("kinds") or []), "skip": sorted(prefs.get("skip") or []),
+            "kind_names": [{"key": k, "label": label} for k, label in KINDS], "lists": [s.get("name") or "" for s in sources],
+            "countries": _prefs_countries(),
+            "vod": iptv_vod.chosen_cats(shown=True), "vod_cats": iptv_vod.all_cats()}
 
 
 class PrefsIn(BaseModel):
     groups: list[str] | None = None
+    kinds: list[str] | None = None   # "Sweden|sport": every group of that kind in that country
+    skip: list[str] | None = None    # groups left out of a chosen kind
     vod: list[str] | None = None
     reset_groups: bool = False
     reset_vod: bool = False
@@ -952,12 +2111,22 @@ class PrefsIn(BaseModel):
 
 @router.put("/api/iptv/prefs")
 def api_set_prefs(body: PrefsIn):
+    from . import iptv_vod  # noqa
     if body.groups is not None:
-        prefs["groups"] = sorted(set(body.groups))
+        # (a locked device isn't shown the groups for adults, so it can't have meant to take them away)
+        kept = {g for g in prefs.get("groups") or [] if lock.hidden(lock.adult_group(g))}
+        prefs["groups"] = sorted(set(body.groups) | kept)
+    if body.kinds is not None:
+        kept = {k for k in prefs.get("kinds") or [] if k.endswith("|vuxet") and not lock.is_open()}
+        prefs["kinds"] = sorted({k for k in body.kinds if "|" in k} | kept)
+    if body.skip is not None:
+        prefs["skip"] = sorted(set(body.skip))
     if body.vod is not None:
-        prefs["vod"] = list(dict.fromkeys(body.vod))
+        kept = [k for k in prefs.get("vod") or [] if lock.hidden(lock.adult_group(k))]
+        prefs["vod"] = list(dict.fromkeys(body.vod + kept))
     if body.reset_groups:
-        prefs.pop("groups", None)
+        for k in ("groups", "kinds", "skip"):
+            prefs.pop(k, None)
     if body.reset_vod:
         prefs.pop("vod", None)
     save_prefs()
@@ -965,7 +2134,8 @@ def api_set_prefs(body: PrefsIn):
 
 
 @router.get("/api/iptv/channel/{cid}")
-def api_channel(cid: str):
+def api_channel(cid: str, play: int = 0):
+    """play: the player is opening it now (and not just asking what it shows)."""
     c = channel(cid)
     out = _brief(c, time.time())
     out["stream"] = f"/iptv/{cid}/index.m3u8"
@@ -982,6 +2152,33 @@ def api_channel(cid: str):
         out["copies"] = [x | {"label": names.get(x["id"], x["label"])} for x in out["copies"]]
         out["copies"] += [{"id": m, "label": label, "drm": False} for m, label in match["copies"] if m not in have and m in channels]
         out["match"] = {"title": match["title"], "where": names.get(cid) or match["label"]}
+    fam = {x["id"] for x in out["copies"]} | {cid}
+    lists = {channels[x]["source"] for x in fam if x in channels}
+    taken = {s for s in lists if in_use(s, but=fam)}  # a film or another channel is playing from it on another screen
+    bad = {x["id"] for x in out["copies"] if x["id"] in channels and (down(channels[x["id"]]["source"]) or channels[x["id"]]["source"] in taken)}
+    if bad and len(bad) < len(out["copies"]):  # a list isn't answering or is taken, and another has the channel: its copies come last
+        out["copies"] = [x for x in out["copies"] if x["id"] not in bad] + [x | {"down": True} for x in out["copies"] if x["id"] in bad]
+        if cid in bad:
+            out["instead"] = next((x["id"] for x in out["copies"] if not x["drm"] and x["id"] not in bad), None)
+            out["taken"] = c["source"] in taken and not down(c["source"])
+    if c["source"] in taken and not out.get("instead"):  # no other list has it: playing it here ends that there
+        out["busy"] = name_of(used_by(c["source"], but=fam)) or "något annat"
+    # Another screen is on this very channel (or match), by another copy from the same list: this one joins it there.
+    # A second copy would be a second connection, which the list doesn't give.
+    now = time.time()
+    same = next((k for k in fam if k != cid and k in channels and channels[k]["source"] == c["source"]
+                 and now - _using.get(k, 0) < 15 and watched_by_others(k)), None)
+    if same and not out.get("instead"):
+        out["instead"], out["same"], out["busy"] = same, True, name_of(same)
+    if play and not c.get("drm") and not out.get("instead") and not out.get("busy") \
+            and time.time() - _not_hls.get(cid, 0) > NOT_HLS:
+        _pressed[c["source"]] = cid
+        going = _ahead_begin(cid)  # (None: the pointer rested on it, and it is being asked for already)
+        if going is not None:  # (a thread of its own: the read-ahead pool may be full of pieces that are slow to come)
+            try:
+                threading.Thread(target=_play_ahead, args=(cid, going), daemon=True, name="play-ahead").start()
+            except Exception:
+                _ahead_end(cid, going)
     return out
 
 
@@ -1001,30 +2198,119 @@ AHEAD_ADDR = 25.0    # within this, the provider's final address is asked direct
 AHEAD_SEG = 45.0
 
 
+# A list gives one connection, so a channel's playlist is asked for ahead by one at a time: the pointer resting on
+# it (warm_channel) or the press (_play_ahead), never both, and the player's own request waits for that answer.
+_ahead_going: dict[str, threading.Event] = {}  # channel -> set when its playlist, asked for ahead, is here (or isn't)
+_pressed: dict[str, str] = {}                  # list -> the channel of it last chosen to play
+_not_hls: dict[str, float] = {}                # channel -> when its address was found to be the stream itself
+NOT_HLS = 60  # s that is believed: long enough that one start asks once, short enough that a wrong answer passes
+
+
+def _ahead_begin(cid: str) -> threading.Event | None:
+    """Say that this channel is being asked for ahead; None when it already is."""
+    with _ahead_lock:
+        if cid in _ahead_going:
+            return None
+        ev = _ahead_going[cid] = threading.Event()
+        return ev
+
+
+def _ahead_end(cid: str, ev: threading.Event) -> None:
+    with _ahead_lock:
+        if _ahead_going.get(cid) is ev:
+            del _ahead_going[cid]
+    ev.set()
+
+
+def _ahead_others(cid: str, source: str) -> None:
+    """Wait for another channel of the same list that is being asked for ahead just now (the one chosen a moment
+    before this one): two questions at once are two connections."""
+    with _ahead_lock:
+        others = [e for k, e in _ahead_going.items() if k != cid and channels.get(k, {}).get("source") == source]
+    for e in others:
+        e.wait(3)
+
+
+def _play_ahead(cid: str, going: threading.Event) -> None:
+    """The player said it is opening this channel: its playlist is asked for now, and its first pieces begin to
+    come. A TV needs most of a second from the press until its own first request (it builds the player first),
+    and a channel's playlist takes the provider 0.7 s: that second is not waited out twice."""
+    try:
+        c = channel(cid)
+        with _ahead_lock:
+            hit = _ahead_pl.get(cid)
+        if hit and time.time() - hit[0] < AHEAD_TEXT:
+            return
+        _ahead_others(cid, c["source"])
+        chosen = lambda: _pressed.get(c["source"]) == cid  # noqa: E731 (another channel of the list was chosen since)
+        if not chosen():
+            return
+        _channel_ahead[0] = time.time()  # (a film read ahead gives way to it)
+        claim(cid)
+        text, final = _fetch_playlist(c["url"], c["headers"])
+        if text is None:
+            _not_hls[cid] = time.time()  # the stream itself: it starts when asked, and isn't asked about again here
+            return
+        now = time.time()
+        with _ahead_lock:
+            _ahead_pl[cid] = (now, text, final)
+        if chosen():
+            _segs_ahead(text, final, c["headers"], now, still=chosen)
+    except Exception as e:
+        log.info("%s: not asked ahead (%s)", cid, type(e).__name__)  # (the player asks itself, and says what was wrong)
+    finally:
+        _ahead_end(cid, going)
+
+
 def _fetch_bytes(url: str, headers: dict) -> bytes:
-    with httpx.Client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
+    with net.client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
         r = c.get(url)
         r.raise_for_status()
         return r.content
 
 
+def _fetch_flow(url: str, headers: dict, flow: _Flow) -> bytes:
+    """The same, with what has arrived so far put in `flow` as it comes (see _arriving)."""
+    flow.begun = True
+    try:
+        with net.client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
+            with c.stream("GET", url) as r:
+                r.raise_for_status()
+                for chunk in r.iter_bytes(1 << 16):
+                    flow.add(chunk)
+    except BaseException as e:
+        flow.end(e)
+        raise
+    flow.end()
+    return b"".join(flow.parts)
+
+
 def warm_channel(cid: str) -> None:
     c = channel(cid)
-    if c.get("drm") or busy(but=cid):
-        return  # (reading ahead would cut off what is playing)
+    if c.get("drm") or busy(but=cid) or time.time() - _using.get(cid, 0) < 15:
+        return  # (reading ahead would cut off what is playing; and what is playing here needs none)
     _channel_ahead[0] = time.time()  # (a film read ahead gives way to it)
     claim(cid)
     with _ahead_lock:
         hit = _ahead_pl.get(cid)
     if hit and time.time() - hit[0] < AHEAD_TEXT:
         return
-    text, final = _fetch_playlist(c["url"], c["headers"])
-    if text is None:
-        return  # not HLS: it would need ffmpeg and a connection of its own, so it starts when asked
-    now = time.time()
-    with _ahead_lock:
-        _ahead_pl[cid] = (now, text, final)
-    _segs_ahead(text, final, c["headers"], now)
+    if time.time() - _not_hls.get(cid, 0) < NOT_HLS:
+        return
+    going = _ahead_begin(cid)
+    if going is None:
+        return  # (it was pressed meanwhile, and is being asked for)
+    try:
+        text, final = _fetch_playlist(c["url"], c["headers"])
+        if text is None:
+            _not_hls[cid] = time.time()
+            return  # not HLS: it would need ffmpeg and a connection of its own, so it starts when asked
+        now = time.time()
+        with _ahead_lock:
+            _ahead_pl[cid] = (now, text, final)
+        _segs_ahead(text, final, c["headers"], now, cid)
+    finally:
+        _ahead_end(cid, going)
 
 
 _first_ask: dict[str, float] = {}  # playlist (channel or variant) -> when the player last read it
@@ -1039,14 +2325,14 @@ def _starting(key: str) -> bool:
     return now - last > 30
 
 
-def _segs_ahead(text: str, final: str, headers: dict, now: float) -> None:
-    """Begin fetching the pieces hls.js starts a live playlist with (one after the other)."""
+def _segs_ahead(text: str, final: str, headers: dict, now: float, resting: str = "", still=None) -> None:
+    """Begin fetching the pieces hls.js starts a live playlist with (one after the other). `resting`: the channel,
+    when nobody plays it yet (a pointer rests on it): a piece isn't begun once something else is being watched.
+    still: whether it is still the channel chosen (asked before each piece: another may have been pressed)."""
     if "#EXT-X-STREAM-INF" in text:
         return  # which variant the player takes isn't known yet
     with _ahead_lock:
-        for u, (t, _) in list(_ahead_seg.items()):
-            if now - t > AHEAD_SEG:
-                del _ahead_seg[u]
+        _ahead_sweep(now)
     # The pieces hls.js starts with: liveSyncDurationCount (5) target durations from the end.
     lines = text.splitlines()
     target, segs, dur = 10.0, [], 0.0
@@ -1065,15 +2351,67 @@ def _segs_ahead(text: str, final: str, headers: dict, now: float) -> None:
     prev: Future | None = None
     for _, u in segs[max(0, k):k + 2]:  # one after the other: the first one is needed first
         with _ahead_lock:
-            if u in _ahead_seg:
+            if u in _ahead_seg or u in _shared:  # (asked ahead already, or a player has it)
                 continue
 
-            def get(u=u, before=prev):
-                if before is not None:
-                    before.exception()  # (waits for it; its failure is its own)
-                return _fetch_bytes(u, headers)
+            flow = _arriving[u] = _Flow()
+
+            def get(u=u, before=prev, flow=flow):
+                try:
+                    if before is not None:
+                        before.exception()  # (waits for it; its failure is its own)
+                    if resting and busy(but=resting):
+                        raise RuntimeError("something else is playing")  # (the player, if it comes, asks for it itself)
+                    if still is not None and not still():
+                        raise RuntimeError("another channel was chosen")
+                except BaseException as e:
+                    flow.end(e)
+                    raise
+                return _fetch_flow(u, headers, flow)
             prev = _ahead_pool.submit(get)
             _ahead_seg[u] = (now, prev)
+    t = threading.Timer(AHEAD_SEG + 5, _ahead_swept)  # (what nobody asks for is let go, also when nothing more is played)
+    t.daemon = True
+    t.start()
+
+
+def _ahead_sweep(now: float) -> None:
+    """(with _ahead_lock held) Pieces fetched ahead too long ago to be used: each is megabytes."""
+    for u, (t, _) in list(_ahead_seg.items()):
+        if now - t > AHEAD_SEG:
+            del _ahead_seg[u]
+    for u, f in list(_arriving.items()):
+        if now - f.made > AHEAD_SEG:
+            del _arriving[u]
+
+
+def _ahead_swept() -> None:
+    now = time.time()
+    with _ahead_lock:
+        _ahead_sweep(now)
+        for u, e in list(_shared.items()):
+            if now - e["t"] > 90:
+                del _shared[u]
+    with _mp4_lock:
+        for k, e in list(_mp4_made.items()):
+            if now - e["t"] > MP4_KEEP and e["done"].is_set():
+                del _mp4_made[k]
+
+
+@router.get("/api/iptv/taken/{what}")
+def api_taken(what: str):
+    """Whether another screen has the turn of the list this channel or film comes from (see _held): a player
+    whose stream broke asks before it tries again, and tells its viewer instead of taking the list back."""
+    other = lost(what)
+    return {"taken": bool(other), "by": name_of(other) if other else ""}
+
+
+@router.post("/api/iptv/take/{cid}")
+def api_take(cid: str):
+    """"Spela här": this device plays the channel, and what another screen plays from its list ends there."""
+    channel(cid)
+    take(cid)
+    return {"ok": True}
 
 
 @router.post("/api/iptv/warm-channel/{cid}")
@@ -1092,6 +2430,12 @@ def api_warm_channel(cid: str):
 
 def _playlist_now(cid: str, c: dict) -> tuple[str | None, str]:
     with _ahead_lock:
+        going = _ahead_going.get(cid)
+    if going is not None:
+        going.wait(12)  # (asked for a moment ago, for this very start: not asked for twice, however slow the answer)
+    if time.time() - _not_hls.get(cid, 0) < NOT_HLS:
+        return None, c["url"]  # (found to be the stream itself: it is repackaged, and not asked about again)
+    with _ahead_lock:
         hit = _ahead_pl.get(cid)
     if hit:
         age = time.time() - hit[0]
@@ -1107,32 +2451,128 @@ def _playlist_now(cid: str, c: dict) -> tuple[str | None, str]:
     return _fetch_playlist(c["url"], c["headers"])
 
 
+# How a channel's start went, in the log: one line for each start, once its first piece has been given. A TV took
+# 6-12 s to show a picture, and what the server's share of that is could only be guessed.
+_starts: dict[tuple[str, str], dict] = {}  # (device, channel) -> {"t0", "marks", "said"}
+
+
+def _stage(cid: str, name: str, began: float, size: int = 0) -> None:
+    now, key = time.time(), (lock.who.get(), cid)
+    s = _starts.get(key)
+    if name == "index" and (not s or began - s["last"] > 30):  # (not asked for in a while: a start, not a reload)
+        for k in [k for k, v in list(_starts.items()) if now - v["last"] > 120]:
+            _starts.pop(k, None)
+        s = _starts[key] = {"t0": began, "last": began, "marks": [], "said": False}
+    if s and name in ("index", "list"):
+        s["last"] = now
+    if not s or s["said"] or len(s["marks"]) > 12:
+        return
+    s["marks"].append(f"{name} at {(began - s['t0']) * 1000:.0f} ms took {(now - began) * 1000:.0f}" + (f" ({size / 1e6:.1f} MB)" if size else ""))
+    if name.startswith("piece"):
+        s["said"] = True
+        log.info("%s: started for %s: %s", cid, key[0].rsplit(".", 1)[-1] or "?", "; ".join(s["marks"]))
+
+
 @router.get("/iptv/{cid}/index.m3u8")
-def iptv_index(cid: str):
-    c = channel(cid)
-    using(cid)
-    text, final = _playlist_now(cid, c)
+def iptv_index(cid: str, request: Request = None, mp4: int = 0):
+    c, began = channel(cid), time.time()
+    reader = request is not None and "x-reader" in request.headers
+    if not reader:  # (the English transcriber is no viewer: the channel is free when its viewer leaves)
+        using(cid)
+    text, final = _asked(cid, lambda: _playlist_now(cid, c))
+    if not reader:
+        _stage(cid, "index", began)
     if text is None:  # not HLS: repackage it
-        return Response(status_code=307, headers={"Location": f"/iptv/{cid}/r/index.m3u8"})
+        return Response(status_code=307, headers={"Location": f"/iptv/{cid}/r/index.m3u8" + ("?mp4=1" if mp4 else "")})
+    _seen_pl[cid] = (time.time(), text, final)
     if _starting(cid):
         _segs_ahead(text, final, c["headers"], time.time())  # its first pieces start coming while hls.js reads this
-    return _playlist_response(rewrite(cid, text, final, c["headers"]))
+    return _playlist_response(rewrite(cid, text, final, c["headers"], mp4=bool(mp4)))
+
+
+@router.get("/iptv/{cid}/a.m3u8")
+def iptv_audio(cid: str, request: Request):
+    """The live transcriber's playlist of a channel: the one the player's reloads fetched, or a fresh one if the
+    player hasn't asked for a while. From a master playlist, its audio (or smallest variant), asked for each time."""
+    c = channel(cid)
+    if _leftover(cid, request):
+        raise HTTPException(503, "Something else is playing.")
+    hit = _seen_pl.get(cid)
+    if hit and time.time() - hit[0] < SEEN_FOR:
+        text, final = hit[1], hit[2]
+    else:
+        text, final = _fetch_playlist(c["url"], c["headers"])
+        if text is None:
+            raise HTTPException(502, "Not a playlist")
+        _seen_pl[cid] = (time.time(), text, final)
+    if "#EXT-X-STREAM-INF" not in text:
+        return _playlist_response(rewrite(cid, text, final, c["headers"]))  # (the player's own names: one download serves both)
+    try:
+        url = _audio_variant(text, final)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    text, final = _fetch_playlist(url, c["headers"])
+    if text is None:
+        raise HTTPException(502, "Not a playlist")
+    return _playlist_response(rewrite(cid, text, final, c["headers"], playlist="audio"))
 
 
 @router.get("/iptv/{cid}/m/{token}.m3u8")
-def iptv_media(cid: str, token: str, request: Request):
+def iptv_media(cid: str, token: str, request: Request, mp4: int = 0):
     channel(cid)
+    began = time.time()
     if "x-reader" not in request.headers:  # (not the English transcriber: it stops when nobody watches)
         using(cid)
     elif _leftover(cid, request):
         raise HTTPException(503, "Something else is playing.")
-    url, headers = _target(token)
-    text, final = _fetch_playlist(url, headers)
+    try:
+        url, headers = _target(token)
+    except HTTPException:
+        # The server started anew while this was playing: which address the name stood for is forgotten, and the
+        # player never reads the channel's first playlist again. It is read here, which names its variants anew.
+        c = channel(cid)
+        text, final = _asked(cid, lambda: _fetch_playlist(c["url"], c["headers"]))
+        if text is None:
+            raise
+        rewrite(cid, text, final, c["headers"], mp4=bool(mp4))
+        url, headers = _target(token)
+    text, final = _asked(cid, lambda: _fetch_playlist(url, headers))
     if text is None:
         raise HTTPException(502, "Not a playlist")
+    if "x-reader" not in request.headers:
+        _stage(cid, "list", began)
     if _starting(token):
         _segs_ahead(text, final, headers, time.time())
-    return _playlist_response(rewrite(cid, text, final, headers, playlist=token))
+    return _playlist_response(rewrite(cid, text, final, headers, playlist=token, mp4=bool(mp4)))
+
+
+@router.get("/iptv/{cid}/f/{name}")
+def iptv_mp4(cid: str, name: str, p: str = "index"):
+    """A piece of a channel as MP4 (see "MP4 pieces"), or the header its playlist's pieces share."""
+    channel(cid)
+    using(cid)
+    began = time.time()
+    if not re.fullmatch(r"[\w-]{1,40}", p):
+        raise HTTPException(404)
+    try:
+        if name.startswith("init-"):
+            body = mp4_init(cid, name[5:].split(".")[0])
+            _stage(cid, "header", began)
+        else:
+            url, headers = _target(name.split(".")[0])
+            coming = mp4_piece_coming(cid, p, url, lambda: _piece_bytes(url, headers))
+            if coming is not None:
+                _stage(cid, "piece, sent as it comes,", began)
+                return StreamingResponse(coming, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+            body = mp4_piece(cid, p, url, lambda: _piece_bytes(url, headers))
+            _stage(cid, "piece", began, len(body))
+    except HTTPException as e:
+        if e.status_code == 404:
+            raise
+        raise _mp4_failed(cid, e)
+    except Exception as e:
+        raise _mp4_failed(cid, e)
+    return Response(body, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
 
 _shared: dict[str, dict] = {}  # provider address of a piece -> {"t", "done": Event, "data"}: one download for all
@@ -1143,21 +2583,31 @@ def iptv_segment(cid: str, name: str, request: Request):
     url, headers = _target(name.split(".")[0])
     if "x-reader" not in request.headers:
         using(cid)
+        _stage(cid, "piece asked", time.time())  # (sent as it arrives: how long it takes is the player's to say)
     elif _leftover(cid, request):
         raise HTTPException(503, "Something else is playing.")
     ranged = "range" in request.headers
     ctype = "video/mp2t" if url.split("?")[0].endswith(".ts") else "application/octet-stream"
+    took = None
     with _ahead_lock:
         hit = _ahead_seg.pop(url, None)
-    if hit and not ranged and time.time() - hit[0] < AHEAD_SEG:
+        ahead = bool(hit) and not ranged and time.time() - hit[0] < AHEAD_SEG
+        if ahead and url not in _shared:  # (said at once: whoever else wants it waits for this, and doesn't fetch it too)
+            took = _shared[url] = {"t": time.time(), "done": threading.Event(), "data": None}
+    if ahead:
         try:  # fetched ahead (or still arriving): serve it from memory
             data = hit[1].result(timeout=20)
-            with _ahead_lock:
-                _shared[url] = {"t": time.time(), "done": threading.Event(), "data": data}
-                _shared[url]["done"].set()
+            if took is not None:
+                took["data"] = data
             return Response(data, media_type=ctype, headers={"Cache-Control": "no-store"})
         except Exception:
-            pass  # ask the provider as usual
+            if took is not None:
+                with _ahead_lock:
+                    if _shared.get(url) is took:
+                        del _shared[url]
+        finally:
+            if took is not None:
+                took["done"].set()  # ask the provider as usual
     mine = None
     if not ranged:
         # The player and the English transcriber both read each piece: with one connection allowed, two
@@ -1173,7 +2623,7 @@ def iptv_segment(cid: str, name: str, request: Request):
         if mine is None:
             if e["done"].wait(25) and e["data"]:
                 return Response(e["data"], media_type=ctype, headers={"Cache-Control": "no-store"})
-    client = httpx.Client(headers=_headers(headers), follow_redirects=True, timeout=30)
+    client = net.client(headers=_headers(headers), follow_redirects=True, timeout=30)
     try:
         r = client.send(client.build_request("GET", url, headers={"Range": request.headers["range"]} if ranged else None), stream=True)
     except httpx.HTTPError as e:
@@ -1212,10 +2662,20 @@ def iptv_segment(cid: str, name: str, request: Request):
 
 
 @router.get("/iptv/{cid}/r/{name}")
-def iptv_remuxed(cid: str, name: str):
-    if not re.fullmatch(r"index\.m3u8|s\d{6}\.ts", name):
+def iptv_remuxed(cid: str, name: str, request: Request, mp4: int = 0):
+    if not re.fullmatch(r"index\.m3u8|s\d{6}\.ts|init\.mp4", name):
         raise HTTPException(404)
-    using(cid)
+    if "x-reader" not in request.headers:  # (not the English transcriber: it is no viewer)
+        using(cid)
+    elif time.time() - _using.get(cid, 0) > 15:  # its viewer is gone: the transcriber doesn't keep the repackaging (and the list's connection) going
+        raise HTTPException(503, "Nobody is watching.")
+    if name == "init.mp4":
+        try:
+            return Response(mp4_init(cid, "r"), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise _mp4_failed(cid, e)
     r = _remux.get(cid)
     # Segments are served from the running copy; only the playlist starts ffmpeg (again).
     d = r["dir"] if r and name != "index.m3u8" else _remux_start(cid)
@@ -1225,10 +2685,28 @@ def iptv_remuxed(cid: str, name: str):
             break
         r = _remux.get(cid)
         if r and r["proc"].poll() is not None and not f.exists():
+            _note(cid, False)
             raise HTTPException(502, "The channel stopped.")
         time.sleep(0.2)
     else:
+        _note(cid, False)
         raise HTTPException(504, "The channel didn't start.")
+    _note(cid, True)
     if name == "index.m3u8":
-        return _playlist_response(f.read_text(errors="replace"))
+        text = f.read_text(errors="replace")
+        if mp4 and mp4_wanted(cid):  # (see "MP4 pieces")
+            lines = text.splitlines()
+            pieces = [l for l in lines if re.fullmatch(r"s\d{6}\.ts", l)]
+            if pieces:
+                seed = d / pieces[max(0, len(pieces) - 4)]
+                _mp4_state(cid, "r")["seed"] = (str(seed), seed.read_bytes)
+                at = next(i for i, l in enumerate(lines) if l.startswith(("#EXTINF", "#EXT-X-PROGRAM-DATE-TIME")))
+                lines.insert(at, '#EXT-X-MAP:URI="init.mp4"')
+                text = "\n".join(l + "?mp4=1" if l in pieces else l for l in lines) + "\n"
+        return _playlist_response(text)
+    if mp4:
+        try:
+            return Response(mp4_piece(cid, "r", str(f), f.read_bytes), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+        except Exception as e:
+            raise _mp4_failed(cid, e)
     return FileResponse(f, media_type="video/mp2t", headers={"Cache-Control": "no-store"})

@@ -7,7 +7,7 @@ APP_CSS = (lgtv.WEB / "app.css").read_text(encoding="utf-8")
 def test_nothing_chromium_38_cannot_read_is_left():
     out = lgtv.convert_css(APP_CSS)
     for bad in ("var(", "clamp(", "min(", "max(", "aspect-ratio", "inset:", "sticky", ":has(", ":focus-visible",
-                "backdrop-filter", "display:grid", "grid-template", "{gap:", ";gap:", "row-gap", "\x00"):
+                "backdrop-filter", "display:grid", "grid-template", "{gap:", ";gap:", "row-gap", ":fullscreen", "place-items", "\x00"):
         assert bad not in out, bad
     assert "vw" not in out and "vh" not in out
 
@@ -77,7 +77,33 @@ def test_prefixes_and_font_weights():
 def test_page_loads_the_tv_files_around_app_js():
     html = lgtv.index_html()
     assert 'content="width=1920' in html and "window.LG_TV = 1" in html
-    order = [html.index(s) for s in ("/tv/lib/core-js.min.js", "compat.js?v=", "tv.css?v=", "/tv/lib/hls.min.js",
-                                     "app.js?v=", "remote.js?v=")]
-    assert order[0] < order[1] < order[3] < order[4] < order[5]
+    order = [html.index(s) for s in ("/tv/lib/core-js.min.js", "compat.js?v=", "app.css?v=", "tv.css?v=", "app.js?v=", "remote.js?v=")]
+    assert order == sorted(order)
+    assert "/api/browse/home?rows=3" in html and "/api/iptv/vod/rows?per=12" in html  # the TV's shorter start page
+    # the video library is fetched when something is first played, not at every start
+    assert '<script src="/tv/lib/hls.min.js">' not in html and 'window.LG_HLS = "/tv/lib/hls.min.js"' in html
     assert "preconnect" not in html
+
+
+def test_version_changes_with_any_tv_file(monkeypatch):
+    before = lgtv.lg_version()["v"]
+    assert before == lgtv.lg_version()["v"]
+    stamp = lgtv._stamp
+    monkeypatch.setattr(lgtv, "_stamp", lambda p: "changed" if p.name == "remote.js" else stamp(p))
+    assert lgtv.lg_version()["v"] != before
+
+
+def test_text_is_a_step_bigger_on_the_tv():
+    css = lgtv.convert_css(".a{font-size:16px} .b{font-size:20px;height:20px} .c{font-size:80px} #subs span{font-size:46px} .d{font-size:1.2em}")
+    assert ".a{font-size:19.2px}" in css and ".b{font-size:24px;height:20px}" in css  # (only text grows, not boxes)
+    assert ".c{font-size:80px}" in css and "#subs span{font-size:46px}" in css and ".d{font-size:1.2em}" in css
+
+
+def test_only_a_plain_file_name_is_served():
+    """With a backslash in the name, Windows walks out of the folder: any device at home could read any file here."""
+    from fastapi import HTTPException
+    import pytest
+    for name in ("..\\..\\.env.example", "..\\app.css", "..", ".env", "a\\b.js", "a/b.js", "..%5Cx"):
+        with pytest.raises(HTTPException):
+            lgtv.lg_file(name)
+    assert str(lgtv.lg_file("app.js").path).endswith("app.js") and str(lgtv.lg_file("remote.js").path).endswith("remote.js")

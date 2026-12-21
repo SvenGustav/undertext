@@ -11,12 +11,15 @@ import hashlib
 import json
 import logging
 import re
+import shutil
+import subprocess
 import threading
 import time
 import unicodedata
 from pathlib import Path
 
 import httpx
+from . import net
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
@@ -118,7 +121,7 @@ def _pick(teams: list[dict], sport: str, names: list[str]) -> dict | None:
 def _look_up(sport: str, names: list[str]) -> dict:
     for q in list(dict.fromkeys(_ascii(n).strip() for n in names))[:4]:
         while True:
-            r = httpx.get(API, params={"t": q}, timeout=20)
+            r = net.get(API, params={"t": q}, timeout=20)
             time.sleep(PAUSE)
             if r.status_code != 429:
                 break
@@ -205,12 +208,44 @@ def api_badge(k: str):
 
 
 @router.get("/api/iptv/photo/{p}")
-def api_photo(p: str):
+def api_photo(p: str, w: int = 0):
     if not any(p in v for v in PHOTOS.values()):
         return _serve(None)
+    small = w == SMALL  # the TV asks for the size it shows: its processor is slow at unpacking and shrinking
     if p.endswith(".jpg"):
-        return FileResponse(OURS / p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
-    return _serve(f"https://images.unsplash.com/photo-{p}?w=800&h=450&fit=crop&fm=jpg&q=75")
+        return FileResponse(_small(OURS / p) if small else OURS / p, media_type="image/jpeg",
+                            headers={"Cache-Control": "public, max-age=2592000"})
+    size = f"w={SMALL}&h={SMALL * 9 // 16}" if small else "w=800&h=450"
+    return _serve(f"https://images.unsplash.com/photo-{p}?{size}&fit=crop&fm=jpg&q=75")
+
+
+SMALL = 352
+
+
+def _small(path: Path) -> Path:
+    """One of our own photos at the TV's size, made once by ffmpeg (the whole photo when there is no ffmpeg)."""
+    out = iptv.DIR / "teams" / f"{path.stem}-{SMALL}.jpg"
+    if out.exists():
+        return out
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return path
+    tmp = out.with_name(out.stem + ".tmp.jpg")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([exe, "-v", "error", "-y", "-i", str(path), "-vf", f"scale={SMALL}:-2", "-q:v", "4", str(tmp)],
+                       check=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        tmp.replace(out)
+        return out
+    except Exception as e:
+        log.info("photo %s: not made smaller (%s)", path.name, e)
+        return path
+
+
+def small_ahead() -> None:
+    """Our own photos at the TV's size, made after a start: not inside the first asking for each."""
+    for f in sorted(OURS.glob("*.jpg")):
+        _small(f)
 
 
 def _serve(url: str | None) -> FileResponse:
@@ -221,7 +256,7 @@ def _serve(url: str | None) -> FileResponse:
     path = folder / hashlib.sha1(url.encode()).hexdigest()[:20]
     if not path.exists():
         try:
-            r = httpx.get(url, timeout=20, follow_redirects=True)
+            r = net.get(url, timeout=20, follow_redirects=True)
             r.raise_for_status()
         except httpx.HTTPError:
             raise HTTPException(502, "The picture couldn't be fetched.")

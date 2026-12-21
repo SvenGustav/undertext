@@ -128,6 +128,27 @@ def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'")) if len(w) >= 3 and w not in _STOP}
 
 
+_indexed: list = []  # (a file's lines, how many, its words -> lines, each word's weight): the last few asked about
+
+
+def _index(candidate: list[dict]) -> tuple[dict, dict]:
+    """A subtitle file's words, and in which of its lines each is. Kept for the last few files: while a film is
+    watched its file is placed again at every few seconds Whisper hears, a stretch at a time, and making this
+    anew each time was three quarters of that work (0.6 s an hour into a film, with every other answer waiting)."""
+    for c, n, index, idf in _indexed:
+        if c is candidate and n == len(candidate):
+            return index, idf
+    index: dict[str, list[int]] = {}
+    for i, c in enumerate(candidate):
+        for w in _words(c["t"]):
+            index.setdefault(w, []).append(i)
+    n = len(candidate)
+    idf = {w: np.log(n / len(v)) for w, v in index.items()}
+    _indexed.append((candidate, n, index, idf))
+    del _indexed[:-4]
+    return index, idf
+
+
 def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float, clearly: float = 1.0) -> dict:
     """Where does `candidate` (a subtitle file, programme time from 0) sit against `reference`
     (e.g. live Whisper lines in wall-clock seconds)? wall = t * scale + offset, offset in lo..hi.
@@ -142,17 +163,13 @@ def locate(reference: list[dict], candidate: list[dict], lo: float, hi: float, c
     best = {"offset": 0.0, "scale": 1.0, "votes": 0.0, "ratio": 0.0, "lines": 0}
     if not reference or not candidate or hi <= lo:
         return best
-    index: dict[str, list[int]] = {}
-    for i, c in enumerate(candidate):
-        for w in _words(c["t"]):
-            index.setdefault(w, []).append(i)
-    n = len(candidate)
-    idf = {w: np.log(n / len(v)) for w, v in index.items()}
+    index, idf = _index(candidate)
+    said = [_words(r.get("t", "")) for r in reference]
     for scale in (1.0, 25.0 / 23.976, 23.976 / 25.0):
         votes: dict[int, float] = {}
         exact: list[tuple[float, float, int]] = []
         for k, r in enumerate(reference):
-            for w in _words(r.get("t", "")):
+            for w in said[k]:
                 for i in index.get(w, ()):
                     off = r["s"] - candidate[i]["s"] * scale
                     if lo <= off <= hi:
@@ -183,11 +200,12 @@ def fits(reference: list[dict], candidate: list[dict], max_shift: float = 180.0)
     return r if r["lines"] >= max(5 if long else 4, 0.06 * len(reference)) and r["ratio"] >= 2 else None
 
 
-def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: float = 1.0) -> list[dict] | None:
+def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: float = 1.0, keep: tuple = (),
+           length: float = 0.0) -> list[dict] | None:
     """A subtitle file moved to where its lines are said, by what Whisper has heard so far (any stretches of the
     programme); None when no stretch fits. Each stretch finds its own place, so a file made for another frame rate,
     or for a version with a different intro or a cut, follows along. Whisper's times are rough: a file less than
-    `dead` seconds off is left as it is."""
+    `dead` seconds off is left as it is. length: how long the video is, when known (see below)."""
     found, asked = [], 0
     heard = sorted(heard, key=lambda c: c["s"])
     t, end = (heard[0]["s"], heard[-1]["e"]) if heard else (0.0, 0.0)
@@ -224,6 +242,15 @@ def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: flo
         same = sum(r["scale"] == other for _, r in found) >= 0.6 * len(found)
         if spread(other) < (0.6 if same else 0.35) * spread(1.0) and spread(1.0) > (1 if same else 2):
             scale = other
+    elif length and cues:
+        # Too little heard yet to tell by ear, but the lengths can: a file whose last line comes well after the
+        # video has ended, and just before its end when played 4 % faster, was made for the 24-frame version of a
+        # film shown here at 25. Without this its lines were right only where Whisper had listened, and a second
+        # late for every 25 s beyond that: ten seconds late after a restart, until Whisper was ahead again.
+        slow, last = 23.976 / 25.0, cues[-1]["e"]
+        if last + float(np.median(shifts(1.0))) > length + 20 and last * slow + float(np.median(shifts(slow))) <= length + 2 \
+                and spread(slow) <= spread(1.0) + 2.5:  # (two stretches close together, roughly timed, can't say otherwise)
+            scale = slow
     shift = shifts(scale)
     # a lone stretch that disagrees with both its neighbours is a mistake
     shift = [float(np.median(shift[max(0, i - 1): i + 2])) if 0 < i < len(shift) - 1 else x for i, x in enumerate(shift)]
@@ -237,7 +264,7 @@ def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: flo
         j = i + (1 if s + d > at[i] else -1)
         if 0 <= j < len(at) and abs(shift[j] - d) < 5:  # a slow drift (a jump is a cut)
             d += (shift[j] - d) * (s + d - at[i]) / (at[j] - at[i])
-        out.append({"s": s + d, "e": c["e"] * scale + d, "t": c["t"]})
+        out.append({"s": s + d, "e": c["e"] * scale + d, "t": c["t"], **{k: c[k] for k in keep if k in c}})
     return sorted((c for c in out if c["e"] > 0), key=lambda c: c["s"])
 
 

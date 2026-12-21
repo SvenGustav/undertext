@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 import httpx
+from . import net
 
 from . import config
 
@@ -78,7 +79,7 @@ def _start() -> bool:
             if _proc.poll() is not None:
                 break
             try:
-                if httpx.get(URL + "/health", timeout=2).status_code == 200:
+                if net.get(URL + "/health", timeout=2).status_code == 200:
                     log.info("Hy-MT3 ready in %.1f s", time.time() - t)
                     threading.Thread(target=_stop_when_idle, daemon=True).start()
                     return True
@@ -245,7 +246,7 @@ def translate(sv: list[str], idx: list[int], about: str) -> dict[int, str | None
         return out
 
     global _used
-    with httpx.Client() as client, cf.ThreadPoolExecutor(PARALLEL) as ex:
+    with net.client() as client, cf.ThreadPoolExecutor(PARALLEL) as ex:
         got = dict(zip(idx, ex.map(one, idx)))
     _used = time.time()
     return got

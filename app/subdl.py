@@ -7,6 +7,7 @@ import re
 import zipfile
 
 import httpx
+from . import net
 
 from . import config
 from .opensubs import BadSubtitleFile, OpenSubsError
@@ -74,7 +75,7 @@ class SubDL:
 
     def _get(self, path: str, params: dict) -> dict:
         try:
-            r = httpx.get(f"{API}/{path}", params={"api_key": config.SUBDL_API_KEY, **params}, timeout=20,
+            r = net.get(f"{API}/{path}", params={"api_key": config.SUBDL_API_KEY, **params}, timeout=20,
                           headers={"User-Agent": config.OPENSUBTITLES_USER_AGENT, "Accept": "application/json"})
         except httpx.HTTPError as e:
             raise SubdlError(f"SubDL unreachable: {e}")
@@ -92,11 +93,11 @@ class SubDL:
         return body
 
     def search(self, query: str, season: int | None, episode: int | None, year: int | None, is_series: bool,
-               imdb: str = "") -> list[dict]:
+               imdb: str = "", lang: str = "en") -> list[dict]:
         """By title, or by IMDb id ("tt5603140") when one is given; hits found by id are marked "by_id"."""
         if not self.enabled:
             raise SubdlError("No SUBDL_API_KEY set in .env")
-        params: dict = {"languages": "EN", "subs_per_page": 30, "client": "custom_integration",
+        params: dict = {"languages": lang.upper(), "subs_per_page": 30, "client": "custom_integration",
                         "type": "tv" if is_series else "movie", **({"imdb_id": imdb} if imdb else {"film_name": query})}
         want = None
         if is_series and episode is not None:
@@ -142,7 +143,7 @@ class SubDL:
         loose = want.endswith("?")  # a single episode's zip: any lone file in it is that episode
         want = want.rstrip("?")
         try:
-            r = httpx.get(DL + url, params={"api_key": config.SUBDL_API_KEY}, timeout=30, follow_redirects=True,
+            r = net.get(DL + url, params={"api_key": config.SUBDL_API_KEY}, timeout=30, follow_redirects=True,
                           headers={"User-Agent": config.OPENSUBTITLES_USER_AGENT})
         except httpx.HTTPError as e:
             raise SubdlError(f"SubDL download failed: {e}")

@@ -8,6 +8,20 @@
 .arrow, #pFull, .bd-mute, .pv { display: none !important; }
 #player.idle .chrome { opacity: 0; }
 
+/* ------------------------------------------------------------ a fixed screen: nothing scrolls
+   (the TV doesn't scroll the page when asked to; compat.js moves #view and the rows with a transform instead) */
+/* Only the window clips. The body must not be a box that scrolls: Chromium 38 scrolls such a box by itself when
+   something below the screen gets the focus, and no script can read or undo that scroll there. */
+html { height: 100%; overflow: hidden; }
+body { height: 100%; overflow: visible; }
+#view { -webkit-transform: translate3d(0,0,0); transform: translate3d(0,0,0); }
+.strip { overflow: visible; }
+/* (the space between tiles after each one, not before: a row whose first tile is hidden, as one already shown
+   above, would begin a tile's gap to the right of the other rows) */
+.strip > * + * { margin-left: 0; }
+.strip > * { margin-right: 14px; }
+.usual-face { display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; -webkit-justify-content: center; justify-content: center; }
+
 /* ------------------------------------------------------------ cards and grids */
 .card.portrait { width: 210.5px; }
 .grid { display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; }
@@ -19,8 +33,8 @@
 .card.person, .grid.faces-grid > .card { width: 158px; margin-right: 10px; }
 .person .thumb { width: 110px; height: 110px; }
 .person.firm .thumb { width: 132px; }
-.person .card-title { font-size: 18px; }
-.person .card-sub { font-size: 16px; }
+.person .card-title { font-size: 21px; }
+.person .card-sub { font-size: 18px; }
 
 .channels { display: flex; flex-wrap: wrap; }
 .channels > * { width: 581.33px; margin: 0 24px 24px 0; }
@@ -39,8 +53,37 @@
 
 /* Kanaler (IPTV): side list and channel list */
 .iptv-body { display: flex; align-items: flex-start; }
-.iptv-side { width: 320px; flex: none; margin-right: 36px; }
+.iptv-side { width: 360px; flex: none; margin-right: 36px; max-height: 860px; overflow-y: auto; background: #181a1d; padding: 8px; }
+/* The list of groups, read from the sofa: white text, bigger, countries as clear headings, the group shown in white. */
+.iptv-side { display: block; }
+.iptv-side-item { display: block; position: relative; width: 100%; box-sizing: border-box; color: #f1f2f4; font-size: 23px; line-height: 28px; padding: 13px 76px 13px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.iptv-side-item .flag { margin-right: 10px; }
+.iptv-side-item::after { position: absolute; right: 14px; top: 13px; color: #b9bec5; font-size: 19px; }
+.iptv-side-sub { font-size: 22px; padding: 11px 76px 11px 30px; }
+.iptv-side-sub::after { top: 11px; }
+.iptv-side-country { font-size: 25px; margin-top: 16px; border-top: 2px solid #3a3f46; padding-top: 16px; }
+.iptv-side-title { color: #b9bec5; font-size: 17px; }
+.iptv-side-item.on, .iptv-side-item.on::after { background: #fff; color: #000; }
+.iptv-side-item:focus { outline: 4px solid #fff; outline-offset: -4px; background: #3a3f46; color: #fff; }
+.iptv-side-item.on:focus { background: #fff; color: #000; outline: 4px solid #22c322; }
+.iptv-side-more { color: #b9bec5; }
 .iptv-list { flex: 1; }
+/* The channel list on the TV. Every row is the same height: only those on the screen are drawn, and the page's
+   length is counted from it (PITCH in app.js is this height and the gap). And every part of a row has its place
+   written out, in the 1396 px the list is wide there: boxes that size themselves by their content (flex) are the
+   slowest thing this browser lays out, and a row had seven. */
+.iptv-list.win { display: block; }
+.iptv-list.win .iptv-row { display: block; position: relative; height: 81px; margin: 0 0 6px; padding: 0; box-sizing: border-box; overflow: hidden; }
+.iptv-list.win > .iptv-pad { margin: 0; }
+.iptv-list.win .iptv-row > * { position: absolute; margin: 0; }
+.iptv-list.win .iptv-row > .iptv-logo { display: block; left: 14px; top: 13px; width: 96px; height: 54px; line-height: 54px; text-align: center; }
+.iptv-list.win .iptv-row > .iptv-num { left: 126px; top: 28px; width: 44px; height: 24px; line-height: 24px; }
+.iptv-list.win .iptv-row > .iptv-main { left: 186px; top: 7px; width: 598px; height: 68px; }
+.iptv-list.win .iptv-row.bare > .iptv-main { top: 12px; }
+.iptv-list.win .iptv-row > .iptv-next { left: 800px; top: 28px; width: 427px; height: 24px; line-height: 24px; }
+.iptv-list.win .iptv-row > .iptv-btn { display: block; right: 78px; top: 20px; height: 40px; line-height: 38px; }
+.iptv-list.win .iptv-row > span { display: none; }
+.iptv-list.win .iptv-row > .iptv-star { right: 14px; top: 18px; width: 48px; height: 44px; }
 .iptv-row { display: flex; align-items: center; }
 .iptv-row > * { margin-right: 16px; flex: none; }
 .iptv-row > :last-child { margin-right: 0; }
@@ -84,30 +127,51 @@
 
 /* ------------------------------------------------------------ the focus mark */
 a:focus, button:focus, input:focus, select:focus, [tabindex]:focus { outline: 3px solid #fff; outline-offset: 3px; }
-.card:focus, .ep:focus, .channel:focus, .gtile:focus, .iptv-row:focus, #searchInput:focus,
+.card:focus, .channel:focus, .gtile:focus,
 .eval-item:focus, .hero-dots button:focus, video:focus, #player:focus { outline: none; }
-.card:focus .thumb { -webkit-transform: scale(1.06); transform: scale(1.06); z-index: 3; box-shadow: 0 0 0 5px #fff; }
+.card:focus .thumb { outline: 5px solid #fff; outline-offset: 0; }
 .card:focus .card-title { color: #fff; }
 .card:focus .playicon, .ep:focus .playicon, .channel:focus .playicon { opacity: 1; -webkit-transform: none; transform: none; }
-.ep:focus { background: #23272c; box-shadow: inset 0 0 0 3px #fff; }
-.channel:focus .thumb { box-shadow: 0 0 0 4px #fff; }
-.gtile:focus .gt-fan { box-shadow: 0 0 0 4px #fff; }
-.iptv-row:focus { background: #2a2e34; box-shadow: inset 0 0 0 3px #fff; }
-#nav a:focus { color: #fff; outline-offset: 6px; }
-.row-more:focus { opacity: 1; color: #fff; }
-.btn:focus { -webkit-transform: scale(1.06); transform: scale(1.06); }
+.ep:focus { background: #23272c; outline: 3px solid #fff; outline-offset: -3px; }
+.channel:focus .thumb { outline: 4px solid #fff; }
+.gtile:focus .gt-fan { outline: 4px solid #fff; }
+.iptv-row:focus { background: #2a2e34; outline: 3px solid #fff; outline-offset: -3px; }
+#nav a:focus { color: #000; background: #fff; outline: 4px solid #fff; outline-offset: 2px; }  /* a white tab: seen at once */
+/* The stream's own text is drawn by app.js, one language at a time: never by the browser as well. */
+video::-webkit-media-text-track-container { display: none !important; }
+video::-webkit-media-text-track-display { display: none !important; }
+video::cue { color: transparent; background: transparent; }
+.letters a.on { background: #fff; color: #000; }
+.letters a.none { color: #4a4f55; }
+/* A row far outside the screen: its place and height kept, nothing in it laid out or painted (cull() in app.js). */
+.row.far { box-sizing: border-box; }
+.row.far > * { display: none; }
+.row .row-more, .row-more { opacity: 1; }  /* (shown by the pointer on a computer: here always, or the remote never reaches it) */
+.row-more:focus { color: #fff; }
+.title-info p.desc.open, .person-text .desc.open, .yt-info .desc.open { -webkit-line-clamp: 999; }  /* ("unset" came later than this TV) */
+.btn:focus { outline: 4px solid #fff; outline-offset: 2px; }
 .btn-ghost:focus { background: rgba(160,166,174,.75); }
 .icon:focus { background: rgba(255,255,255,.22); outline-offset: 0; }
 .tab:focus, .seg button:focus { outline-offset: 2px; }
-#searchInput:focus { border-color: #fff; box-shadow: 0 0 0 2px #fff; }
+#searchInput:focus { border-color: #fff; outline: 2px solid #fff; }
 #searchInput[readonly] { cursor: default; }
 p.desc:focus { outline-offset: 6px; }
 .hero-dots button:focus { background: #fff; }
 .pick-list button:focus { background: rgba(255,255,255,.16); outline-offset: -3px; }
 
 /* ------------------------------------------------------------ lighter for the TV's processor
-   (measured with the processor slowed 6x on the 1,300-tile start page: a key press went from up to 1.7 s
-   to under 0.4 s without the soft shadows and fades below) */
+   The TV draws with its processor, and slowly: nothing fades, grows, pulses or is filtered. A change shows at
+   once, and only what changed is drawn again. */
+*, *::before, *::after { -webkit-transition: none !important; transition: none !important;
+  -webkit-animation: none !important; animation: none !important; -webkit-filter: none !important; filter: none !important; }
+.spinner { -webkit-animation: spin .9s steps(8) infinite !important; animation: spin .9s steps(8) infinite !important; }
+/* Square corners, no shadows, flat placeholders: round corners and soft shadows are the slowest things for the TV
+   to draw, and there is one of each on every tile. */
+#view *, #view *::before, #view *::after, #top *, #top *::before, #top *::after { border-radius: 0 !important; box-shadow: none !important; text-shadow: none !important; }
+#view .spinner, .spinner { border-radius: 50% !important; }
+.ph { background: #1d2024 !important; }
+.pw img:first-child { -webkit-transform: none; transform: none; }  /* (no blurred copy behind a poster here: app.js leaves it out) */
+.card .thumb, .card .thumb img, .btn, .playicon { -webkit-transform: none; transform: none; }
 .hero-slide img { -webkit-transform: none; transform: none; -webkit-transition: none; transition: none; }
 .hero-slide { -webkit-transition: none; transition: none; }
 .skeleton { -webkit-animation: none; animation: none; }

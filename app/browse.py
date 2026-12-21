@@ -14,7 +14,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+from . import net
 
+from . import kept, quick
 from .svt import UA, SvtError
 
 log = logging.getLogger("browse")
@@ -32,24 +34,62 @@ PQ = {
     "programs": ("ProgramsListing", "17252e11da632f5c0d1b924b32be9191f6854723a0f50fb2adb35f72bb670efa"),
 }
 
-_client = httpx.Client(headers=UA, follow_redirects=True, timeout=25)
+_client = net.client(headers=UA, follow_redirects=True, timeout=25)
 _cache: dict[str, tuple[float, object]] = {}
 _cache_lock = threading.Lock()
 
 
-def cached(key: str, ttl: float, fn):
+_renewing: set[str] = set()
+STALE = 6 * 3600  # how long past its time an answer may still be given (while a new one is fetched)
+
+
+def cached(key: str, ttl: float, fn, fresh: bool = False):
+    """fn()'s answer, kept for ttl seconds. One that is past its time (but not by much: 20 x ttl, six hours at
+    most) is still given at once, and fetched anew behind the answer: nobody waits for SVT (0.2 to 0.9 s) when
+    opening a page that was open a moment ago. Only the first asking, or one after a long while, waits."""
     now = time.time()
     with _cache_lock:
         hit = _cache.get(key)
+        if hit is None and not key.startswith("search:"):  # from before a restart (kept on disk, with when it was fetched)
+            disk = kept.get("svt:" + key)
+            if disk and disk[1] is not None:
+                hit = _cache[key] = (disk[0] + ttl, disk[1])
         if hit and hit[0] > now:
             return hit[1]
-    value = fn()
+        if hit and not fresh and now - hit[0] < min(STALE, 20 * ttl):  # (fresh: asked by what decides something)
+            if key not in _renewing:
+                _renewing.add(key)
+                threading.Thread(target=_renew, args=(key, ttl, fn), daemon=True).start()
+            return hit[1]
+    try:
+        value = fn()
+    except Exception as e:
+        if hit:  # SVT isn't answering: what it said last, however long ago, rather than an empty page
+            log.info("%s: SVT didn't answer (%s), the answer from %.0f min ago is given", key, e, (now - hit[0] + ttl) / 60)
+            return hit[1]
+        raise
+    _keep(key, ttl, value)
+    return value
+
+
+def _keep(key: str, ttl: float, value) -> None:
+    if not key.startswith("search:"):
+        kept.put("svt:" + key, value)
     with _cache_lock:
-        _cache[key] = (now + ttl, value)
+        _cache[key] = (time.time() + ttl, value)
         if len(_cache) > 500:  # drop the oldest
             for k in sorted(_cache, key=lambda k: _cache[k][0])[:100]:
                 del _cache[k]
-    return value
+
+
+def _renew(key: str, ttl: float, fn) -> None:
+    try:
+        _keep(key, ttl, fn())
+    except Exception as e:  # the old answer stays until SVT answers again
+        log.info("%s: not renewed (%s)", key, e)
+    finally:
+        with _cache_lock:
+            _renewing.discard(key)
 
 
 # ---------------------------------------------------------------- fetching
@@ -194,7 +234,7 @@ def home() -> dict:
     return cached("home", 300, load)
 
 
-def title(path: str) -> dict:
+def title(path: str, fresh: bool = False) -> dict:
     if not path.startswith("/"):
         path = "/" + path
 
@@ -246,11 +286,12 @@ def title(path: str) -> dict:
                 "title": next((v.get("name") for v in smart_item.get("videos") or [] if v.get("name")), "") or d.get("heading"),
                 "sn": sn, "en": en,
                 "seconds": int(smart_item["duration"]) if smart_item.get("duration") else None,
-            } if (smart.get("videoSvtId") or d.get("video")) else None,
+            } if (smart.get("videoSvtId") or d.get("video")) and not d.get("isUpcomingVOD") else None,
+            "upcoming": bool(d.get("isUpcomingVOD")),  # (on SVT Play's pages, but not to be seen before the date in "sub")
             "groups": groups,
         }
 
-    return cached("title:" + path, 900, load)
+    return cached("title:" + path, 900, load, fresh)
 
 
 def categories() -> list[dict]:
@@ -345,7 +386,7 @@ def programs() -> list[dict]:
     return cached("programs", 3600, load)
 
 
-def channels() -> list[dict]:
+def channels(fresh: bool = False) -> list[dict]:
     def load():
         out = []
         for entry in page_data("/kanaler"):
@@ -366,4 +407,49 @@ def channels() -> list[dict]:
                 break
         return out
 
-    return cached("channels", 60, load)
+    return cached("channels", 60, load, fresh)
+
+# ---------------------------------------------------------------- never cold
+# What the app's tabs open with (the start page, the categories and their pictures, A–Ö, what is on now) is
+# fetched again every ten minutes or so, used or not: about 300 small requests a day, and nobody ever waits for
+# SVT when opening a tab, not first thing in the morning either.
+
+def keep_warm() -> None:
+    def loop():
+        time.sleep(20)
+        while True:
+            for name, fn in (("home", home), ("channels", channels), ("categories", categories), ("category-pics", category_pics), ("programs", programs)):
+                try:
+                    fn()  # (within its time: nothing is asked; past it: what there is stays while it is fetched again)
+                except Exception as e:
+                    log.info("%s: not kept warm (%s)", name, e)
+            time.sleep(600)
+    threading.Thread(target=loop, daemon=True, name="svt-warm").start()
+
+
+# ---------------------------------------------------------------- searching what is known already
+# SVT's own search takes 0.3 s for every new word. Every programme's name is here already (A–Ö): those are
+# searched first, in a blink, and SVT's answer (which also finds single episodes) is added when it comes.
+
+_names: dict = {"for": None, "pair": ([], None)}
+
+
+def search_names(q: str, most: int = 40) -> list[dict]:
+    """Programmes whose name holds every word of q (without regard to å ä ö é): those that begin with it first."""
+    words = quick.fold(q.strip()[:80]).split()
+    if not words:
+        return []
+    groups = programs()
+    if _names["for"] is not groups:
+        rows = [x for g in groups for x in g["items"]]
+        _names.update({"for": groups, "pair": (rows, quick.Index([quick.fold(x["title"]) for x in rows]))})
+    (rows, index), whole = _names["pair"], " ".join(words)  # (read together: another asking may renew both)
+    hits = [rows[i] for i in index.find(words, 2000)]
+
+    def rank(x):
+        name = quick.fold(x["title"])
+        return (0 if name.startswith(whole) else 1 if (" " + whole) in (" " + name) else 2 if all((" " + w) in (" " + name) for w in words) else 3, len(name))
+    hits.sort(key=rank)
+    m = re.compile(r"/video/([^/]+)/")
+    return [{"title": x["title"], "sub": "", "path": x["path"], "id": (m.match(x["path"]) or [None, None])[1], "video": None,
+             "type": x.get("type"), "img": None, "portrait": None, "blur": None} for x in hits[:most]]

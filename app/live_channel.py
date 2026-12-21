@@ -11,6 +11,7 @@ the live edge each one is.
 The viewer runs ~15 s behind the live edge, and a chunk is translated about
 1-2 s after its audio appears, so subtitles are normally ready in time.
 """
+import bisect
 import logging
 import re
 import subprocess
@@ -20,9 +21,11 @@ from dataclasses import dataclass
 from urllib.parse import urljoin
 
 import httpx
+from . import net
 import numpy as np
 
 from . import svt
+from .live_captions import Captions
 from .whisper_live import SR, LanguageGuess, _quietest_cut, detect, get_model, model_status, translate
 
 log = logging.getLogger("live")
@@ -79,7 +82,7 @@ def live_audio_url(channel: str) -> str:
     if channel.startswith("iptv-"):
         from . import iptv
         return iptv.audio_playlist_url(channel)
-    with httpx.Client(headers=svt.UA, follow_redirects=True, timeout=20) as c:
+    with net.client(headers=svt.UA, follow_redirects=True, timeout=20) as c:
         r = c.get(svt.VIDEO_API + channel)
         if r.status_code >= 400:
             raise svt.SvtError(f"SVT has no channel {channel}.")
@@ -119,6 +122,10 @@ class LiveChannel:
         self.run_cov: list[float] | None = None  # the stretch the current run has covered so far
         self.last_pos = 0.0
         self.last_seen = time.time()
+        # SVT's own captions of the programme, translated (live_captions.py). Where a programme has them Whisper
+        # isn't asked. (A list's channel has none in its stream.)
+        self.caps: Captions | None = Captions(channel) if channel.startswith("ch-") else None
+        self.captioned = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -160,17 +167,16 @@ class LiveChannel:
             self._thread.join(timeout=5)
 
     def _add(self, chunk: np.ndarray, start: float, stop: threading.Event) -> None:
-        probs = detect(chunk)
-        if self.language is None and probs:
-            self.language = LanguageGuess(max(probs, key=probs.get))
-            log.info("%s: speaking %s", self.channel, self.language.default)
-        if self.language is not None:
-            lang = self.language.current
-            self.language.add(probs)
-            if self.language.current != lang:
-                log.info("%s: now speaking %s", self.channel, self.language.current)
-        new = translate(chunk, start, self.language.current if self.language else None)
         end = start + len(chunk) / SR
+        captioned = self.caps is not None and self.caps.flowing(start, end)
+        if captioned != self.captioned:
+            self.captioned = captioned
+            log.info("%s: %s", self.channel, "the programme has SVT's subtitles: they are translated, and Whisper rests"
+                     if captioned else "no prepared subtitles here: Whisper listens")
+        if captioned:
+            new = []
+        else:
+            new = self._heard(chunk, start)
         with self._lock:
             if stop.is_set():
                 return
@@ -185,23 +191,46 @@ class LiveChannel:
             self.covered = [c for c in self.covered if c[1] > keep_from]
             self.version += 1
 
+    def _heard(self, chunk: np.ndarray, start: float) -> list[dict]:
+        probs = detect(chunk)
+        if self.language is None and probs:
+            self.language = LanguageGuess(max(probs, key=probs.get))
+            log.info("%s: speaking %s", self.channel, self.language.default)
+        if self.language is not None:
+            lang = self.language.current
+            self.language.add(probs)
+            if self.language.current != lang:
+                log.info("%s: now speaking %s", self.channel, self.language.current)
+        return translate(chunk, start, self.language.current if self.language else None, quick=True)
+
     def _run(self, start: float, stop: threading.Event) -> None:
         try:
+            if self.caps is not None:  # (first: its captions need no model, and are there within a second or two)
+                threading.Thread(target=self.caps.follow, args=(stop,), daemon=True, name=f"captions-{self.channel}").start()
+                threading.Thread(target=self.caps.better, args=(stop,), daemon=True, name=f"captions-hymt-{self.channel}").start()
             get_model()
             audio_url = live_audio_url(self.channel)
             log.info("%s: following %s from %s", self.channel, audio_url, time.strftime("%X", time.localtime(start)))
             init = b""
+            complained = 0.0
             next_seq: int | None = None
             buf = np.empty(0, dtype=np.float32)
             buf_start: float | None = None
             # (X-Reader: an IPTV channel's own reads, iptv.py, don't count as a player using its connection)
             mark = {"X-Reader": "transcriber"} if self.channel.startswith("iptv-") else {}  # (only to this PC, never to SVT)
-            with httpx.Client(headers=svt.UA | mark, follow_redirects=True, timeout=15) as c:
+            with net.client(headers=svt.UA | mark, follow_redirects=True, timeout=15) as c:
                 while not stop.is_set():
                     if time.time() - self.last_seen > IDLE_STOP:
                         log.info("%s: no viewer for %d s, stopping", self.channel, IDLE_STOP)
                         break
-                    init_url, segs = parse_media_playlist(c.get(audio_url).text, audio_url)
+                    r = c.get(audio_url)
+                    if r.status_code >= 400:  # (said, not just waited out: a playlist that stopped answering looked like silence)
+                        if time.time() - complained > 30:
+                            complained = time.time()
+                            log.warning("%s: the audio playlist answered %d", self.channel, r.status_code)
+                        time.sleep(2)
+                        continue
+                    init_url, segs = parse_media_playlist(r.text, audio_url)
                     if not segs:
                         time.sleep(1)
                         continue
@@ -240,12 +269,21 @@ class LiveChannel:
             self.error, self.failed_at = str(e), time.time()
 
     def snapshot(self) -> dict:
+        caps = self.caps.cues() if self.caps is not None else []
+        shown = bool(caps) and self.caps.flowing(self.last_pos or time.time())
         with self._lock:
+            cues = list(self.cues)
+            if caps:
+                # (Whisper's line for what a caption says too: the first seconds of a captioned programme, heard
+                #  before its captions had been seen. A caption comes a little after the words.)
+                starts = [c["s"] for c in caps]
+                cues = [w for w in cues if not any(w["s"] - 3 <= s <= w["e"] + 8 for s in starts[bisect.bisect_left(starts, w["s"] - 3):][:1])]
+                cues = sorted(cues + caps, key=lambda c: c["s"])
             return {
-                "source": "whisper",
+                "source": "translated" if shown else "whisper",  # ("translated": SVT's text in English, as for a programme on SVT Play)
                 "status": "error" if self.error else "ready",
-                "cues": list(self.cues),
-                "version": f"l{self.version}",
+                "cues": cues,
+                "version": f"l{self.version}" + (f"c{self.caps.version}" if self.caps is not None else ""),
                 "covered": [list(c) for c in self.covered],
                 "running": self.running,
                 "error": self.error,

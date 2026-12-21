@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import date
 
-from . import browse, config, match
+from . import browse, config, kept, match
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("app.catalog")
@@ -432,14 +432,39 @@ def themes_for_home(n: int = 4) -> list[dict]:
 _ids_cache: dict[tuple, tuple[float, dict | None]] = {}
 
 
+def _ids_known(key: tuple):
+    """What was found for it in the last week (also before a restart: on disk), as (when, what), or None."""
+    hit = _ids_cache.get(key)
+    if hit is None:
+        disk = kept.get("ids:" + "|".join(str(k) for k in key))
+        if disk:
+            hit = _ids_cache[key] = (disk[0], disk[1])
+    return hit if hit and time.time() - hit[0] < 7 * 86400 else None
+
+
+def _ids_keep(key: tuple, out) -> None:
+    _ids_cache[key] = (time.time(), out)
+    kept.put("ids:" + "|".join(str(k) for k in key), out)
+
+
+def remembered(key: tuple, find):
+    """find()'s answer about a title (ids, or None for "TMDB can't tell"), asked for once a week at most."""
+    hit = _ids_known(key)
+    if hit:
+        return hit[1]
+    out = find()
+    _ids_keep(key, out)
+    return out
+
+
 def ids_for(title: str, is_series: bool, year: int | None) -> dict | None:
     """IMDb/TMDB ids and the English and original titles of a programme, so subtitle sites can be
     searched by id ("Vår tid är nu" is "The Restaurant" there). None if TMDB can't tell which it is."""
     if not tmdb.enabled or not title:
         return None
     key = (match.norm(title), is_series, year)
-    hit = _ids_cache.get(key)
-    if hit and time.time() - hit[0] < 7 * 86400:
+    hit = _ids_known(key)
+    if hit:
         return hit[1]
     found = None
     # The index already matched it using SVT's description: use that when one programme has this name.
@@ -455,7 +480,7 @@ def ids_for(title: str, is_series: bool, year: int | None) -> dict | None:
         if r:
             found = (r["kind"], r["id"])
     out = _ids_of(found[0], found[1], key[0]) if found else None
-    _ids_cache[key] = (time.time(), out)
+    _ids_keep(key, out)
     return out
 
 
@@ -472,11 +497,11 @@ def ids_for_tmdb(kind: str, tid, title: str) -> dict | None:
     if not tmdb.enabled or not tid:
         return None
     key = ("tmdb", kind, str(tid))
-    hit = _ids_cache.get(key)
-    if hit and time.time() - hit[0] < 7 * 86400:
+    hit = _ids_known(key)
+    if hit:
         return hit[1]
     out = _ids_of(kind, tid, match.norm(title))
-    _ids_cache[key] = (time.time(), out)
+    _ids_keep(key, out)
     return out
 
 
