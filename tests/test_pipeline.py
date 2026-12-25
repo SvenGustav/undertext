@@ -87,7 +87,7 @@ def fake_job(tmp_path, monkeypatch):
     # unless a test says otherwise (see the tests at the end).
     monkeypatch.setattr(main, "svt_track_ok", lambda job: False)
     monkeypatch.setattr(main.hymt, "available", lambda: False)  # no Hy-MT3 pass unless a test says so
-    monkeypatch.setattr(main, "_says_the_same", lambda job, cues: True)  # (runs the translator; see test_by_ear.py)
+    monkeypatch.setattr(main, "_svt_english", lambda job: None)  # (runs the translator; see test_by_ear.py)
     monkeypatch.setattr(main, "_hymt_bg", None)
     job = main.Job("https://www.svtplay.se/video/x/bron/avsnitt-2")
     return job, ref, started, monkeypatch

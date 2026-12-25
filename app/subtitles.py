@@ -268,6 +268,40 @@ def follow(heard: list[dict], cues: list[dict], window: float = 180.0, dead: flo
     return sorted((c for c in out if c["e"] > 0), key=lambda c: c["s"])
 
 
+def gap(reference: list[dict], cues: list[dict], within: float = 15.0) -> tuple[float, int]:
+    """How far (typically, in seconds) the file's lines are from the reference lines with the same words, and how
+    many such lines there are."""
+    index, idf = _index(cues)
+    said = [_words(c["t"]) for c in cues]
+    off = []
+    for r in reference:
+        w = _words(r["t"])
+        if len(w) < 2:
+            continue
+        best = None
+        for i in {i for x in w for i in index.get(x, ())}:
+            d, same = cues[i]["s"] - r["s"], w & said[i]
+            if abs(d) < within and len(same) >= 2 and len(same) >= 0.5 * min(len(w), len(said[i])):
+                best = max(best or (-1.0, 0.0), (float(sum(idf[x] for x in same)), -abs(d)))
+        if best:
+            off.append(-best[1])
+    return (float(np.median(off)), len(off)) if off else (0.0, 0)
+
+
+def by_words(reference: list[dict], file_cues: list[dict], placed: list[dict]) -> list[dict]:
+    """`placed` (a file lined up by when people talk), or the file lined up by what they say where that is clearly
+    nearer. In a film full of talk the wrong shift can cover as much speech as the right one: one was 4 s late to
+    begin with and 2 s early at the end, and still scored 0.91."""
+    was, n = gap(reference, placed)
+    if n < 30 or was < 0.6:
+        return placed
+    moved = follow(reference, file_cues)
+    if not moved:
+        return placed
+    now, m = gap(reference, moved)
+    return moved if m >= 0.9 * n and now < 0.7 * was else placed
+
+
 def refine(reference: list[dict], cues: list[dict], window: float = 120.0, max_shift: float = 5.0) -> list[dict]:
     """Fine-tune already aligned cues section by section.
 

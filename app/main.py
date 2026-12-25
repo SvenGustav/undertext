@@ -268,17 +268,16 @@ def _file_cues(job: Job, file_id) -> list[dict]:
     return cues
 
 
-def _says_the_same(job: Job, cues: list[dict]) -> bool:
-    """Timing alone can fit a file of another programme (people talk about as much everywhere): compare its
-    words with SVT's lines in English too. True when that can't be told."""
+def _svt_english(job: Job) -> list[dict] | None:
+    """SVT's lines in English, to compare a file's words with: timing alone can fit a file of another programme
+    (people talk about as much everywhere). None when there is nothing to compare with."""
     if len(job.sv_cues) < 20 or not translate.available():
-        return True
+        return None
     try:
-        ours = hymt_english(job, job.sv_cues) or translate_svt(job, "opus")
+        return hymt_english(job, job.sv_cues) or translate_svt(job, "opus")
     except Exception as e:
         log.info("job %s: SVT's lines couldn't be compared with the file: %s", job.id, e)
-        return True
-    return subtitles.fits(ours, cues) is not None
+        return None
 
 
 def load_subs(job: Job, file_id) -> float:
@@ -289,9 +288,16 @@ def load_subs(job: Job, file_id) -> float:
         a = subtitles.align(job.sv_cues, cues)
         cues = subtitles.refine(job.sv_cues, subtitles.apply_alignment(cues, a["scale"], a["offset"]))
         score = round(a["score"], 2)
-        if score >= GOOD_SYNC and not _says_the_same(job, cues):
+        ours = _svt_english(job) if score >= GOOD_SYNC else None
+        if ours and subtitles.fits(ours, cues) is None:
             log.info("job %s: file %s has other words than SVT's lines: not this programme", job.id, file_id)
             score = 0.0
+        elif ours:
+            moved = subtitles.by_words(ours, job.file_cues, cues)
+            if moved is not cues:
+                log.info("job %s: file %s placed by its words instead (%.1f s off -> %.1f s)", job.id, file_id,
+                         subtitles.gap(ours, cues)[0], subtitles.gap(ours, moved)[0])
+                cues = moved
         job.sync = {"offset": round(a["offset"], 1), "scale": round(a["scale"], 4), "score": score, "verified": True}
     else:
         job.sync = {"offset": 0, "scale": 1, "score": None, "verified": False}

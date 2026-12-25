@@ -228,3 +228,18 @@ def test_checking_does_not_chase_the_player(tmp_path, monkeypatch):
     assert asked == [] and tr.last_pos == 400
     tr.go_on(1900)
     assert asked == [1900]
+
+
+def test_a_file_is_placed_by_its_words_where_the_timing_was_wrong():
+    import random
+    from app import subtitles
+    rnd = random.Random(4)
+    words = ["w%s" % "".join(rnd.choice("bcdfgklmnprst") + rnd.choice("aeiou") for _ in range(3)) for _ in range(900)]
+    said = [{"s": 20.0 + i * 5, "e": 23.0 + i * 5, "t": " ".join(rnd.sample(words, 5))} for i in range(400)]
+    file = [{**c, "s": c["s"] + 7, "e": c["e"] + 7} for c in said]          # (the file runs 7 s late)
+    wrong = [{**c, "s": c["s"] + 3 - i / 80, "e": c["e"] + 3 - i / 80} for i, c in enumerate(said)]
+    assert subtitles.gap(said, wrong)[0] > 0.6
+    moved = subtitles.by_words(said, file, wrong)
+    assert subtitles.gap(said, moved)[0] < 0.2
+    right = [{**c, "s": c["s"] + 0.2} for c in said]
+    assert subtitles.by_words(said, file, right) is right                   # (well placed already: left alone)
