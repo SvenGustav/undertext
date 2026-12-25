@@ -97,6 +97,7 @@ WORLD: list[tuple[str, str, str, int, bool, int, str]] = [
     ("friidrott", "Friidrott", "Friidrott", 40, False, 180, r"athletics|friidrott|diamond league|leichtathletik|atletica|athl[ée]tisme|world athletics"),
     ("simning", "Simning", "Simning och simhopp", 35, False, 150, r"swimming|simning|schwimm|nata[cç][aã]o|nuoto|natation|world aquatics|simhopp|\bisl\b|water ?polo|vattenpolo"),
     ("racket", "Racketsport", "Padel och racketsport", 30, False, 150, r"padel|badminton|table tennis|bordtennis|squash|pickleball|tischtennis|\bwtt\b|\bbwf\b"),
+    ("bordtennis", "Racketsport", "Bordtennis", 3, False, 30, r"\btt[- ]?cup\b|setka cup"),
     ("gymnastik", "Gymnastik", "Gymnastik", 30, False, 150, r"gymnastic|gymnastik|turnen|ginnastica|gimnasia"),
     # --- a sport named, but no league (only a match between two teams counts: see sport_live.py)
     ("fotboll-ovrigt", "Fotboll", "Övrig fotboll", 20, False, 135, r"\bfootball\b|\bfotboll\b|\bsoccer\b|\bfutebol\b|\bcalcio\b|\bf[uú]tbol\b|\bfu(?:ß|ss)ball\b|\bpi[łl]ka no[żz]na\b|\bvoetbal\b"),
@@ -107,6 +108,7 @@ WORLD: list[tuple[str, str, str, int, bool, int, str]] = [
 
 # Words for leagues iptv_sport.py has already (its own come first there): more ways each is written.
 MORE_WORDS: list[tuple[str, str]] = [
+    (r"\bb\.(?:premier|one|next|league)\b", "basket-ovrigt"),  # (Japan's)
     (r"premiere league|canal\+ premiere|english premier", "pl"),
     (r"\bpdc\b|world matchplay|world darts|grand slam of darts", "dart"),
     (r"world snooker|champion of champions|german masters|welsh open|\bwst\b|\bbilliards?\b|biljard|billard|\bpool\b(?= (?:tour|match|final))", "snooker"),

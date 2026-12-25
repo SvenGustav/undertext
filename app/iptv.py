@@ -765,6 +765,9 @@ class NotSending(HTTPException):
         super().__init__(502, "The channel isn't sending anything now.")
 
 
+answered: dict[str, tuple[float, bool]] = {}  # a channel's address -> when it was last asked, and whether it had anything (the Sport page: app/sport_live.py)
+
+
 def _fetch_playlist(url: str, headers: dict) -> tuple[str | None, str]:
     """(playlist text, final address), or (None, address) when the address isn't a playlist.
     A channel nobody is watching is started by its list when it is asked for: the question then hangs for 11 s and
@@ -773,10 +776,17 @@ def _fetch_playlist(url: str, headers: dict) -> tuple[str | None, str]:
     21 December 2026 on both lists: 12.4-13.8 s until such a channel gives anything, however it is asked.)"""
     until = time.time() + 20
     while True:
-        text, final = _ask_playlist(url, headers)
+        try:
+            text, final = _ask_playlist(url, headers)
+        except HTTPException as e:
+            if re.search(r"answered 40[347]", str(e.detail)):
+                answered[url] = (time.time(), False)
+            raise
         if text != "":
+            answered[url] = (time.time(), True)
             return text, final
         if time.time() > until:
+            answered[url] = (time.time(), False)
             raise NotSending()
         time.sleep(0.2)
 
@@ -1945,6 +1955,12 @@ def down(sid: str) -> bool:
     return bool(h and time.time() < h["until"])
 
 
+def _for_event(c: dict) -> bool:
+    """A channel made for one event, with its start in its name."""
+    name = c.get("name") or ""
+    return bool(_EVENT_NAME.match(name) or re.search(r"\b20\d\d-\d\d-\d\d \d\d:\d\d:\d\d\)?\]?\s*$", name))
+
+
 def _asked(cid: str, fetch):
     """Ask a channel's list for something, noting whether it answered."""
     try:
@@ -1952,6 +1968,8 @@ def _asked(cid: str, fetch):
     except NotSending:
         raise  # (the list is there: it is the channel that is silent)
     except (HTTPException, httpx.HTTPError) as e:
+        if "answered 407" in str(getattr(e, "detail", "")) and _for_event(channels.get(cid) or {}):
+            raise  # (no pictures from that match, which most of them never have: two such had the whole list left alone for five minutes)
         _note(cid, False, hard=isinstance(e, httpx.TransportError))
         raise
     _note(cid, True)

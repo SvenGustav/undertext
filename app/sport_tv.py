@@ -128,6 +128,14 @@ def on(now: float) -> list[dict]:
     return sorted((e for e in events if e["start"] - EARLY <= now < stop(e)), key=lambda e: -e["start"])
 
 
+def later(now: float, until: float) -> list[dict]:
+    """What starts after now, the first first."""
+    _load()
+    with _lock:
+        events = list(_state["events"].values())
+    return sorted((e for e in events if now < e["start"] <= until), key=lambda e: e["start"])
+
+
 def about(key: str, a: str, b: str, start: float, now: float) -> tuple[str, dict] | None:
     """("in" | "later", the listing's event) for what a channel shows, or None when the listing doesn't have it.
     Two teams are told by their names, an event by its league and that the programme starts near it."""

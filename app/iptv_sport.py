@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import functools
 import re
 import threading
 import time
@@ -71,6 +72,7 @@ LEAGUES: dict[str, tuple[str, str, int, bool, int]] = {
 DEFAULT = [k for k, v in LEAGUES.items() if v[3]]
 
 
+@functools.lru_cache(maxsize=50000)
 def norm(name: str) -> str:
     """"Malmö FF" -> "malmo", "HC Davos" -> "davos": how a club is written differs from list to list."""
     s = (name or "").lower().replace("ø", "o").replace("æ", "ae").replace("ß", "ss").replace("ł", "l").replace("đ", "d").replace("ı", "i").replace("&", " ")
@@ -178,7 +180,7 @@ for _k, _sport, _label, _weight, _on, _min, _rx in sport_world.WORLD:
 _WORDS.extend((rx, k) for rx, k in sport_world.MORE_WORDS)
 DEFAULT = [k for k, v in LEAGUES.items() if v[3]]
 _NOT = re.compile(r"(?i)press conference|presskonf|launch|highlight|h[öo]jdpunkt|review|preview|magasin|on the fly|whiparound|multiview|studio|shortcut|"
-                  r"rallyradio|radio |f[öo]lg og h[øo]r|weigh[- ]?in|classic")
+                  r"rallyradio|radio |sportowe abc|f[öo]lg og h[øo]r|weigh[- ]?in|classic")
 _YOUTH = re.compile(r"(?i)\bU\s?-?(?:1\d|2\d)\s?[HFPD]?\b|\bjunior")
 
 _NAME = re.compile(r"^\s*\[([^\]]+)\]\s*\((\d{1,2})/(\d{1,2})\)\s*(\d{1,2}):(\d{2})\s+(.+?)\s*$")
@@ -205,13 +207,34 @@ def _epoch(local: datetime, hours: int) -> float:
     return utc.replace(tzinfo=timezone.utc).timestamp()
 
 
-_ZONE = {"United Kingdom": 0, "Ireland": 0, "Portugal": 0, "Finland": 2, "Baltic": 2, "Greece": 2, "Romania": 2}
+_ZONE = {"United Kingdom": 0, "Ireland": 0, "Portugal": 0, "Finland": 2, "Baltic": 2, "Greece": 2, "Romania": 2, "Japan": 9}
 
 
 def _zone(service: str, group: str) -> int:
     if re.match(r"(?i)hbo ?max se", service):
         return 2  # these names are an hour late: the same matches on [MAX NO] and the real starts show it
     return _ZONE.get(iptv.country_of(group), 1)
+
+
+# The other way an event is written in a channel's name: "PRIME UK 06|  Ministry of Education Cup (2026-12-25 12:43:00)",
+# "US| ESPN+ 002 [Hockey: Union at Yale (2026-12-24 11:00:00)]". Each service has its own clock, hours from UTC in winter: measured
+# against matches whose start is known (25 Dec 2026). A service that couldn't be measured isn't here, and isn't read.
+_DATED_NAME = re.compile(r"^(?P<t>.*?)\s*(?:-\s*start:\s*)?\(?(20\d\d)-(\d\d)-(\d\d) (\d\d):(\d\d):\d\d\)?\s*\]?\s*$")
+_DATED_ZONE = dict.fromkeys(("United Kingdom - Prime Video", "France - Prime Video", "Italy - Prime Video", "Netherland - Prime Video", "USA - Prime Video",
+                             "Italy - Ppv-live Events", "Italy - DAZN", "Italy - DAZN Evento", "Spain - DAZN", "Switzerland - DAZN", "Japan - DAZN",
+                             "Brazil - Disney+", "Brazil - FHD", "Latino - Disney+", "United Kingdom - Dart PPV"), 0) | {
+    "Germany - DAZN": 1, "France - DAZN": 1, "France - DAZN S2 Sports": 1, "USA - ESPN Plus": -5, "USA - Peacock": -5}
+
+
+def _dated(c: dict) -> tuple[str, str, float] | None:
+    """(service, title, start) of a channel named in that way."""
+    zone = _DATED_ZONE.get(c.get("group") or "")
+    m = _DATED_NAME.match(c["name"]) if zone is not None else None
+    if not m:
+        return None
+    title = re.sub(r"^.{0,24}?\d{1,3}\s*[|\[]+\s*", "", m["t"]).strip(" [(")
+    local = datetime(*(int(x) for x in m.groups()[1:]))
+    return "", title, _epoch(local, zone) if zone else local.replace(tzinfo=timezone.utc).timestamp()
 
 
 def _when(day: int, month: int, hour: int, minute: int, zone: int, now: float) -> float | None:
@@ -229,6 +252,7 @@ def _when(day: int, month: int, hour: int, minute: int, zone: int, now: float) -
 
 # ---------------------------------------------------------------- which league
 
+@functools.lru_cache(maxsize=30000)
 def _by_words(text: str) -> str | None:
     return next((k for rx, k in _WORDS if re.search(rx, text, re.I)), None)
 
@@ -260,6 +284,8 @@ def league_of(service: str, title: str, a: str, b: str, start: float) -> str | N
         return said
     if norm(a) in NATIONS and norm(b) in NATIONS:
         return _nations(start)
+    if all(norm(t).split()[-1:] and norm(t).split()[-1] in _NBA_SHORT for t in (a, b)):
+        return "nba"          # "Knicks - Spurs": one of them is also Tottenham
     if re.match(r"(?i)expressen", service):  # its two leagues share no teams but a few towns
         return "bandy" if _in("bandy", a) or _in("bandy", b) else "basketligan"
     day = datetime.fromtimestamp(start, timezone.utc).weekday()
@@ -290,7 +316,12 @@ def league_of(service: str, title: str, a: str, b: str, start: float) -> str | N
     top = (fa | fb) & {"pl", "laliga", "seriea", "bundesliga", "ligue1"}
     if top:
         return "cup"  # a top club against one that isn't in any list: an early cup round
-    return next((k for rx, k in _GENERIC if re.search(rx, f"{service} {title}", re.I)), None)
+    said = next((k for rx, k in _GENERIC if re.search(rx, f"{service} {title}", re.I)), None)
+    if said:
+        return said
+    if re.match(r"(?i)veikkaus", service) and int(start // 60) % 5 == 3 and all(re.fullmatch(r"[^\W\d_]{2,}(?: [^\W\d_.]+){1,2}", t) for t in (a, b)):
+        return "bordtennis"   # (two people, a new match every five minutes, day and night)
+    return "fotboll-ovrigt" if any(re.search(r"\b(?:FC|FK|AFC|CF|SK)\b", t) for t in (a, b)) else None
 
 
 # ---------------------------------------------------------------- the matches
@@ -320,6 +351,7 @@ def _split(title: str) -> tuple[str, str, str] | None:
     return title, parts[0], parts[1]
 
 
+@functools.lru_cache(maxsize=30000)
 def team_id(league: str, name: str) -> str:
     """One identity for a team in its league, however it is written."""
     n = norm(name)
@@ -329,6 +361,7 @@ def team_id(league: str, name: str) -> str:
     return norm(NATIONS[n]) if n in NATIONS else n
 
 
+_NBA_SHORT = {norm(v).split()[-1] for v in CLUBS["nba"].values()}
 _COUNTRY_RANK = {"Sweden": 0, "Sverige": 0, "Norway": 1, "Norge": 1, "Denmark": 2, "United Kingdom": 3}
 
 
@@ -342,14 +375,21 @@ def _service_label(c: dict) -> str:
 def _event(c: dict, now: float) -> dict | None:
     """The match a channel's name tells of, if it is on now or soon."""
     m = _NAME.match(c["name"])
-    if not m or c.get("drm"):
-        return None
-    service, day, month, hour, minute, title = m.groups()
     group = c.get("group") or ""
-    start = _when(int(day), int(month), int(hour), int(minute), _zone(service, group), now)
+    if c.get("drm"):
+        return None
+    if m:
+        service, day, month, hour, minute, title = m.groups()
+        start = _when(int(day), int(month), int(hour), int(minute), _zone(service, group), now)
+    elif dated := _dated(c):
+        service, title, start = dated
+    else:
+        return None
     if start is None or not now - 5 * 3600 < start < now + 24 * 3600:
         return None
     two = _split(title)
+    if two and re.search(r"(?i)\b\d+ (?:winner|loser)\b", title):
+        return None  # "105 Winner v 107 Winner": who plays isn't known
     if two:
         title, a, b = two
         league = league_of(service, title, a, b, start)
@@ -363,7 +403,7 @@ def _event(c: dict, now: float) -> dict | None:
             league = None  # "NHL On The Fly": a programme about it, not a match
     if not league:
         return None
-    return {"league": league, "start": start, "a": a, "b": b, "title": f"{a} – {b}" if two else title.split(" | ")[0],
+    return {"league": league, "start": start, "a": a, "b": b, "title": f"{a} – {b}" if two else re.sub(r"^\s*\[[^\]]*\]\s*(?=\S)", "", title.split(" | ")[0]),
             "ids": sorted((team_id(league, a), team_id(league, b))) if two else [norm(title.split(" | ")[0])],
             "rank": (_COUNTRY_RANK.get(iptv.country_of(group), 9), c.get("num") or 0), "cid": c["id"], "label": _service_label(c)}
 

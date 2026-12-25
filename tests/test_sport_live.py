@@ -9,12 +9,21 @@ from app import iptv, iptv_sport as sport, sport_live as live, sport_pics, sport
 NOW = datetime(2026, 7, 12, 13, 0, tzinfo=timezone.utc).timestamp()
 
 
+@pytest.fixture(autouse=True)
+def own_folder(monkeypatch, tmp_path):  # (what has been shown is kept on disk: never in the real folder)
+    monkeypatch.setattr(iptv, "DIR", tmp_path)
+    monkeypatch.setattr(live, "_shown", {"titles": None, "file": None, "saved": 0.0})
+    monkeypatch.setattr(live, "_told", {"file": None, "by": {}})
+    monkeypatch.setattr(iptv, "answered", {})
+
+
 @pytest.fixture
 def tv(monkeypatch, tmp_path):
     """channels: [(group, name, [(title, description), ...])], each programme on now; -> their ids."""
     monkeypatch.setattr(iptv, "DIR", tmp_path)
     monkeypatch.setattr(iptv, "PREFS_FILE", tmp_path / "prefs.json")
     monkeypatch.setattr(sport_pics, "_known", {})
+    monkeypatch.setattr(live, "_shown", {"titles": None, "file": None, "saved": 0.0})
     monkeypatch.setattr(sport_teams, "_state", {"loaded": True, "reading": True})  # (no list is read)
     monkeypatch.setattr(sport_teams, "_lists", {})
     monkeypatch.setattr(sport_pics, "_queue", [])
@@ -117,10 +126,10 @@ def test_everything_on_now_is_found_once_with_its_other_channels(tv):
 
 def test_the_page_has_the_sports_in_order_and_each_with_its_leagues(tv):
     tv([("Sweden - Sport", "SE: Sport 1", [("Formula 1: Italian Grand Prix - Race", "Live")]),
-        ("Sweden - Sport", "SE: Sport 2", [("Premier League: Arsenal - Chelsea", "")]),
-        ("Sweden - Sport", "SE: Sport 3", [("Eredivisie: Ajax - PSV", "")]),
+        ("Sweden - Sport", "SE: Sport 2", [("Premier League: Arsenal - Chelsea", "Live")]),
+        ("Sweden - Sport", "SE: Sport 3", [("Eredivisie: Ajax - PSV", "Live")]),
         ("Sweden - Sport", "SE: Sport 4", [("Wimbledon: Men's Final", "Live")]),
-        ("Sweden - Sport", "SE: Sport 5", [("NHL: Boston Bruins at Florida Panthers", "")])])
+        ("Sweden - Sport", "SE: Sport 5", [("NHL: Boston Bruins at Florida Panthers", "Live")])])
     d = live.api_live()
     assert [s["name"] for s in d["sports"]] == ["Fotboll", "Motorsport", "Ishockey", "Tennis"] and d["total"] == 5
     assert d["leagues"] == []  # (the leagues are told with a sport asked for, not on the first page)
@@ -134,7 +143,7 @@ def test_the_page_has_the_sports_in_order_and_each_with_its_leagues(tv):
 
 def test_the_first_page_has_a_few_of_each_sport_and_a_sport_has_more(tv, monkeypatch):
     monkeypatch.setattr(live, "PER_SPORT", 3)
-    tv([("Sweden - Sport", f"SE: Sport {i}", [(f"Premier League: Team{i} - Other{i}", "")]) for i in range(8)])
+    tv([("Sweden - Sport", f"SE: Sport {i}", [(f"Premier League: Team{i} - Other{i}", "Live")]) for i in range(8)])
     assert len(live.api_live()["items"]) == 3 and live.api_live()["sports"][0]["count"] == 8
     assert len(live.api_live("Fotboll")["items"]) == 8
 
@@ -311,3 +320,106 @@ def test_a_night_repeat_called_live_by_the_guide_is_left_out(monkeypatch):
     f = {"key": "cup", "a": "Milizac", "b": "PSG", "title": "Milizac – PSG", "start": start, "stop": start + 7200, "sure": True}
     assert live._checked([f], start + 60) == []
     assert live._checked([f | {"kickoff": True}], start + 60) and live._checked([f | {"start": start + 12 * 3600}], start + 12 * 3600 + 60)
+
+
+DEC25 = datetime(2026, 12, 25, 12, 0).timestamp()
+
+
+@pytest.mark.parametrize("title, want", [
+    ("Košarka: Evroliga: 19. krog: Milano - Paris", ("euroleague", "Milano", "Paris")),
+    ("Bilbao Basket vs. Barcelona", ("basket-ovrigt", "Bilbao Basket", "Barcelona")),
+    ("Jeździectwo: League of Nations - Barcelona", None),
+    ("Prancūzijos futbolo taurė. Milizac - PSG", ("cup", "Milizac", "PSG")),
+])
+def test_the_sport_a_title_names_is_believed_before_the_clubs(title, want):
+    assert live.classify(title, "SPORT KLUB 3 HR", "Europe - EXYU Sports", DEC25) == want
+
+
+def test_a_match_shown_on_another_channel_hours_before_is_a_repeat(tv):
+    a, b = tv([("Sport", "Sport 1", [("x", "")]), ("Sport", "Sport 2", [("x", "")])])
+    iptv.guide[a] = [[NOW - 8 * 3600, NOW - 6 * 3600, "Coupe de France: Saint-Pierre Milizac - PSG", ""]]
+    iptv.guide[b] = [[NOW - 600, NOW + 6600, "Milizac - PSG", ""]]
+    f = {"key": "cup", "a": "Milizac", "b": "PSG", "title": "Milizac – PSG", "start": NOW - 600, "stop": NOW + 6600, "sure": True}
+    assert live._checked([dict(f)], NOW) == []
+    assert live._checked([f | {"kickoff": True}], NOW)          # (a channel made for the match says when it starts)
+    was, iptv.guide[a] = iptv.guide[a], []
+    live._shown["titles"] = None
+    assert live._checked([dict(f)], NOW) == []                   # (the guide read anew has forgotten it, and the server was started again)
+    iptv.guide[a] = was
+    live._shown["titles"].clear()
+    iptv.guide[a][0][:2] = [NOW - 3 * 3600, NOW - 3600]          # (a guide an hour or two wrong isn't an earlier showing)
+    assert live._checked([dict(f)], NOW)
+    live._shown["titles"].clear()
+    iptv.guide[a] = [[NOW - 8 * 3600, NOW - 6 * 3600, "Coupe de France: Lens - PSG", ""]]
+    assert live._checked([dict(f)], NOW)
+
+
+def test_a_name_in_other_letters_is_not_part_of_every_team():
+    assert not live._alike(("", ""), ("lask", "liverpool"))
+    assert live._alike(("milizac", "psg"), ("psg", "saint pierre milizac"))
+
+
+def test_what_may_be_a_repeat_is_not_counted_as_live(monkeypatch):
+    c = {"id": "iptv-1", "name": "Sport 1", "group": "Sport", "num": 1}
+    m = {"key": "cup", "a": "Milizac", "b": "Lannion", "title": "Milizac – Lannion", "start": NOW, "stop": NOW + 6000, "c": c, "where": "Sport 1"}
+    monkeypatch.setattr(live, "current", lambda: [m | {"sure": True}, m | {"sure": False, "title": "Lens – Nice"}])
+    d = live.api_live()
+    assert (d["total"], d["maybe"], d["sports"][0]["count"], len(d["items"])) == (1, 1, 1, 2)
+
+
+def test_knicks_and_spurs_play_basketball():
+    assert sport.league_of("daznNL", "Knicks - Spurs", "Knicks", "Spurs", DEC25) == "nba"
+    assert sport.league_of("x", "Arsenal - Spurs", "Arsenal", "Spurs", DEC25) == "pl"
+
+
+def test_japans_channels_tell_japans_time_and_unknown_teams_are_left_out():
+    c = {"id": "x", "name": "[daznJP] (25/12) 17:20 [Basketball] Kaishi Kokusai v Hokuriku", "group": "Japan - DAZN"}
+    e = sport._event(c, DEC25)
+    assert not e or e["start"] == datetime(2026, 12, 25, 8, 20, tzinfo=timezone.utc).timestamp()
+    assert sport._event(c | {"name": "[daznJP] (25/12) 17:20 [Basketball] 105 Winner v 107 Winner"}, DEC25) is None
+
+
+@pytest.mark.parametrize("group, name, league, utc", [
+    ("United Kingdom - Prime Video", "PRIME UK 09|  Miami Heat vs. Boston Celtics (2026-12-25 11:28:00)", "nba", (11, 28)),
+    ("Germany - DAZN", "DAZN DE 03| Texans @ Eagles | NFL Game Pass (2026-12-25 12:15:00)", "nfl", (11, 15)),
+    ("USA - ESPN Plus", "US| ESPN+ 002 [Ice Hockey: Union at Yale (2026-12-25 06:00:00)]", None, (11, 0)),
+])
+def test_events_named_with_a_date_are_read_in_their_services_own_time(group, name, league, utc):
+    c, at = {"id": "x", "name": name, "group": group}, datetime(2026, 12, 25, *utc, tzinfo=timezone.utc).timestamp()
+    assert sport._dated(c)[2] == at
+    if league:
+        e = sport._event(c, at + 60)
+        assert (e["league"], e["start"]) == (league, at)
+
+
+def test_a_service_whose_clock_is_unknown_is_not_read():
+    assert sport._event({"id": "x", "name": "FLO 1| Miami Heat vs. Boston Celtics (2026-12-25 11:28:00)", "group": "USA - Flo Sport"}, DEC25) is None
+
+
+def test_the_dated_channels_are_on_the_sport_page_but_not_their_studio(tv):
+    ids = tv([("United Kingdom - Prime Video", "PRIME UK 09|  Real Betis vs. Sevilla | La Liga (2026-07-12 12:28:00)", [("", "")]),
+              ("United Kingdom - Prime Video", "PRIME UK 10|  La Liga Preview Show: Getafe vs. Elche (2026-07-12 12:28:00)", [("", "")])])
+    assert [(m["c"]["id"], m["sure"]) for m in live.find(NOW)] == [(ids[0], True)]
+
+
+def test_table_tennis_and_small_football_leagues_are_known():
+    at = datetime(2026, 12, 25, 11, 8, tzinfo=timezone.utc).timestamp()
+    assert sport.league_of("Veikkaus", "Jan Krupnik - Anton Veliiev", "Jan Krupnik", "Anton Veliiev", at) == "bordtennis"
+    assert sport.league_of("daznDK", "Sumqayıt FK vs. Sabah FK", "Sumqayıt FK", "Sabah FK", at) == "fotboll-ovrigt"
+
+
+def test_an_event_channel_that_sends_nothing_is_left_out_and_so_is_its_service_after_three(monkeypatch):
+    def chan(i, group="Finland - VeikkausTV", tag="Veikkaus"):
+        return {"id": f"iptv-{i}", "name": f"[{tag}] (25/12) 12:03 A{i} - B{i}", "group": group, "url": f"http://list/{i}"}
+    cs = [chan(i) for i in range(5)] + [chan(9, "Denmark - DAZN", "daznDK")]
+    iptv.answered["http://list/0"] = (NOW, False)
+    assert live._silent(cs, NOW) == {"iptv-0"}
+    assert live._silent(cs, NOW + 3600) == set()                          # (it may have begun since)
+    iptv.answered.update({f"http://list/{i}": (NOW, False) for i in (1, 2)})
+    assert live._silent(cs, NOW) == {f"iptv-{i}" for i in range(5)}       # (the other service is left alone)
+    iptv.answered.clear()
+    live._told["file"] = None                                             # (the server started again)
+    assert len(live._silent(cs, NOW + 3600)) == 5
+    iptv.answered["http://list/3"] = (NOW + 60, True)
+    assert live._silent(cs, NOW + 3600) == set()
+    assert "http" not in (iptv.DIR / "silent.json").read_text(encoding="utf-8")  # (an address has the list's login in it)

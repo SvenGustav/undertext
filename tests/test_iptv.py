@@ -558,3 +558,20 @@ def test_a_channel_with_several_qualities_plays_on_after_the_server_started_anew
     assert "#EXTINF" in again and len(asked) == 2 and asked[1].endswith("low/index.m3u8")
     with pytest.raises(iptv.HTTPException):                         # a name that was never one of its qualities
         iptv.iptv_media(cid, "0" * 20, Req())
+
+
+def test_empty_event_channels_dont_make_their_list_count_as_down(monkeypatch):
+    monkeypatch.setattr(iptv, "_health", {})
+    names = ["[Veikkaus] (25/12) 12:03 A - B", "PRIME UK 05|  Hull vs. Leeds (2026-12-25 12:28:00)", "SVT 1", "SVT 2"]
+    monkeypatch.setattr(iptv, "channels", {str(i): {"id": str(i), "name": n, "source": "aaaa"} for i, n in enumerate(names)})
+
+    def refused():
+        raise iptv.HTTPException(502, "The channel answered 407.")
+    for i in "01":
+        with pytest.raises(iptv.HTTPException):
+            iptv._asked(i, refused)
+    assert not iptv._health
+    for i in "23":
+        with pytest.raises(iptv.HTTPException):
+            iptv._asked(i, refused)
+    assert iptv._health["aaaa"]["until"] > 0

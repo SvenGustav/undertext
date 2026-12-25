@@ -2306,22 +2306,31 @@
       shown = key;
       chips.innerHTML = '';
       chips.appendChild(chip('Alla', d.total, '#/sport', !sel));
-      d.sports.forEach(function (s) { chips.appendChild(chip(s.name, s.count, '#/sport/' + s.slug, sel && sel.slug === s.slug)); });
+      d.sports.forEach(function (s) { if (s.count || sel === s) { chips.appendChild(chip(s.name, s.count, '#/sport/' + s.slug, sel && sel.slug === s.slug)); } });
       note.textContent = d.total ? d.total + ' pågår nu' : '';
       body.innerHTML = '';
-      if (!d.total || (slug && !sel)) {
-        body.appendChild(h('p', { class: 'page-lead', text: slug && d.total ? 'Det pågår ingen ' + slug.replace(/-/g, ' ') + ' just nu.' : 'Ingen sport hittades på kanalerna just nu. Sändningarna kommer från tablåerna i dina listor.' }));
-        return;
-      }
-      if (sel) {
+      var maybe = items.filter(function (m) { return m.sure === false; }).slice(0, IS_TV ? 12 : 40);
+      items = items.filter(function (m) { return m.sure !== false; });
+      if (!d.total || (slug && !(sel && sel.count))) {
+        body.appendChild(h('p', { class: 'page-lead', text: slug && d.total ? 'Det pågår ingen ' + slug.replace(/-/g, ' ') + ' just nu.' : 'Ingen direktsänd sport på dina kanaler just nu.' }));
+        if ((d.next || []).length) {
+          body.appendChild(h('p', { class: 'page-lead', text: 'Härnäst' }));
+          d.next.forEach(function (n) {
+            var at = new Date(n.start * 1000), mm = at.getMinutes();
+            body.appendChild(h('p', { class: 'page-lead', text: at.getHours() + '.' + (mm < 10 ? '0' : '') + mm + '  ' + n.title + ', ' + n.where }));
+          });
+        }
+      } else if (sel) {
         items.forEach(function (m) { (by[m.key] = by[m.key] || []).push(m); });
         d.leagues.forEach(function (l) { if (l.sport === sel.name && by[l.key]) { groups.push({ title: l.league + ' · ' + l.count, items: by[l.key] }); } });
       } else {
         d.sports.forEach(function (s) {
           var mine = items.filter(function (m) { return m.slug === s.slug; });
+          if (!mine.length) { return; }
           groups.push({ title: s.name + ' · ' + s.count, items: mine, more: mine.length < s.count ? '#/sport/' + s.slug : '', count: s.count });
         });
       }
+      if (maybe.length) { groups.push({ title: 'Kan vara repris', items: maybe }); }  // (no scoreboard, listing or guide says these are live)
       inSteps(body, groups, function (g) {
         body.appendChild(row({ title: g.title, items: g.items }, g.more ? { card: matchCard, more: g.more, moreText: 'Alla ' + g.count } : { card: matchCard }));
       });
@@ -3414,7 +3423,7 @@
      straight to its decoder (app/iptv.py, "MP4 pieces"). */
   /* Given up for the one title that gave no picture as MP4, not for all of them: a copy the list refused (it gave
      nothing at all) left every film after it as MPEG-TS, which the TV unpacked slower than it played. */
-  var noMp4 = null;
+  var noMp4 = null, mp4Ok = null;  // (mp4Ok: the title that has played as MP4. A stop later on isn't the format's fault: as MPEG-TS a 4K channel took the TV 39 s a piece)
   function forTv(url) {
     if (!IS_TV && /^\/iptv\/v\//.test(url || '')) { return url + '?soon=1'; }  // (each piece as it is being made)
     if (!IS_TV || noMp4 === P.id || !/^\/iptv\//.test(url || '')) { return url; }
@@ -3424,7 +3433,7 @@
     return url + (url.indexOf('?') < 0 ? '?' : '&') + 'mp4=1';  // (NOT 2 before the real TV has shown it: 22 Dec two channels of two gave no picture in parts, 13 and 36 s)
   }
   function dropMp4(why) {  // MP4 pieces that gave no picture at all: this title as it is
-    if (!IS_TV || noMp4 === P.id || !/[?&]mp4=\d/.test(P.url || '') || (video.videoWidth > 0 && video.currentTime > 0)) { return false; }
+    if (!IS_TV || noMp4 === P.id || mp4Ok === P.id || !/[?&]mp4=\d/.test(P.url || '') || (video.videoWidth > 0 && video.currentTime > 0)) { return false; }
     noMp4 = P.id; window.TV_MP4 = 'no mp4: ' + String(why || '').slice(0, 40);  // (goes into the TV's report)
     P.url = P.url.replace(/[?&]mp4=\d(&at=[\d.]+)?/, '');
     P.fails = 0; reconnect(why);
@@ -3436,6 +3445,7 @@
       if (P.id !== id) { video.removeEventListener('timeupdate', onTime); return; }
       if (video.currentTime === last) { return; }
       last = video.currentTime; still = 0;
+      if (moved === 39 && /[?&]mp4=\d/.test(P.url || '')) { mp4Ok = id; }
       if (++moved === 40 && P.family && !P.meta.match && !P.meta.detour) {  // about 10 s of picture: this copy works, so start with it next time (a match's other channels show something else tomorrow)
         var p = iptvPicks(); if (P.family === id) { delete p[id]; } else { p[P.family] = id; } store('iptvPick', p);
       }
@@ -3447,9 +3457,9 @@
       // Only time that was watched counts: not while hidden, paused, waiting for the English, or when the
       // browser held back this timer (a background page).
       // (The TV is never a background page: a late timer there is a busy TV, and the picture standing still counts.)
-      if (document.hidden || (gap > 4000 && !IS_TV) || (P.en && P.en.held) || (video.paused && ready(3))) { still = 0; return; }
+      if (document.hidden || !$('pMsg').classList.contains('hidden') || (gap > 4000 && !IS_TV) || (P.en && P.en.held) || (video.paused && ready(3))) { still = 0; return; }
       if (video.currentTime === last) { still += Math.min(gap, 2000); } else { last = video.currentTime; still = 0; }
-      if (still > 20000) { still = 0; if (!dropMp4('stod still')) { takenAsk(function (away) { if (away) { reconnectNow('servern svarar inte'); } else { nextCopy(true); } }); } }
+      if (still > 20000) { still = 0; if (!dropMp4('stod still')) { takenAsk(function (away) { if (away) { reconnectNow('servern svarar inte'); } else if (!nextCopy(true)) { reconnectNow('stod still'); } }); } }  // (no other copy: this one again. One stood still for over an hour)
     }, 1000));
     watchRepeats(id);
   }
