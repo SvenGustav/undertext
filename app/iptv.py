@@ -1334,6 +1334,24 @@ def ts_to_mp4(ts: bytes) -> tuple[bytes, bytes]:
     raise RuntimeError(err.decode("utf-8", "replace").strip()[-200:] or "no MP4 came out")
 
 
+def _avc_plain(box: bytes) -> bytes:
+    """The picture's settings without the empty bytes that some ffmpeg versions leave after them in one piece and not in the next."""
+    out, k = bytearray(box[:5]), 5
+    try:
+        for mask in (0x1F, 0xFF):  # (the sequence's sets, then the picture's)
+            count = box[k]
+            out.append(count)
+            k += 1
+            for _ in range(count & mask):
+                size = int.from_bytes(box[k:k + 2], "big")
+                one = box[k + 2:k + 2 + size].rstrip(b"\0")
+                out += len(one).to_bytes(2, "big") + one
+                k += 2 + size
+        return bytes(out) + box[k:]
+    except IndexError:
+        return box
+
+
 def mp4_signature(init: bytes) -> tuple:
     """What a decoder is set up with by an MP4 header: two pieces with the same signature can share one header.
     (Whole headers differ from piece to piece in the bit rates they mention.)"""
@@ -1346,6 +1364,8 @@ def mp4_signature(init: bytes) -> tuple:
             if name == b"esds":  # only the decoder's own settings (after tag 5), not the bit rates before them
                 k = box.rfind(b"\x05\x80\x80\x80")
                 box = box[k:] if k >= 0 else box[-8:]
+            elif name == b"avcC":
+                box = _avc_plain(box)
             elif name == b"mdhd":  # the track's clock (after the dates, which are 4 or 8 bytes each)
                 box = box[20:24] if box[:1] == b"\x01" else box[12:16]
             sig.append((name, bytes(box)))

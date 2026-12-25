@@ -156,6 +156,13 @@ def test_pieces_of_one_stream_share_a_header(pieces):
     assert iptv.mp4_signature(a) == iptv.mp4_signature(b) and len(iptv.mp4_signature(a)) >= 4
 
 
+def test_an_empty_byte_after_the_pictures_settings_is_not_another_header():
+    box = lambda pps: b"\x01M@\x0c\xff\xe1\x00\x03gM@\x01" + len(pps).to_bytes(2, "big") + pps
+    init = lambda pps: (len(box(pps)) + 8).to_bytes(4, "big") + b"avcC" + box(pps)
+    sig = lambda pps: iptv.mp4_signature(init(pps))
+    assert sig(b"h\xce\x0f\xc8") == sig(b"h\xce\x0f\xc8\0") != sig(b"h\xce\x0f\xc9")
+
+
 def test_another_picture_size_is_another_header(pieces, tmp_path):
     other = tmp_path / "o.ts"
     subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
