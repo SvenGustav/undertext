@@ -1,0 +1,35 @@
+import os
+import subprocess
+import sys
+
+import pytest
+
+from app import config
+
+
+@pytest.mark.parametrize("setting, nvidia, light", [("auto", False, True), ("auto", True, False), ("", False, True),
+                                                    ("1", True, True), ("0", False, False)])
+def test_light_is_on_without_an_nvidia_card_unless_decided_by_hand(setting, nvidia, light):
+    assert config.is_light(setting, nvidia) is light
+
+
+def settings(tmp_path, **env):
+    out = subprocess.run([sys.executable, "-c", "from app import config as c; print(c.WHISPER_MODEL, c.WHISPER_DEVICE)"],
+                         env=os.environ | {"DATA_DIR": str(tmp_path)} | env, capture_output=True, text=True, cwd=config.ROOT)
+    return out.stdout.split()
+
+
+def test_light_takes_the_small_model_but_keeps_one_chosen_by_hand(tmp_path):
+    assert settings(tmp_path, LIGHT="1", WHISPER_MODEL="large-v3", WHISPER_DEVICE="cuda") == ["small", "cpu"]
+    assert settings(tmp_path, LIGHT="1", WHISPER_MODEL="base") == ["base", "cpu"]
+    assert settings(tmp_path, LIGHT="0", WHISPER_MODEL="large-v3", WHISPER_DEVICE="cuda") == ["large-v3", "cuda"]
+
+
+def test_light_converts_films_on_the_processor_at_720p(monkeypatch, tmp_path):
+    from app import iptv_vod
+    pr = {"height": 1080, "audio": 0}
+    monkeypatch.setattr(iptv_vod, "local_url", lambda vid: "http://x")
+    monkeypatch.setattr(config, "LIGHT", True)
+    assert {"scale=-2:720", "ultrafast"} <= set(iptv_vod._ffmpeg("v", 0, pr, "libx264", tmp_path))
+    monkeypatch.setattr(config, "LIGHT", False)
+    assert "-vf" not in iptv_vod._ffmpeg("v", 0, pr, "libx264", tmp_path)

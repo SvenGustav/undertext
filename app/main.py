@@ -204,6 +204,8 @@ def warm_up_whisper(job: Job) -> None:
     subtitle file is found. Only for a programme a player just asked for, not for saved jobs."""
     at, job.warm_at = job.warm_at, None
     info = job.info
+    if config.LIGHT:  # (the search needs the processor too, and most often finds a subtitle file)
+        return
     if at is None or info.get("drm") or not info.get("audio_url"):
         return
     if job.transcriber is None:
@@ -1318,7 +1320,7 @@ def _start_rest(step, took: list, t0: float) -> None:
             for job in again:
                 t = threading.Thread(target=process, args=(job,), daemon=True, name="job-again")
                 t.start()
-                t.join(4)
+                t.join(60 if config.LIGHT else 4)  # (a weak computer does one at a time)
         threading.Thread(target=bring_back, daemon=True, name="jobs-again").start()
     took.append(f"jobs {time.time() - t:.1f}")
     step("genres", genres.start_background)
@@ -1462,7 +1464,7 @@ def api_info():
             "subdl": subdl.status,
             "subsource": subsource.status,
             "whisper": whisper_live.model_status,
-            "whisper_model": config.WHISPER_MODEL}
+            "whisper_model": config.WHISPER_MODEL, "light": config.LIGHT}
 
 
 @app.get("/api/queue")

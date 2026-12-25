@@ -2222,12 +2222,13 @@ def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str =
     the first moment is there after 0.4 s. (The hls writer keeps a piece in memory until it is whole: 0.8 s from a
     disk, 2-3 s from a list that sends no faster than the film needs.) The pieces are the same."""
     at = n * SEG
-    vf = ["-vf", "scale=-2:1080"] if (pr["height"] or 0) > 1080 else []
+    top = 720 if config.LIGHT else 1080
+    vf = ["-vf", f"scale=-2:{top}"] if (pr["height"] or 0) > top else []
     if encoder == "h264_nvenc":
         enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-forced-idr", "1"]
         hw = ["-hwaccel", "cuda"] if (pr["height"] or 0) > 1080 else []  # setting CUDA up costs ~1.6 s; the CPU decodes 1080p fast
     else:
-        enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"]
+        enc = ["-c:v", "libx264", "-preset", "ultrafast" if config.LIGHT else "veryfast", "-crf", "22"]
         hw = []
     enc += ["-r", pr["rate"]] if pr.get("rate") else ["-fpsmax", "60"]
     return ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info"] + hw + [
@@ -2286,7 +2287,7 @@ class _Run:
         self.flows: dict[int, iptv._Flow] = {}  # pieces read while they are written
         self.flow_lock = threading.Lock()
         self.redone = 0         # how many times its pieces were thrown away (the wrong sound track)
-        self.encoder = "h264_nvenc"
+        self.encoder = "libx264" if config.LIGHT else "h264_nvenc"
         self.started = 0.0
         self.known = threading.Event()  # ffmpeg has reported the film's tracks
         self.halted: subprocess.Popen | None = None  # the encoder last stopped on purpose
@@ -2887,6 +2888,8 @@ def _shelf_round() -> None:
             if not vid:
                 continue
         want.append((vid, n))
+    if config.LIGHT:  # (made on the graphics card only)
+        return
     now = time.time()
     for k in [k for k, t in _shelf_failed.items() if now - t > 3600]:
         del _shelf_failed[k]

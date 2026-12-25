@@ -55,7 +55,8 @@ def get_model():
             model_status["state"] = "loading"
             t = time.time()
             try:
-                _model = WhisperModel(config.WHISPER_MODEL, device=config.WHISPER_DEVICE, compute_type=config.WHISPER_COMPUTE_TYPE)
+                _model = WhisperModel(config.WHISPER_MODEL, device=config.WHISPER_DEVICE, compute_type=config.WHISPER_COMPUTE_TYPE,
+                                      cpu_threads=config.WHISPER_THREADS)
             except Exception as e:  # fall back to CPU so it still works without CUDA
                 log.warning("GPU model load failed (%s); falling back to CPU 'small'", e)
                 _model = WhisperModel("small", device="cpu", compute_type="int8")
@@ -71,6 +72,8 @@ def get_model():
 
 
 def preload() -> None:
+    if config.LIGHT:
+        return  # (its memory is taken only once a programme needs it)
     threading.Thread(target=get_model, daemon=True).start()
 
 

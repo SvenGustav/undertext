@@ -125,6 +125,9 @@ without reinstalling. To build one with the address built in:
 - **Firewall:** if other devices can't reach it, allow Python on private networks when Windows asks, or run once
   in an administrator PowerShell:
   `New-NetFirewallRule -DisplayName "undertext" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private`
+- **A weak computer:** without an NVIDIA card, undertext uses light settings: a small Whisper model on the
+  processor (its English is rougher), loaded only when needed, and films from a list converted at 720p. `LIGHT=1`
+  or `LIGHT=0` in `.env` decides it by hand; restart the server after.
 - **Models** can be fetched later: `python tools/setup_models.py [opus] [hymt] [whisper]` with undertext's
   own Python (`python\python.exe` in the setup's folder).
 

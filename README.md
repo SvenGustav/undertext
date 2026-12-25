@@ -47,8 +47,8 @@ Nothing is sent to a translation service, and the English is usually there befor
 ## Install
 
 You need a computer on the home network that is on while you watch; everything else just opens a page on it.
-An NVIDIA graphics card (4 GB or more) makes Whisper fast. Without one everything still works, but
-Whisper is slow, so programmes without subtitles take longer to get English.
+An NVIDIA graphics card (4 GB or more) makes Whisper fast. Without one undertext uses
+lighter settings: a small Whisper model, whose English is rougher.
 
 **Windows 10 or 11:** download and run **`undertext-setup.exe`** from the
 [latest release](https://github.com/SvenGustav/undertext/releases/latest). Windows may say the publisher is

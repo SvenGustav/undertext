@@ -131,7 +131,7 @@ else say "Kept your .env"; fi
 [ -n "$PORT" ] && setenv PORT "$PORT"
 PORT="$(sed -nE 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' .env | head -n1)"; PORT="${PORT:-8000}"
 if [ -n "$GPU" ] && [ "$OS" = Linux ]; then say "NVIDIA card: $GPU (Whisper runs on it)"
-else warn "No NVIDIA card: Whisper runs on the processor, which is slow. Real subtitles and SVT's own still work as usual."; fi
+else warn "No NVIDIA card: light settings are on (a small Whisper model on the processor). Real subtitles and SVT's own still work as usual."; fi
 
 if [ "$YES" != 1 ] && [ -e /dev/tty ]; then
   step "Subtitle sites and ratings"
@@ -143,7 +143,7 @@ if [ "$MODELS" = 1 ]; then
   WANT=()
   ask "Get the translation model for SVT's Swedish subtitles (opus-mt, ~300 MB)?" && WANT+=(opus)
   command -v llama-server >/dev/null 2>&1 && ask "Get Hy-MT3, the better translator (1.9 GB, runs under your llama-server)?" && WANT+=(hymt)
-  ask "Get the Whisper model now rather than at the first programme that needs it (~3 GB)?" && WANT+=(whisper)
+  ask "Get the Whisper model now rather than at the first programme that needs it ($([ -n "$GPU" ] && [ "$OS" = Linux ] && echo "~3 GB" || echo "~500 MB"))?" && WANT+=(whisper)
   [ ${#WANT[@]} -gt 0 ] && { .venv/bin/python tools/setup_models.py "${WANT[@]}" || warn "Some models failed; run .venv/bin/python tools/setup_models.py later."; }
 fi
 

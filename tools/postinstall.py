@@ -77,7 +77,7 @@ def ffmpeg() -> None:
 
 def cuda() -> None:
     if not has_nvidia():
-        print("No NVIDIA card: Whisper runs on the processor (slower). Real subtitles and SVT's own work as usual.")
+        print("No NVIDIA card: light settings are on (a small Whisper model on the processor). Real subtitles and SVT's own work as usual.")
         return
     import importlib.util
 

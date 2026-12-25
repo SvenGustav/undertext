@@ -1,7 +1,10 @@
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+
+os.environ["LIGHT"] = "0"  # (the same tests on a computer with no graphics card, such as GitHub's: test_light.py has its own)
 
 from app import brand, kept, searches
 

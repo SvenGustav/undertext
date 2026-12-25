@@ -1,5 +1,6 @@
 """Settings, read from environment variables or a .env file next to the project root."""
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,5 +49,21 @@ YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "cuda")
 WHISPER_COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8_float16")
+
+
+def is_light(setting: str, nvidia: bool) -> bool:
+    """LIGHT=1 or 0 decides; anything else (auto): light without an NVIDIA card."""
+    s = setting.strip().lower()
+    return True if s in ("1", "on", "yes", "true") else False if s in ("0", "off", "no", "false") else not nvidia
+
+
+# Light settings, for a weak computer: the small Whisper model on the processor, loaded when first needed and
+# leaving a core free, and films converted at 720p with the quickest preset. A model chosen by hand is kept.
+LIGHT = is_light(os.environ.get("LIGHT", "auto"), shutil.which("nvidia-smi") is not None)
+if LIGHT:
+    WHISPER_DEVICE, WHISPER_COMPUTE_TYPE = "cpu", "int8"
+    if WHISPER_MODEL == "large-v3":  # (what .env.example says: 3 GB, and far slower than speech on a processor)
+        WHISPER_MODEL = "small"
+WHISPER_THREADS = max(1, (os.cpu_count() or 2) - 1) if LIGHT else 0  # (0: its own choice)
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)

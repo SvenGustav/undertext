@@ -197,7 +197,7 @@ function Install-Undertext($root) {
     if ($Port) { Set-EnvValue $envFile 'PORT' $Port }
     $p = Get-EnvValue $envFile 'PORT'; $port = if ($p) { [int]$p } else { 8000 }
     if ($gpu) { Say "NVIDIA card: $gpu (Whisper runs on it)" }
-    else { Say 'No NVIDIA card found: Whisper runs on the processor, which is slow. Real subtitles and SVT''s own still work as usual.' 'Yellow' }
+    else { Say 'No NVIDIA card found: light settings are on (a small Whisper model on the processor). Real subtitles and SVT''s own still work as usual.' 'Yellow' }
 
     if (-not $Unattended) {
         Step 'Subtitle sites and ratings'
@@ -209,7 +209,7 @@ function Install-Undertext($root) {
         $want = @()
         if (Ask 'Get the translation model for SVT''s Swedish subtitles (opus-mt, ~300 MB)?') { $want += 'opus' }
         if ($gpu -and (Ask 'Get Hy-MT3, the better translator (~2.7 GB)?')) { $want += 'hymt' }
-        if (Ask 'Get the Whisper model now rather than at the first programme that needs it (~3 GB)?') { $want += 'whisper' }
+        if (Ask "Get the Whisper model now rather than at the first programme that needs it ($(if ($gpu) { '~3 GB' } else { '~500 MB' }))?") { $want += 'whisper' }
         if ($want) { & $venvPy (Join-Path $root 'tools\setup_models.py') @want }
     }
 

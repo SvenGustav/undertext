@@ -12,7 +12,7 @@ With no names it gets every model that fits this computer. Each is skipped if it
            that replaces opus-mt's line by line. It runs under llama.cpp's server: on Windows with an
            NVIDIA card the official CUDA build (~770 MB) goes to data/tools/llama.cpp; elsewhere install
            llama.cpp yourself (llama-server on the PATH) and this fetches the model only.
-  whisper  The Whisper model from .env (WHISPER_MODEL, large-v3 by default, ~3 GB), which otherwise
+  whisper  The Whisper model from .env (large-v3, ~3 GB; with light settings small, ~500 MB), which otherwise
            downloads the first time a programme needs it.
 """
 from __future__ import annotations
@@ -122,7 +122,8 @@ def hymt() -> None:
 def whisper() -> None:
     from faster_whisper import download_model
 
-    print(f"Whisper: getting {config.WHISPER_MODEL} (about 3 GB the first time)...")
+    size = {"large-v3": "about 3 GB", "small": "about 500 MB"}.get(config.WHISPER_MODEL, "a while")
+    print(f"Whisper: getting {config.WHISPER_MODEL} ({size} the first time)...")
     path = download_model(config.WHISPER_MODEL)
     print(f"Whisper: ready ({path})")
 

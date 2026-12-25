@@ -43,7 +43,7 @@ CloseApplications=no
 Name: autostart; Description: "Start undertext in the background when I sign in"
 Name: firewall; Description: "Let other devices on my home network open it (asks for admin rights)"
 Name: hymt; Description: "Better translation with Hy-MT3 (2.7 GB download)"; Check: HasNvidia
-Name: whisper; Description: "Download the Whisper model now instead of at the first programme that needs it (3 GB)"
+Name: whisper; Description: "Download the Whisper model now instead of at the first programme that needs it (3 GB, or 500 MB without an NVIDIA card)"
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
