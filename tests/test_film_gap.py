@@ -55,6 +55,12 @@ def test_a_piece_without_sound_is_given_silence_so_it_can_be_played(film):
     assert abs(rows["audio"][0] - rows["video"][0]) < 0.15 and rows["audio"][1] > 5.5
 
 
+def test_a_scrap_of_sound_from_before_the_gap_is_not_the_pieces_own(film):
+    shutil.copy(film.path(3), film.path(5))  # (sound at 18-20 s, in the piece for 30-36 s: a slow computer wrote it so)
+    assert vod._sound(film, 3) and vod._sound(film, 5) is None
+    assert vod.gap("vod-x-m1", 3)["to"] > 59
+
+
 def test_a_film_that_claims_a_hundred_pictures_a_second_is_sent_with_the_ones_it_has():
     line = "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv), 720x560 [SAR 1:1], 4325 kb/s, %s, 90k tbn (default)"
     rate = lambda x: vod._from_dump([line % x])["rate"]

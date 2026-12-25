@@ -2520,6 +2520,8 @@ def _sound(r: _Run, n: int) -> tuple[float, float] | None:
         h = data[k:min(k + 14, i + 188)]
         if len(h) == 14 and h[:3] == b"\0\0\1" and 0xC0 <= h[3] <= 0xDF and h[7] & 0x80:
             pts.append(((h[9] >> 1 & 7) << 30 | h[10] << 22 | (h[11] >> 1) << 15 | h[12] << 7 | h[13] >> 1) / 90000 - MUX)
+    # (On a slow computer the last sound before a missing stretch can be written into a piece long after it: not that piece's.)
+    pts = [p for p in pts if n * SEG - 3 < p < (n + 1) * SEG + 3]
     r.sounds[key] = (pts[0], pts[-1]) if pts else None
     return r.sounds[key]
 
