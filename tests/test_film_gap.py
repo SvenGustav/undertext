@@ -17,6 +17,10 @@ def film(tmp_path, monkeypatch):
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=80", "-f", "lavfi", "-i", "sine=r=48000:d=80",
                     "-vf", f"select='{cut}'", "-af", f"aselect='{cut}'", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
                     "-c:a", "aac", str(src)], check=True)
+    at = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(src)],
+                        capture_output=True, text=True).stdout.replace(",", " ").split()
+    if any(25 < float(x) < 55 for x in at):
+        pytest.skip("this ffmpeg closes the gap when the film is made")
     monkeypatch.setattr(vod, "local_url", lambda vid: str(src))
     r = vod._Run("vod-x-m1")
     monkeypatch.setitem(vod._runs, "vod-x-m1", r)

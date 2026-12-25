@@ -67,3 +67,22 @@ if LIGHT:
 WHISPER_THREADS = max(1, (os.cpu_count() or 2) - 1) if LIGHT else 0  # (0: its own choice)
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def behind_launcher(ffmpeg: str | None) -> Path | None:
+    """The folder of the real ffmpeg when the one found is Chocolatey's or Scoop's launcher. Stopping a launcher leaves
+    the ffmpeg it started running, and whoever reads from it waits for ever."""
+    if not ffmpeg:
+        return None
+    d = Path(ffmpeg).parent
+    if d.name.lower() == "bin" and d.parent.name.lower() == "chocolatey":
+        real = sorted((d.parent / "lib").glob("ffmpeg*/tools/**/ffmpeg.exe"))
+    elif d.name.lower() == "shims" and d.parent.name.lower() == "scoop":
+        real = sorted((d.parent / "apps").glob("ffmpeg*/current/**/ffmpeg.exe"))
+    else:
+        return None
+    return real[0].parent if real else None
+
+
+if os.name == "nt" and (_real := behind_launcher(shutil.which("ffmpeg"))):
+    os.environ["PATH"] = str(_real) + os.pathsep + os.environ.get("PATH", "")

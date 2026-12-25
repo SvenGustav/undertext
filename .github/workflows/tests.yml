@@ -32,4 +32,5 @@ jobs:
       - name: What failed
         if: failure()
         shell: bash
-        run: grep -E '^(FAILED|ERROR|E  )' tests.txt | cut -c1-300 | head -10 | sed 's/^/::error::/'
+        run: |
+          { grep -E '^(FAILED|ERROR)' tests.txt; grep -E '^E  ' tests.txt; } | cut -c1-900 | head -10 | sed 's/^/::error::/'

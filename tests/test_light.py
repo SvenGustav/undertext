@@ -33,3 +33,10 @@ def test_light_converts_films_on_the_processor_at_720p(monkeypatch, tmp_path):
     assert {"scale=-2:720", "ultrafast"} <= set(iptv_vod._ffmpeg("v", 0, pr, "libx264", tmp_path))
     monkeypatch.setattr(config, "LIGHT", False)
     assert "-vf" not in iptv_vod._ffmpeg("v", 0, pr, "libx264", tmp_path)
+
+
+def test_the_real_ffmpeg_is_used_and_not_a_package_managers_launcher(tmp_path):
+    real = tmp_path / "chocolatey" / "lib" / "ffmpeg" / "tools" / "ffmpeg" / "bin"
+    real.mkdir(parents=True), (real / "ffmpeg.exe").touch()
+    assert config.behind_launcher(str(tmp_path / "chocolatey" / "bin" / "ffmpeg.exe")) == real
+    assert config.behind_launcher(str(real / "ffmpeg.exe")) is None and config.behind_launcher(None) is None
