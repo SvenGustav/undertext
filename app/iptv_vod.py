@@ -1241,12 +1241,20 @@ REFUSED_FOR = 15 * 60
 _stubs: dict[str, float] = {}  # film -> when its file was seen to be only a scrap of the film
 
 
-def _is_stub(vid: str) -> bool:
+def _is_stub(vid: str, listed: bool = False) -> bool:
     """Whether the list's file can't hold the film: an hour and a half in some 50 MB is a file cut off or spoilt on its
-    server, which comes in drips and never gives a picture."""
+    server, which comes in drips and never gives a picture. listed: go by the length the list tells, when the file is
+    too broken to tell its own (that can be wrong, so only once a picture has been waited for)."""
     if _stubs.get(vid, 0) > time.time() - 86400:
         return True
     size, secs = _raw_size.get(vid), (_probe_cache.get(vid) or {}).get("duration") or 0
+    if listed and not size:
+        size = _idx_meta(vid).get("size")  # (its index is kept: its size wasn't asked for again)
+    if size and not secs and listed and size < 200_000_000:
+        try:
+            secs = play_info(vid, length=False)["duration"] or 0
+        except Exception:
+            secs = 0
     if not size or secs < 600 or size * 8 / secs > 150_000:
         return False
     _stubs[vid] = _refused[vid] = time.time()
@@ -2342,6 +2350,8 @@ class _Run:
                         break
                     elif time.time() - quiet > 30:
                         raise TimeoutError("nothing more was written")
+                    elif time.time() - quiet > 10 and _is_stub(self.vid, listed=True):
+                        raise RuntimeError("its file is broken at the list")
                     else:
                         time.sleep(0.01)
             f.end(None if whole.exists() else iptv.Left("nobody wants it now") if self.halted is proc else RuntimeError("ffmpeg stopped"))
@@ -2668,7 +2678,7 @@ def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | ip
             flow = r.flow(n)
             if flow is not None:
                 return flow
-        if _is_stub(vid):  # (the player asks once more, and is given another copy or told)
+        if _is_stub(vid, listed=time.time() > deadline - 35):  # (the player asks once more, and is given another copy or told)
             with r.lock:
                 if r.running():
                     r.halt()

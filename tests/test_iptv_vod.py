@@ -519,3 +519,17 @@ def test_a_file_that_is_not_there_is_not_asked_for_over_and_over(monkeypatch):
     assert e.value.status_code == 410   # (what the player stops at)
     iptv_vod._strikes[vid] = [(t - 61, n) for t, n in iptv_vod._strikes[vid]]
     assert not iptv_vod._struck_out(vid)
+
+
+def test_a_file_too_broken_to_tell_its_length_is_measured_by_the_lists(monkeypatch):
+    vid = "vod-0a0a0a0a-m7"
+    for name in ("_stubs", "_refused", "_probe_cache"):
+        monkeypatch.setattr(iptv_vod, name, {})
+    monkeypatch.setattr(iptv_vod, "_raw_size", {vid: 20_700_000})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda v, **k: {"duration": 5587})
+    assert not iptv_vod._is_stub(vid)            # (the list's length can be wrong: not at once)
+    assert iptv_vod._is_stub(vid, listed=True)
+    monkeypatch.setattr(iptv_vod, "_stubs", {})
+    monkeypatch.setattr(iptv_vod, "_raw_size", {})  # (its index is kept from before: the size is there)
+    monkeypatch.setattr(iptv_vod, "_idx_meta", lambda v: {"size": 20_700_000})
+    assert iptv_vod._is_stub(vid, listed=True)

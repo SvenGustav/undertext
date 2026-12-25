@@ -3440,7 +3440,7 @@
     return true;
   }
   function watchStream(id) {  // a stream that stands still for 20 s (not paused, not waiting for English) is given up
-    var last = video.currentTime, moved = 0, still = 0, tick = Date.now();
+    var last = video.currentTime, moved = 0, still = 0, tick = Date.now(), blind = 0;
     function onTime() {
       if (P.id !== id) { video.removeEventListener('timeupdate', onTime); return; }
       if (video.currentTime === last) { return; }
@@ -3458,7 +3458,12 @@
       // browser held back this timer (a background page).
       // (The TV is never a background page: a late timer there is a busy TV, and the picture standing still counts.)
       if (document.hidden || !$('pMsg').classList.contains('hidden') || (gap > 4000 && !IS_TV) || (P.en && P.en.held) || (video.paused && ready(3))) { still = 0; return; }
-      if (video.currentTime === last) { still += Math.min(gap, 2000); } else { last = video.currentTime; still = 0; }
+      if (video.currentTime === last) { still += Math.min(gap, 2000); } else { last = video.currentTime; still = 0; if (blind >= 0) { blind = video.videoWidth > 0 ? -1 : blind + 1; } }
+      if (blind >= 8 && P.live && !/radio/i.test(P.meta.group || '')) {  // sound without a picture, for 8 s
+        blind = -1;
+        if (!nextCopy(true)) { toast('Kanalen sänder bara ljud just nu', 4000); }
+        return;
+      }
       if (still > 20000) { still = 0; if (!dropMp4('stod still')) { takenAsk(function (away) { if (away) { reconnectNow('servern svarar inte'); } else if (!nextCopy(true)) { reconnectNow('stod still'); } }); } }  // (no other copy: this one again. One stood still for over an hour)
     }, 1000));
     watchRepeats(id);
