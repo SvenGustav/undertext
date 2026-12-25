@@ -7,6 +7,8 @@ own (its leagues are those with club lists, and the Swedish ones); sport_live.py
 """
 from __future__ import annotations
 
+import time
+
 import re
 
 # key, sport, league, weight, on from the start, minutes, words
@@ -79,7 +81,7 @@ WORLD: list[tuple[str, str, str, int, bool, int, str]] = [
     ("tennis", "Tennis", "ATP och WTA", 50, False, 240, r"\batp\b|\bwta\b|davis cup|billie jean king cup|united cup|\bten+is\b|masters 1000|\bitf\b|laver cup|next gen finals|hopman"),
     ("cykel-grand", "Cykling", "Tour de France, Giro och Vuelta", 60, False, 300, r"tour de france|giro d.italia|vuelta a espa[ñn]a|\bla vuelta\b"),
     ("cykling", "Cykling", "Cykling", 40, False, 300,
-     r"cycling|cyclisme|ciclismo|radsport|cyklokros|cyclo-?cross|\buci\b|paris-roubaix|milano-sanremo|strade bianche|il lombardia|wielren|\bcykel|zesdaagse"),
+     r"cycling|cyclisme|ciclismo|radsport|cyklokros|cyclo-?cross|\buci\b|paris\s?[-–]\s?roubaix|mil[aeé]no?\s?[-–]\s?san ?remo|paris\s?[-–]\s?nice\b(?= 20|:| \()|li[eè]ge\s?[-–]\s?bastogne|strade bianche|il lombardia|wielren|\bcykel|zesdaagse"),
     # --- winter
     ("biathlon", "Vintersport", "Skidskytte", 65, False, 120, r"biathlon|skidskytte|skiskydning|skiskyting"),
     ("alpint", "Vintersport", "Alpint", 55, False, 150,
@@ -123,6 +125,26 @@ SHOWN = {"dart": "Dart och snooker", "snooker": "Dart och snooker", "kampsport":
 ORDER = ["Fotboll", "Motorsport", "Ishockey", "Basket", "Tennis", "Amerikansk fotboll", "Handboll", "Golf", "Cykling", "Vintersport", "Kampsport",
          "Baseboll", "Rugby", "Cricket", "Innebandy", "Bandy", "Volleyboll", "Dart och snooker", "Friidrott", "Simning", "Hästsport", "Racketsport",
          "Gymnastik", "Australiensisk fotboll"]
+
+
+# When a league or an event is on at all: (month, day, month, day), from the first day to the last, one or more. What a guide
+# shows out of season is a repeat (the Abu Dhabi Grand Prix in the second half of December), whatever its title says.
+SEASON = {
+    "f1": [(3, 1, 12, 8)], "f2f3": [(3, 1, 12, 8)], "formulae": [(12, 1, 8, 15)], "motogp": [(3, 1, 11, 25)], "wsbk": [(2, 15, 11, 10)],
+    "nascar": [(2, 1, 11, 15)], "indycar": [(3, 1, 10, 5)], "wrc": [(1, 15, 11, 30)], "wec": [(3, 1, 11, 20)], "mx": [(1, 1, 10, 31)],
+    "tennis-gs": [(1, 8, 2, 5), (5, 18, 6, 14), (6, 24, 7, 18), (8, 20, 9, 15)], "golf-majors": [(4, 1, 9, 30)],
+    "cykel-grand": [(5, 1, 9, 25)], "tennis": [(1, 1, 11, 28)], "mlb": [(3, 20, 11, 5)], "afl": [(3, 1, 10, 5)],
+}
+
+
+def in_season(key: str, now: float) -> bool:
+    """False for a league that is not on at this time of year; True for all the others."""
+    spans = SEASON.get(key)
+    if not spans:
+        return True
+    d = time.localtime(now)
+    today = (d.tm_mon, d.tm_mday)
+    return any((m1, d1) <= today <= (m2, d2) if (m1, d1) <= (m2, d2) else today >= (m1, d1) or today <= (m2, d2) for m1, d1, m2, d2 in spans)
 
 
 def slug(sport: str) -> str:

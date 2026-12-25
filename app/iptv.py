@@ -43,7 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import config, kept, lock, quick
+from . import config, iptv_repeats, kept, lock, quick
 
 log = logging.getLogger("iptv")
 
@@ -630,21 +630,36 @@ def _headers(c_headers: dict) -> dict:
 _URI_ATTR = re.compile(r'URI="([^"]+)"')
 
 
+def start_piece(durations: list[float], target: float) -> int:
+    """The piece a live channel starts with: the one five target durations from the end (as the player reckons)."""
+    at, k = max(0.0, sum(durations) - 5 * target), 0
+    while k < len(durations) - 1 and at >= durations[k]:
+        at -= durations[k]
+        k += 1
+    return k
+
+
+_pieces_of: dict[str, tuple[str, list[tuple[int, str]]]] = {}  # channel -> (playlist, [(a piece's number, its address)]) as last read
+
+
 def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = None, playlist: str = "index",
-            mp4: bool = False) -> str:
+            mp4: int = 0) -> str:
     """A playlist with every address pointing back here; a media playlist also gets wall-clock times.
     A segment is named by its place in the stream (`playlist` and its sequence number), not by the
     provider's address for it, so the player sees the same name on every reload (hls.js stops when the
     same segment number has another address: "media sequence mismatch").
-    With `mp4`, MPEG-TS pieces are named as MP4 ones, which this PC makes of them (see "MP4 pieces")."""
+    With `mp4`, MPEG-TS pieces are named as MP4 ones, which this PC makes of them (see "MP4 pieces"); with mp4=2
+    each in parts, short ones first (see "MP4 pieces in parts").
+    A live playlist also says where to start: at the beginning of a piece, the one _segs_ahead has begun to fetch."""
     lines = text.splitlines()
     master = any(l.startswith(("#EXT-X-STREAM-INF", "#EXT-X-MEDIA:")) for l in lines)
     out: list[str] = []
-    mp4 = mp4 and mp4_wanted(cid)
+    parts = mp4 == 2
+    mp4 = int(mp4) if mp4 and mp4_wanted(cid) else 0
 
     def local(uri: str, kind: str, key: str | None = None) -> str:
         full = urljoin(base, uri)
@@ -653,7 +668,7 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
         return f"/iptv/{cid}/{kind}/{_token(full, headers, key)}{ext}"
 
     if master:
-        q = "?mp4=1" if mp4 else ""
+        q = f"?mp4={int(mp4)}" if mp4 else ""
         for l in lines:
             if l.startswith("#") and 'URI="' in l:
                 l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "m")}{q}"', l)
@@ -696,23 +711,44 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
     mp4 = bool(mp4 and segs and uris and not any(l.startswith(("#EXT-X-MAP:", "#EXT-X-BYTERANGE:")) or
                                                   (l.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in l) for l in lines)
                and all(re.search(r"\.(m4s|mp4|m4v|m4a|cmf[av]?|aac|vtt|webvtt)$", urlparse(urljoin(base, u)).path) is None for u in uris))
-    if mp4:  # the piece the player starts with (as in _segs_ahead) gives the header all the pieces share
-        target = next((float(l.split(":", 1)[1] or 10) for l in lines if l.startswith("#EXT-X-TARGETDURATION:")), 10.0)
-        at, first = max(0.0, sum(d for _, d in segs) - 5 * target), 0
-        while first < len(uris) - 1 and first < len(segs) - 1 and at >= segs[first][1]:
-            at -= segs[first][1]
-            first += 1
+    target = next((float(l.split(":", 1)[1] or 10) for l in lines if l.startswith("#EXT-X-TARGETDURATION:")), 10.0)
+    first = start_piece([d for _, d in segs][:len(uris)], target)
+    live = bool(segs) and not any(l.startswith(("#EXT-X-ENDLIST", "#EXT-X-START", "#EXT-X-PLAYLIST-TYPE:VOD")) for l in lines)
+    cut = [0.0]
+    if mp4:  # the piece the player starts with gives the header all the pieces share
         seed = urljoin(base, uris[first])
-        _mp4_state(cid, playlist)["seed"] = (seed, lambda: _piece_bytes(seed, headers))
+        st = _mp4_state(cid, playlist)
+        st["seed"] = (seed, lambda: _piece_bytes(seed, headers))
+        if parts:  # (as many for every piece, and as many as last time: the pieces are numbered by it)
+            cut = st.setdefault("cut", part_cuts(target))
+    if live and playlist != "audio" and not re.search(r"\.(vtt|webvtt|aac|m4a)(\?|$)", uris[0] if uris else ""):
+        _pieces_of[cid] = (playlist, [(seq + n, urljoin(base, u)) for n, u in enumerate(uris)])
     k = 0
     for i, l in enumerate(lines):
+        if live and i == segs[0][0]:
+            # (a little inside it: exactly on the edge, the player may take the piece before)
+            out.append(f"#EXT-X-START:TIME-OFFSET=-{sum(d for _, d in segs[first:]) - 0.02:.3f}")
         if mp4 and i == segs[0][0]:
             out.append(f'#EXT-X-MAP:URI="/iptv/{cid}/f/init-{playlist}.mp4"')
         if i in starts:
             out.append(f"#EXT-X-PROGRAM-DATE-TIME:{_iso(starts[i])}")
+        if len(cut) > 1 and l.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            l = f"#EXT-X-MEDIA-SEQUENCE:{seq * len(cut)}"
         if l.startswith(("#EXT-X-MAP:", "#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")) and 'URI="' in l:
             l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "s")}"', l)
         elif l and not l.startswith("#"):
+            if mp4 and len(cut) > 1 and k < len(segs):
+                name = f"/iptv/{cid}/f/{_token(urljoin(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
+                long, tags = segs[k][1], []
+                while out and not out[-1].startswith("#EXTINF:"):
+                    tags.append(out.pop())  # (what stood between its length and its address)
+                out.pop()
+                out += tags[::-1]
+                for j, a in enumerate(cut):
+                    b = cut[j + 1] if j + 1 < len(cut) else 1.0
+                    out += [f"#EXTINF:{(b - a) * long:.3f},", f"{name}&a={a * long:.3f}&b={b * long if b < 1 else 0:.3f}"]
+                k += 1
+                continue
             if mp4:
                 l = f"/iptv/{cid}/f/{_token(urljoin(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
             else:
@@ -722,8 +758,31 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
     return "\n".join(out) + "\n"
 
 
+class NotSending(HTTPException):
+    """The list answers, but has nothing of the channel (an event channel between events)."""
+
+    def __init__(self) -> None:
+        super().__init__(502, "The channel isn't sending anything now.")
+
+
 def _fetch_playlist(url: str, headers: dict) -> tuple[str | None, str]:
-    """(playlist text, final address), or (None, address) when the address isn't a playlist."""
+    """(playlist text, final address), or (None, address) when the address isn't a playlist.
+    A channel nobody is watching is started by its list when it is asked for: the question then hangs for 11 s and
+    gets an empty answer (or a line of text), and one asked right after it gets the playlist 2-3 s later. That empty
+    answer was taken for "a video stream itself", which began the repackaging: several seconds more. (Measured
+    21 December 2026 on both lists: 12.4-13.8 s until such a channel gives anything, however it is asked.)"""
+    until = time.time() + 20
+    while True:
+        text, final = _ask_playlist(url, headers)
+        if text != "":
+            return text, final
+        if time.time() > until:
+            raise NotSending()
+        time.sleep(0.2)
+
+
+def _ask_playlist(url: str, headers: dict) -> tuple[str | None, str]:
+    """The same, asked once; "" when the answer is empty or a message, not video."""
     with net.client(headers=_headers(headers), follow_redirects=True, timeout=20) as c:
         with c.stream("GET", url) as r:
             if r.status_code >= 400:
@@ -736,6 +795,8 @@ def _fetch_playlist(url: str, headers: dict) -> tuple[str | None, str]:
                     break
             ctype = r.headers.get("content-type", "").lower()
             if not first.lstrip(b"\xef\xbb\xbf \r\n").startswith(b"#EXTM3U") and "mpegurl" not in ctype:
+                if not first or (first[:1] != b"\x47" and ctype.startswith("text/")):
+                    return "", str(r.url)
                 return None, str(r.url)  # a video stream itself: stop reading it
             body = first + b"".join(chunks)
             return body.decode("utf-8", "replace"), str(r.url)
@@ -800,7 +861,7 @@ _mp4_bad: dict[str, float] = {}    # channel -> when a piece of it couldn't be m
 _mp4_lock = threading.Lock()
 # (delay_moov: the header is written once the first packets are known, or it lacks the sound's decoder settings;
 #  the rest keeps each piece's own timestamps, which line the pieces up one after the other.)
-_FFMPEG_MP4 = ["-avoid_negative_ts", "disabled", "-use_editlist", "0", "-f", "mp4",
+_FFMPEG_MP4 = _END_MP4 = ["-avoid_negative_ts", "disabled", "-use_editlist", "0", "-f", "mp4",
                "-movflags", "+frag_keyframe+delay_moov+default_base_moof+frag_discont+skip_trailer", "pipe:1"]
 
 
@@ -810,6 +871,19 @@ _MP4_COPY = ["-c", "copy", "-bsf:a", "aac_adtstoasc"]
 # nothing came out until half of it or more was here). What comes out is the same, byte for byte, but for the
 # bit rates the header mentions; a header that then lacks the sound is not used (the piece is made whole).
 _MP4_SOON = _MP4_IN[:5] + ["-probesize", "1000000"] + _MP4_IN[5:]
+# In parts: looking at 300 KB is nearly always enough, and what comes out is cut every quarter of a second: the first
+# of it is there after 60-80 ms of a piece's download, not 210-320. When the header doesn't come out right, the next
+# way is tried on the same bytes, and the channel's other pieces begin with the way that worked.
+_FFMPEG_PARTS = ["-frag_duration", "250000", "-flush_packets", "1"] + _FFMPEG_MP4
+_MP4_AAC = ["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+_PART_WAYS = [_MP4_IN[:5] + ["-probesize", "300000", "-analyzeduration", "500000"] + _MP4_IN[5:] + _MP4_COPY + _FFMPEG_PARTS,
+              _MP4_SOON + _MP4_COPY + _FFMPEG_PARTS,
+              _MP4_SOON + _MP4_AAC + _FFMPEG_PARTS]
+_part_way: dict[str, int] = {}  # channel or film -> the first of these that worked
+
+
+class Left(RuntimeError):
+    """What was being sent was stopped on purpose, because its viewer went elsewhere: broken off, but no fault."""
 
 
 class _Flow:
@@ -842,6 +916,8 @@ class _Flow:
                         raise TimeoutError("nothing more arrived")
                 new, i = self.parts[i:], len(self.parts)
                 if not new:
+                    if isinstance(self.error, Left):
+                        raise Left(str(self.error))
                     if self.error is not None:
                         raise RuntimeError(f"it broke off: {self.error}")
                     return
@@ -932,6 +1008,279 @@ def _mp4_follow(key: str, cid: str, e: dict, src: _Flow, get) -> None:
                     del _mp4_made[key]
     e["head"].set()
     e["done"].set()
+
+
+# ---------------------------------------------------------------- MP4 pieces in parts
+# A TV can show nothing of a piece until it has all of it, and a channel's pieces are 10-12 s long: 5-9 MB, 3-4 s over
+# its Wi-Fi, before the first picture. Asked with ?mp4=2, a playlist gives each piece as several: a quarter of a second,
+# another, half a second, one, two, and so on. The picture starts after the first of them, and the later ones are long enough
+# not to keep the TV busy. Each part is sent as soon as ffmpeg has made it, while the piece is still arriving here.
+def part_cuts(target: float) -> list[float]:
+    """Where a piece is cut, as shares of its length. target: how long the playlist says a piece can be."""
+    if target >= 9:
+        return [0.0, 1 / 48, 1 / 24, 1 / 12, 1 / 6, 1 / 3, 1 / 2, 3 / 4]
+    if target >= 5:
+        return [0.0, 1 / 24, 1 / 12, 1 / 6, 1 / 3, 2 / 3]
+    return [0.0, 1 / 4] if target >= 2 else [0.0]
+
+
+def _clocks(init: bytes) -> tuple[dict[int, int], int]:
+    """({track: ticks a second}, the picture's track) from an MP4 header."""
+    clocks, picture = {}, 0
+    for kind, a, b in _boxes(init):
+        if kind != b"moov":
+            continue
+        for k2, a2, b2 in _boxes(init, a + 8, b):
+            if k2 != b"trak":
+                continue
+            tid = scale = 0
+            video = False
+            for k3, a3, b3 in _boxes(init, a2 + 8, b2):
+                if k3 == b"tkhd":
+                    at = a3 + (28 if init[a3 + 8] == 1 else 20)
+                    tid = int.from_bytes(init[at:at + 4], "big")
+                elif k3 == b"mdia":
+                    for k4, a4, _ in _boxes(init, a3 + 8, b3):
+                        if k4 == b"mdhd":
+                            at = a4 + (28 if init[a4 + 8] == 1 else 20)
+                            scale = int.from_bytes(init[at:at + 4], "big")
+                        elif k4 == b"hdlr":
+                            video = init[a4 + 16:a4 + 20] == b"vide"
+            clocks[tid] = scale or 1
+            if video:
+                picture = tid
+    return clocks, picture
+
+
+def _starts_at(moof: bytes, clocks: dict[int, int], picture: int) -> float | None:
+    """When a fragment begins, in seconds: its picture's first frame (or its sound's, without a picture)."""
+    best = None
+    for kind, a, b in _boxes(moof):
+        if kind != b"moof":
+            continue
+        for k2, a2, b2 in _boxes(moof, a + 8, b):
+            if k2 != b"traf":
+                continue
+            tid, at = 0, None
+            for k3, a3, _ in _boxes(moof, a2 + 8, b2):
+                if k3 == b"tfhd":
+                    tid = int.from_bytes(moof[a3 + 12:a3 + 16], "big")
+                elif k3 == b"tfdt":
+                    at = int.from_bytes(moof[a3 + 12:a3 + (20 if moof[a3 + 8] == 1 else 16)], "big")
+            if at is not None and tid in clocks and (best is None or tid == picture):
+                best = at / clocks[tid]
+    return best
+
+
+class _Frags:
+    """A piece's fragments as they are made: when each begins (from the piece's own beginning) and its bytes."""
+    NEAR = 0.12  # (a fragment beginning this close before a cut belongs after it)
+
+    def __init__(self) -> None:
+        self.init: bytes | None = None
+        self.items: list[tuple[float, bytes]] = []
+        self.done, self.failed = False, False
+        self.cond = threading.Condition()
+        self._buf, self._clocks, self._zero = bytearray(), ({}, 0), None
+
+    def head(self, init: bytes) -> None:
+        self._clocks = _clocks(init)
+        with self.cond:
+            self.init = init
+            self.cond.notify_all()
+
+    def add(self, b: bytes) -> None:
+        self._buf += b
+        while True:
+            end, kind_was = 0, b""
+            whole = bytes(self._buf)
+            for kind, _, e in _boxes(whole):
+                end = e
+                if kind == b"mdat":
+                    kind_was = kind
+                    break
+            if kind_was != b"mdat":
+                return
+            one = whole[:end]
+            del self._buf[:end]
+            t = _starts_at(one, *self._clocks)
+            if self._zero is None:
+                self._zero = t or 0.0
+            at = (t - self._zero) if t is not None else (self.items[-1][0] if self.items else 0.0)
+            with self.cond:
+                self.items.append((at, one))
+                self.cond.notify_all()
+
+    def end(self, ok: bool = True) -> None:
+        with self.cond:
+            self.done, self.failed = True, self.failed or not ok
+            self.cond.notify_all()
+
+    def part(self, a: float, b: float, wait: float = 25.0):
+        """The fragments that begin from a to b (b = 0: to the piece's end), as they come."""
+        lo, hi, i, gave = (a - self.NEAR) if a else float("-inf"), (b - self.NEAR) if b else float("inf"), 0, 0
+        while True:
+            with self.cond:
+                while i >= len(self.items) and not self.done:
+                    if not self.cond.wait(wait):
+                        raise TimeoutError("nothing more arrived")
+                new, i, over = self.items[i:], len(self.items), self.done
+            if not new and over:
+                if self.failed:
+                    raise RuntimeError("the piece wasn't made")
+                if not gave and self.items:  # (a piece shorter than its playlist said: the player gets the last of it
+                    yield self.items[-1][1]  #  again, which changes nothing; an empty answer is an error to it)
+                return
+            for at, one in new:
+                if at >= hi:
+                    if not gave:  # (nothing begins in here: the fragment before, again)
+                        before = [x for t, x in self.items if t < hi]
+                        yield before[-1] if before else one
+                    return
+                if at >= lo:
+                    gave += 1
+                    yield one
+
+
+_mp4_parts: dict[str, dict] = {}  # what it is made of -> {"t", "frags": _Frags, "error"}
+
+
+def _parts_of(key: str, cid: str, get, src: _Flow | None = None) -> dict:
+    """The piece's fragments, being made from now if nobody asked for them before: from its download if that is under
+    way (`src`, or _arriving), else from what `get()` gives."""
+    now = time.time()
+    with _mp4_lock:
+        for k, e in list(_mp4_parts.items()):
+            if now - e["t"] > MP4_KEEP and e["frags"].done:
+                del _mp4_parts[k]
+        e = _mp4_parts.get(key)
+        if e is not None:
+            return e
+        src = src or _arriving.get(key)
+        if src is not None and src.done and src.error is not None:
+            src = None
+        e = _mp4_parts[key] = {"t": now, "frags": _Frags(), "error": None}
+    threading.Thread(target=_parts_make, args=(key, cid, e, src, get), daemon=True, name="mp4-parts").start()
+    return e
+
+
+def _gone_on(cid: str) -> bool:
+    """Whether another channel of its list was chosen since: a piece of this one that broke off isn't asked for again then
+    (that cut off the one now starting: 3 s instead of 1)."""
+    c = channels.get(cid)
+    return bool(c) and _pressed.get(c["source"], cid) != cid
+
+
+def _parts_make(key: str, cid: str, e: dict, src: _Flow | None, get) -> None:
+    frags, ok = e["frags"], False
+    for again in (False, True):
+        if src is None:
+            src = _Flow()
+
+            def fill(flow=src) -> None:
+                try:
+                    flow.add(get())
+                    flow.end()
+                except BaseException as x:
+                    flow.end(x)
+            threading.Thread(target=fill, daemon=True, name="mp4-get").start()
+        for way in range(_part_way.get(cid, 0), len(_PART_WAYS)):
+            ok = _parts_run(cid, _PART_WAYS[way], src, frags)
+            if ok or frags.init is not None or src.error is not None:
+                if frags.init is not None:
+                    _part_way[cid] = way
+                break
+        if ok or frags.init is not None or src.error is None or again or _gone_on(cid):
+            break
+        src = None  # the download ahead broke off before anything was made of it: asked for anew
+    if not ok:
+        e["error"] = src.error if src is not None else None
+        with _mp4_lock:
+            if _mp4_parts.get(key) is e:
+                del _mp4_parts[key]  # (asked again, it is tried again)
+    with _mp4_lock:
+        if src is not None and _arriving.get(key) is src and src.done:
+            del _arriving[key]
+    frags.end(ok)
+
+
+def _parts_run(cid: str, cmd: list[str], src: _Flow, frags: _Frags) -> bool:
+    """One ffmpeg on the bytes of `src`, from their beginning. False with frags.init None: nothing came out."""
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+        def feed() -> None:
+            try:
+                for chunk in src.read():
+                    proc.stdin.write(chunk)
+                proc.stdin.close()
+            except Exception:
+                proc.kill()  # (the download broke off, or ffmpeg ended)
+        threading.Thread(target=feed, daemon=True, name="mp4-feed").start()
+        buf = bytearray()
+        while True:
+            b = proc.stdout.read1(1 << 16)
+            if not b:
+                break
+            if frags.init is not None:
+                frags.add(b)
+                continue
+            buf += b
+            whole = bytes(buf)
+            cut = next((a for kind, a, _ in _boxes_begun(whole) if kind == b"moof"), None)
+            if cut is not None:
+                if not any(kind == b"moov" for kind, _, _ in _boxes(whole, 0, cut)) or whole[:cut].count(b"trak") < 2:
+                    proc.kill()  # (a header without the picture or the sound: another way)
+                    return False
+                frags.head(whole[:cut])
+                frags.add(whole[cut:])
+        return proc.wait(timeout=15) == 0 and frags.init is not None and src.done and src.error is None
+    except Exception as x:
+        log.info("%s: a piece made in parts: %s", cid, type(x).__name__)
+        return False
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+
+def _boxes_begun(b: bytes):
+    """As _boxes, and the last one also when only its beginning is here."""
+    at = 0
+    for kind, a, e in _boxes(b):
+        yield kind, a, e
+        at = e
+    if at + 8 <= len(b):
+        yield b[at + 4:at + 8], at, len(b)
+
+
+def parts_init(cid: str, playlist: str, e: dict) -> bytes:
+    """The header of a piece being made in parts, as soon as it is known; it is the one the playlist's pieces share."""
+    f = e["frags"]
+    with f.cond:
+        f.cond.wait_for(lambda: f.init is not None or f.done, 25)
+    if f.init is None:
+        raise e["error"] if isinstance(e["error"], (httpx.HTTPError, HTTPException)) else RuntimeError("the piece wasn't made")
+    _mp4_state(cid, playlist)["sig"] = mp4_signature(f.init)
+    return f.init
+
+
+def parts_piece(cid: str, playlist: str, e: dict, a: float, b: float):
+    """(the bytes of one part, as they are made). The piece's own header comes first when it isn't the shared one."""
+    f = e["frags"]
+    with f.cond:
+        f.cond.wait_for(lambda: f.init is not None or f.done, 25)
+    if f.init is None:
+        raise e["error"] if isinstance(e["error"], (httpx.HTTPError, HTTPException)) else RuntimeError("the piece wasn't made")
+    own = b"" if a or _mp4_state(cid, playlist).get("sig") == mp4_signature(f.init) else f.init
+    gen = f.part(a, b)
+    first = next(gen)  # (nothing at all: an error to say now, not in the middle of an answer)
+
+    def body():
+        yield own + first
+        yield from gen
+    return body()
 
 
 def mp4_wanted(cid: str) -> bool:
@@ -1600,6 +1949,8 @@ def _asked(cid: str, fetch):
     """Ask a channel's list for something, noting whether it answered."""
     try:
         out = fetch()
+    except NotSending:
+        raise  # (the list is there: it is the channel that is silent)
     except (HTTPException, httpx.HTTPError) as e:
         _note(cid, False, hard=isinstance(e, httpx.TransportError))
         raise
@@ -2134,8 +2485,8 @@ def api_set_prefs(body: PrefsIn):
 
 
 @router.get("/api/iptv/channel/{cid}")
-def api_channel(cid: str, play: int = 0):
-    """play: the player is opening it now (and not just asking what it shows)."""
+def api_channel(cid: str, play: int = 0, mp4: int = 0):
+    """play: the player is opening it now (and not just asking what it shows). mp4=2: on a TV."""
     c = channel(cid)
     out = _brief(c, time.time())
     out["stream"] = f"/iptv/{cid}/index.m3u8"
@@ -2173,10 +2524,11 @@ def api_channel(cid: str, play: int = 0):
     if play and not c.get("drm") and not out.get("instead") and not out.get("busy") \
             and time.time() - _not_hls.get(cid, 0) > NOT_HLS:
         _pressed[c["source"]] = cid
+        claim(cid)  # (here, where it is known which device asks: a film it has just left stops at once, see film_yield)
         going = _ahead_begin(cid)  # (None: the pointer rested on it, and it is being asked for already)
         if going is not None:  # (a thread of its own: the read-ahead pool may be full of pieces that are slow to come)
             try:
-                threading.Thread(target=_play_ahead, args=(cid, going), daemon=True, name="play-ahead").start()
+                threading.Thread(target=_play_ahead, args=(cid, going, mp4), daemon=True, name="play-ahead").start()
             except Exception:
                 _ahead_end(cid, going)
     return out
@@ -2192,7 +2544,10 @@ def _playlist_response(text: str) -> PlainTextResponse:
 _ahead_pl: dict[str, tuple[float, str, str]] = {}   # cid -> (when, playlist text, its final address)
 _ahead_seg: dict[str, tuple[float, Future]] = {}    # provider address of a piece -> (when, its bytes)
 _ahead_lock = threading.Lock()
-_ahead_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="iptv-ahead")
+_ahead_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="iptv-ahead")  # pieces (two for each start)
+# (Questions for channels a marker rests on have threads of their own: a channel its list has to start first hangs for
+# 11 s, and four of those rested on in turn held up every piece of the channel then chosen.)
+_warm_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="iptv-warm")
 AHEAD_TEXT = 4.0     # a live playlist this fresh is served as it is
 AHEAD_ADDR = 25.0    # within this, the provider's final address is asked directly (it lasts ~30-90 s)
 AHEAD_SEG = 45.0
@@ -2222,16 +2577,7 @@ def _ahead_end(cid: str, ev: threading.Event) -> None:
     ev.set()
 
 
-def _ahead_others(cid: str, source: str) -> None:
-    """Wait for another channel of the same list that is being asked for ahead just now (the one chosen a moment
-    before this one): two questions at once are two connections."""
-    with _ahead_lock:
-        others = [e for k, e in _ahead_going.items() if k != cid and channels.get(k, {}).get("source") == source]
-    for e in others:
-        e.wait(3)
-
-
-def _play_ahead(cid: str, going: threading.Event) -> None:
+def _play_ahead(cid: str, going: threading.Event, mp4: int = 0) -> None:
     """The player said it is opening this channel: its playlist is asked for now, and its first pieces begin to
     come. A TV needs most of a second from the press until its own first request (it builds the player first),
     and a channel's playlist takes the provider 0.7 s: that second is not waited out twice."""
@@ -2241,7 +2587,8 @@ def _play_ahead(cid: str, going: threading.Event) -> None:
             hit = _ahead_pl.get(cid)
         if hit and time.time() - hit[0] < AHEAD_TEXT:
             return
-        _ahead_others(cid, c["source"])
+        # (Another channel of the list may still be being asked for: that isn't waited for. Both lists answer one
+        # question while another hangs, and playing one channel then the next costs nothing: measured 21 Dec 2026.)
         chosen = lambda: _pressed.get(c["source"]) == cid  # noqa: E731 (another channel of the list was chosen since)
         if not chosen():
             return
@@ -2255,7 +2602,7 @@ def _play_ahead(cid: str, going: threading.Event) -> None:
         with _ahead_lock:
             _ahead_pl[cid] = (now, text, final)
         if chosen():
-            _segs_ahead(text, final, c["headers"], now, still=chosen)
+            _segs_ahead(text, final, c["headers"], now, still=chosen, parts=cid if mp4 == 2 else "")
     except Exception as e:
         log.info("%s: not asked ahead (%s)", cid, type(e).__name__)  # (the player asks itself, and says what was wrong)
     finally:
@@ -2285,7 +2632,7 @@ def _fetch_flow(url: str, headers: dict, flow: _Flow) -> bytes:
     return b"".join(flow.parts)
 
 
-def warm_channel(cid: str) -> None:
+def warm_channel(cid: str, mp4: int = 0) -> None:
     c = channel(cid)
     if c.get("drm") or busy(but=cid) or time.time() - _using.get(cid, 0) < 15:
         return  # (reading ahead would cut off what is playing; and what is playing here needs none)
@@ -2308,7 +2655,7 @@ def warm_channel(cid: str) -> None:
         now = time.time()
         with _ahead_lock:
             _ahead_pl[cid] = (now, text, final)
-        _segs_ahead(text, final, c["headers"], now, cid)
+        _segs_ahead(text, final, c["headers"], now, cid, parts=cid if mp4 == 2 else "")
     finally:
         _ahead_end(cid, going)
 
@@ -2325,10 +2672,15 @@ def _starting(key: str) -> bool:
     return now - last > 30
 
 
-def _segs_ahead(text: str, final: str, headers: dict, now: float, resting: str = "", still=None) -> None:
+def _not_again() -> bytes:
+    raise RuntimeError("it broke off")  # (read ahead: the list isn't asked a second time, the player does that)
+
+
+def _segs_ahead(text: str, final: str, headers: dict, now: float, resting: str = "", still=None, parts: str = "") -> None:
     """Begin fetching the pieces hls.js starts a live playlist with (one after the other). `resting`: the channel,
     when nobody plays it yet (a pointer rests on it): a piece isn't begun once something else is being watched.
-    still: whether it is still the channel chosen (asked before each piece: another may have been pressed)."""
+    still: whether it is still the channel chosen (asked before each piece: another may have been pressed).
+    parts: the channel, when a TV will ask: the first piece is made MP4 as it arrives, not first when it is asked for."""
     if "#EXT-X-STREAM-INF" in text:
         return  # which variant the player takes isn't known yet
     with _ahead_lock:
@@ -2343,23 +2695,22 @@ def _segs_ahead(text: str, final: str, headers: dict, now: float, resting: str =
             dur = float(l[8:].split(",")[0] or 0)
         elif l and not l.startswith("#"):
             segs.append((dur, urljoin(final, l.strip())))
-    total = sum(d for d, _ in segs)
-    at, k = max(0.0, total - 5 * target), 0
-    while k < len(segs) - 1 and at >= segs[k][0]:
-        at -= segs[k][0]
-        k += 1
+    k = start_piece([d for d, _ in segs], target)
     prev: Future | None = None
     for _, u in segs[max(0, k):k + 2]:  # one after the other: the first one is needed first
         with _ahead_lock:
-            if u in _ahead_seg or u in _shared:  # (asked ahead already, or a player has it)
+            had = _ahead_seg.get(u)
+            if had and had[1].done() and (had[1].cancelled() or had[1].exception()):
+                had = None  # (it gave way to something, or broke off, when a marker rested there: it is needed now)
+            if had or u in _shared:  # (asked ahead already, or a player has it)
                 continue
 
             flow = _arriving[u] = _Flow()
 
             def get(u=u, before=prev, flow=flow):
                 try:
-                    if before is not None:
-                        before.exception()  # (waits for it; its failure is its own)
+                    if before is not None and before.exception() is not None:  # (waits for it)
+                        raise RuntimeError("the piece before it broke off")  # (that one is asked for anew now: this would cut it off)
                     if resting and busy(but=resting):
                         raise RuntimeError("something else is playing")  # (the player, if it comes, asks for it itself)
                     if still is not None and not still():
@@ -2370,6 +2721,9 @@ def _segs_ahead(text: str, final: str, headers: dict, now: float, resting: str =
                 return _fetch_flow(u, headers, flow)
             prev = _ahead_pool.submit(get)
             _ahead_seg[u] = (now, prev)
+        if parts and mp4_wanted(parts):
+            _parts_of(u, parts, _not_again, flow)
+            parts = ""  # (the first only)
     t = threading.Timer(AHEAD_SEG + 5, _ahead_swept)  # (what nobody asks for is let go, also when nothing more is played)
     t.daemon = True
     t.start()
@@ -2398,6 +2752,58 @@ def _ahead_swept() -> None:
                 del _mp4_made[k]
 
 
+# ---------------------------------------------------------------- a stretch sent twice (iptv_repeats.py)
+_repeats: dict[tuple[str, str], iptv_repeats.Watch] = {}  # (channel, playlist) -> what was heard of it
+_repeats_lock = threading.Lock()
+
+
+def _at_hand(url: str) -> bytes | None:
+    """A piece some player has had in the last minute and a half, from memory. The list is never asked."""
+    with _ahead_lock:
+        e, hit = _shared.get(url), _ahead_seg.get(url)
+    if e is not None:
+        return e["data"] if e["done"].is_set() else None
+    if hit is not None and hit[1].done() and not hit[1].cancelled() and hit[1].exception() is None:
+        return hit[1].result()
+    return None
+
+
+@router.get("/api/iptv/repeats/{cid}")
+def api_repeats(cid: str, tried: str = ""):
+    """Asked by the player now and then: how many times the channel jumped back lately, and when that is too often,
+    the copy to change to (`to`): one not in `tried`, whose list answers and is free, from another list if there is one."""
+    c = channel(cid)
+    playlist, pieces = _pieces_of.get(cid, ("", []))
+    now = time.time()
+    with _repeats_lock:
+        for k, w in list(_repeats.items()):
+            if now - w.used > 600:
+                del _repeats[k]
+            elif now - w.used > 60:
+                w.last = []  # (14 MB of pieces nobody watches any more)
+        w = _repeats.setdefault((cid, playlist), iptv_repeats.Watch())
+        w.used = now
+    if w.lock.acquire(blocking=False):  # (another screen's question is being answered: that does for both)
+        try:
+            if pieces and w.done > pieces[-1][0]:
+                w.done, w.last = -1, []  # (the numbering began anew)
+            for number, url in pieces:
+                data = _at_hand(url) if number > w.done else None
+                if data:
+                    back = w.piece(number, data)
+                    if back:
+                        log.info("%s: %.1f s of it came twice (%d times in %d min)", cid, back, w.lately(), iptv_repeats.WINDOW // 60)
+        finally:
+            w.lock.release()
+    out: dict = {"times": w.lately(), "to": None}
+    if out["times"] >= iptv_repeats.ENOUGH:
+        left = [x for x in api_channel(cid)["copies"] if x["id"] != cid and x["id"] not in tried.split(",")
+                and not x["drm"] and not x.get("down") and x["id"] in channels]
+        left.sort(key=lambda x: channels[x["id"]]["source"] == c["source"])  # (the same list's copies are likely made from the same stream)
+        out["to"] = {"id": left[0]["id"], "label": left[0]["label"]} if left else None
+    return out
+
+
 @router.get("/api/iptv/taken/{what}")
 def api_taken(what: str):
     """Whether another screen has the turn of the list this channel or film comes from (see _held): a player
@@ -2409,30 +2815,36 @@ def api_taken(what: str):
 @router.post("/api/iptv/take/{cid}")
 def api_take(cid: str):
     """"Spela här": this device plays the channel, and what another screen plays from its list ends there."""
-    channel(cid)
+    c = channel(cid)
+    _pressed[c["source"]] = cid
     take(cid)
     return {"ok": True}
 
 
 @router.post("/api/iptv/warm-channel/{cid}")
-def api_warm_channel(cid: str):
-    """The pointer rests on a channel: fetch its start now."""
+def api_warm_channel(cid: str, mp4: int = 0):
+    """The pointer rests on a channel: fetch its start now (mp4=2: and make it ready for a TV)."""
     channel(cid)
 
     def go():
         try:
-            warm_channel(cid)
+            warm_channel(cid, mp4)
         except Exception as e:
             log.info("%s: couldn't read ahead: %s", cid, str(e)[:120])
-    _ahead_pool.submit(go)
-    return {"ok": True}
+    _warm_pool.submit(go)
+    try:
+        c = api_channel(cid)
+    except HTTPException:
+        return {"ok": True}
+    # go: nothing stands in the way of playing it, so the player begins at once when it is pressed (it asks all the same)
+    return {"ok": True, "go": not (c.get("drm") or c.get("busy") or c.get("instead")) and time.time() - _not_hls.get(cid, 0) > NOT_HLS}
 
 
 def _playlist_now(cid: str, c: dict) -> tuple[str | None, str]:
     with _ahead_lock:
         going = _ahead_going.get(cid)
     if going is not None:
-        going.wait(12)  # (asked for a moment ago, for this very start: not asked for twice, however slow the answer)
+        going.wait(25)  # (asked for a moment ago, for this very start: not asked for twice, however slow the answer)
     if time.time() - _not_hls.get(cid, 0) < NOT_HLS:
         return None, c["url"]  # (found to be the stream itself: it is repackaged, and not asked about again)
     with _ahead_lock:
@@ -2448,7 +2860,12 @@ def _playlist_now(cid: str, c: dict) -> tuple[str | None, str]:
                     return text, final
             except Exception:
                 pass  # expired: ask from the start
-    return _fetch_playlist(c["url"], c["headers"])
+    mine = _ahead_begin(cid)  # (the player may ask before it has said that it is opening the channel: _play_ahead then leaves it to this)
+    try:
+        return _fetch_playlist(c["url"], c["headers"])
+    finally:
+        if mine is not None:
+            _ahead_end(cid, mine)
 
 
 # How a channel's start went, in the log: one line for each start, once its first piece has been given. A TV took
@@ -2483,11 +2900,11 @@ def iptv_index(cid: str, request: Request = None, mp4: int = 0):
     if not reader:
         _stage(cid, "index", began)
     if text is None:  # not HLS: repackage it
-        return Response(status_code=307, headers={"Location": f"/iptv/{cid}/r/index.m3u8" + ("?mp4=1" if mp4 else "")})
+        return Response(status_code=307, headers={"Location": f"/iptv/{cid}/r/index.m3u8" + (f"?mp4={mp4}" if mp4 else "")})
     _seen_pl[cid] = (time.time(), text, final)
     if _starting(cid):
-        _segs_ahead(text, final, c["headers"], time.time())  # its first pieces start coming while hls.js reads this
-    return _playlist_response(rewrite(cid, text, final, c["headers"], mp4=bool(mp4)))
+        _segs_ahead(text, final, c["headers"], time.time(), parts=cid if mp4 == 2 else "")  # its first pieces start coming while hls.js reads this
+    return _playlist_response(rewrite(cid, text, final, c["headers"], mp4=mp4))
 
 
 @router.get("/iptv/{cid}/a.m3u8")
@@ -2534,7 +2951,7 @@ def iptv_media(cid: str, token: str, request: Request, mp4: int = 0):
         text, final = _asked(cid, lambda: _fetch_playlist(c["url"], c["headers"]))
         if text is None:
             raise
-        rewrite(cid, text, final, c["headers"], mp4=bool(mp4))
+        rewrite(cid, text, final, c["headers"], mp4=mp4)
         url, headers = _target(token)
     text, final = _asked(cid, lambda: _fetch_playlist(url, headers))
     if text is None:
@@ -2542,12 +2959,12 @@ def iptv_media(cid: str, token: str, request: Request, mp4: int = 0):
     if "x-reader" not in request.headers:
         _stage(cid, "list", began)
     if _starting(token):
-        _segs_ahead(text, final, headers, time.time())
-    return _playlist_response(rewrite(cid, text, final, headers, playlist=token, mp4=bool(mp4)))
+        _segs_ahead(text, final, headers, time.time(), parts=cid if mp4 == 2 else "")
+    return _playlist_response(rewrite(cid, text, final, headers, playlist=token, mp4=mp4))
 
 
 @router.get("/iptv/{cid}/f/{name}")
-def iptv_mp4(cid: str, name: str, p: str = "index"):
+def iptv_mp4(cid: str, name: str, p: str = "index", a: float | None = None, b: float = 0):
     """A piece of a channel as MP4 (see "MP4 pieces"), or the header its playlist's pieces share."""
     channel(cid)
     using(cid)
@@ -2556,10 +2973,19 @@ def iptv_mp4(cid: str, name: str, p: str = "index"):
         raise HTTPException(404)
     try:
         if name.startswith("init-"):
-            body = mp4_init(cid, name[5:].split(".")[0])
+            pl = name[5:].split(".")[0]
+            st = _mp4_state(cid, pl)
+            if "cut" in st and st.get("seed"):  # (in parts)
+                body = parts_init(cid, pl, _parts_of(st["seed"][0], cid, st["seed"][1]))
+            else:
+                body = mp4_init(cid, pl)
             _stage(cid, "header", began)
         else:
             url, headers = _target(name.split(".")[0])
+            if a is not None:
+                body = parts_piece(cid, p, _parts_of(url, cid, lambda: _piece_bytes(url, headers)), a, b)
+                _stage(cid, "piece, its first part,", began)
+                return StreamingResponse(body, media_type="video/mp4", headers={"Cache-Control": "no-store"})
             coming = mp4_piece_coming(cid, p, url, lambda: _piece_bytes(url, headers))
             if coming is not None:
                 _stage(cid, "piece, sent as it comes,", began)
@@ -2594,8 +3020,33 @@ def iptv_segment(cid: str, name: str, request: Request):
         ahead = bool(hit) and not ranged and time.time() - hit[0] < AHEAD_SEG
         if ahead and url not in _shared:  # (said at once: whoever else wants it waits for this, and doesn't fetch it too)
             took = _shared[url] = {"t": time.time(), "done": threading.Event(), "data": None}
+    flow = _arriving.get(url) if ahead else None
+    if flow is not None and not (flow.done and flow.error is not None):
+        # Still arriving: sent on as it comes (a computer's player shows the picture from the first of it). Waited
+        # for whole, a channel's 8 MB kept the picture back 1-2 s.
+        sent = flow.read()
+        try:
+            begin = next(sent, b"")
+        except Exception:
+            begin = b""  # (it broke off before anything came: asked for as usual, below)
+        if begin:
+            def here(f: Future) -> None:  # (for the English transcriber, which waits for the whole of it)
+                if f.cancelled() or f.exception() is not None:
+                    with _ahead_lock:
+                        if _shared.get(url) is took:
+                            del _shared[url]
+                else:
+                    took["data"] = f.result()
+                took["done"].set()
+            if took is not None:
+                hit[1].add_done_callback(here)
+
+            def coming():
+                yield begin
+                yield from sent
+            return StreamingResponse(coming(), media_type=ctype, headers={"Cache-Control": "no-store"})
     if ahead:
-        try:  # fetched ahead (or still arriving): serve it from memory
+        try:  # fetched ahead: serve it from memory
             data = hit[1].result(timeout=20)
             if took is not None:
                 took["data"] = data

@@ -135,7 +135,7 @@ class TV:
         time.sleep(0.3)
         port = int(port_file.read_text().split()[0])
         page = next(t for t in httpx.get(f"http://127.0.0.1:{port}/json", timeout=10).json() if t["type"] == "page")
-        self.link = connect(page["webSocketDebuggerUrl"], max_size=None)
+        self.link = connect(page["webSocketDebuggerUrl"], max_size=None, ping_interval=None)  # (a wait with events unread isn't a lost browser)
         self.ws, self.n, self.errors = self.link.__enter__(), 0, []
         self.call("Runtime.enable")
         self.call("Page.enable")

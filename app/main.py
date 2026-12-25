@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 from . import net
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -40,7 +41,7 @@ from . import match
 from . import catalog
 from . import evaluate
 from . import translators
-from . import lgtv, lock
+from . import brand, lgtv, lock
 from .translators import TranslateError
 from . import iptv, iptv_sport, iptv_vod, sport_live, sport_pics
 
@@ -153,7 +154,14 @@ def save_jobs() -> None:
         data = [j.to_disk() for j in sorted((j for j in jobs.values() if not j.prepared), key=lambda j: -j.created)[:30]]
         tmp = JOBS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        os.replace(tmp, JOBS_FILE)
+        for wait in (0.05, 0.2, 0.5, 0):
+            try:
+                os.replace(tmp, JOBS_FILE)
+                break
+            except PermissionError:  # (Windows: something is reading the file just now, a virus scanner say)
+                if not wait:
+                    raise
+                time.sleep(wait)
 
 
 def add_job(job: "Job") -> None:
@@ -1326,6 +1334,7 @@ def _start_rest(step, took: list, t0: float) -> None:
 
 @asynccontextmanager
 async def lifespan(_app):
+    brand.name()  # (settled before anything else is written: a new server is told from a used one by its files)
     on_startup()
     yield
     iptv.stop_all()
@@ -1342,6 +1351,7 @@ app.include_router(youtube.router)
 app.include_router(iptv_sport.router)
 app.include_router(sport_live.router)
 app.include_router(sport_pics.router)
+app.include_router(brand.router)  # the page itself, with this server's name and logo
 app.include_router(lgtv.router)  # /lg/: the web app for old LG TVs
 app.include_router(lock.router)
 app.include_router(progress.router)  # "Fortsätt titta", from one device to the next
@@ -1369,17 +1379,33 @@ app.add_middleware(_WaitForStart)
 last_watch = 0.0  # last time a player asked for subtitles
 
 
-@app.middleware("http")
-async def note_watching(request: Request, call_next):
-    global last_watch
-    if request.url.path.startswith(("/api/jobs/", "/api/live/", "/api/queue", "/iptv/")):
-        last_watch = time.time()
-    response = await call_next(request)
-    if not request.url.path.startswith(("/api/", "/svtproxy/", "/iptv/")):
-        # The app's own files: always ask whether they changed (a quick 304 if not), so an update
-        # reaches the TV at once instead of whenever its browser cache decides.
-        response.headers.setdefault("Cache-Control", "no-cache")
-    return response
+class _NoteWatching:
+    """Notes when a player asked for something, and has the app's own files asked for anew. Not an
+    @app.middleware("http"): that one ends a reply that broke off midway as if it were whole, so half a piece
+    of a film was played as a whole one (a hole in it) instead of being asked for again."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        global last_watch
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        p = scope["path"]
+        if p.startswith(("/api/jobs/", "/api/live/", "/api/queue", "/iptv/")):
+            last_watch = time.time()
+        if p.startswith(("/api/", "/svtproxy/", "/iptv/")):
+            return await self.app(scope, receive, send)
+
+        async def own(message):
+            # The app's own files: always ask whether they changed (a quick 304 if not), so an update
+            # reaches the TV at once instead of whenever its browser cache decides.
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).setdefault("Cache-Control", "no-cache")
+            await send(message)
+        await self.app(scope, receive, own)
+
+
+app.add_middleware(_NoteWatching)
 
 
 def keep_awake_loop() -> None:
@@ -1941,7 +1967,7 @@ def browse_recommended(paths: str = ""):
                 best.append(recs[rank])
     best = best[:24]
     out = []
-    if len(best) >= 6:
+    if len(best) >= 6 and sum(1 for recs in lists if recs) > 1:  # (mixed from one programme only, it would be that one's own row again)
         out.append({"id": "for-dig", "title": "Rekommenderat för dig", "style": "wide", "items": best})
     return out + rows
 

@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -26,7 +27,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -34,7 +35,7 @@ from . import net
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from . import catalog, config, iptv, kept, lock, quick, trailers
+from . import catalog, config, film_holes, iptv, kept, lock, quick, trailers
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("iptv.vod")
@@ -1085,7 +1086,7 @@ def _copies(kind: str, v: dict) -> list[str]:
 
 def copy_of(kind: str, tid) -> dict | None:
     """A film in the lists that is the TMDB title `kind:tid` ("movie:245"), from a list that is answering, the
-    newest copy: what plays when SVT Play has the film on its pages but no stream for it (not out yet, or gone)."""
+    nearest copy (Swedish, Nordic, as it was made: the newest was a French one): what plays when SVT Play has the film on its pages but no stream for it (not out yet, or gone)."""
     if kind != "movie":
         return None
     try:
@@ -1096,7 +1097,7 @@ def copy_of(kind: str, tid) -> dict | None:
     keys = [k for k in (_same.get("tm") or {}).get(("m", tid), []) if k in movies and not iptv.down(movies[k]["src"])]
     if not keys:
         return None
-    k = max(keys, key=lambda k: movies[k]["a"])
+    k = best_copy(max(keys, key=lambda k: movies[k]["a"]))
     m = movies[k]
     return {"id": k, "title": shown(m["n"]), "year": m["y"], "poster": _poster(k, m)[0]}
 
@@ -1217,13 +1218,45 @@ def best_copy(vid: str) -> str:
     return next((x["id"] for x in versions(vid, every=True) if not x["down"] and not x["refused"]), vid)
 
 
+_WONT = re.compile(r"\b(?:400|403|404|410)\b|Bad Request|Forbidden|Not Found")  # the list's server won't give the file
+_strikes: dict[str, list[tuple[float, int]]] = {}  # film -> when its file was refused, and what each counts
+
+
+def _strike(vid: str, err: str) -> None:
+    # ("not there" counts double: 403 is also what a list says that is busy for a moment)
+    n = 2 if re.search(r"\b(?:400|404|410)\b|Bad Request|Not Found", err) else 1
+    _strikes[vid] = [x for x in _strikes.get(vid, []) if time.time() - x[0] < 60] + [(time.time(), n)]
+
+
+def _struck_out(vid: str) -> bool:
+    """Said three times in a minute not to be there, or refused six times: it isn't asked for again until the minute is over (the player went on
+    asking, twelve times in half a minute, with nothing said on the screen)."""
+    return sum(n for t, n in _strikes.get(vid, []) if time.time() - t < 60) >= 6
+
+
 _refused: dict[str, float] = {}  # film -> when its list last wouldn't give it (403 and the like)
 REFUSED_FOR = 15 * 60
 
 
+_stubs: dict[str, float] = {}  # film -> when its file was seen to be only a scrap of the film
+
+
+def _is_stub(vid: str) -> bool:
+    """Whether the list's file can't hold the film: an hour and a half in some 50 MB is a file cut off or spoilt on its
+    server, which comes in drips and never gives a picture."""
+    if _stubs.get(vid, 0) > time.time() - 86400:
+        return True
+    size, secs = _raw_size.get(vid), (_probe_cache.get(vid) or {}).get("duration") or 0
+    if not size or secs < 600 or size * 8 / secs > 150_000:
+        return False
+    _stubs[vid] = _refused[vid] = time.time()
+    log.warning("%s: its file is %.0f MB for %.0f minutes: broken at the list", vid, size / 1e6, secs / 60)
+    return True
+
+
 def _other_version(vid: str) -> str | None:
     """Another copy of a film its list just wouldn't give: one whose list answers, and not refused itself."""
-    if _refused.get(vid, 0) < time.time() - REFUSED_FOR:
+    if _refused.get(vid, 0) < time.time() - REFUSED_FOR and not _is_stub(vid):
         return None
     return next((x["id"] for x in versions(vid, every=True) if x["id"] != vid and not x["down"] and not x["refused"]), None)
 
@@ -1465,15 +1498,69 @@ def _episode(vid: str) -> tuple[dict, dict]:
     """(the series' details, the episode) for an episode id."""
     m = VID_RE.match(vid)
     serid = f"ser-{m.group(1)}-{m.group(4)}"
-    d = series_info(serid)
-    for s in d["seasons"]:
-        for e in s["episodes"]:
-            if e["video"] == vid:
-                return d, e
-    for e in d["also"]:  # a copy that isn't shown (begun before, or a saved link)
-        if e["video"] == vid:
-            return d, e
-    raise HTTPException(404, "No such episode.")
+
+    def find(d: dict) -> tuple[dict, dict] | None:
+        # (the last: a copy that isn't shown, begun before, or a saved link)
+        e = next((e for e in [e for s in d["seasons"] for e in s["episodes"]] + d["also"] if e["video"] == vid), None)
+        return (d, e) if e else None
+    # What was read before does, however old, for an episode that is in it: it is played while the list and TMDB are
+    # asked again (1-3 s, which "Fortsätt titta" waited for every time an hour had gone).
+    hit = _info.get(serid)
+    if not hit:
+        had = kept.get(_ser_key(serid))
+        hit = had if had and (had[1] or {}).get("id") == serid else None
+    got = find(hit[1]) if hit and serid in series else None
+    if got:
+        if time.time() - hit[0] > 3600 and time.time() - _again.get(serid, 0) > 600:
+            _again[serid] = time.time()
+            _pool.submit(_quietly, series_info, serid)
+        return got
+    got = find(series_info(serid))
+    if not got:
+        raise HTTPException(404, "No such episode.")
+    return got
+
+
+_again: dict[str, float] = {}  # series -> when it was last read again behind what is playing
+
+
+def _quietly(fn, *args) -> None:
+    try:
+        fn(*args)
+    except Exception as e:
+        log.info("read again behind: %s", type(e).__name__)
+
+
+def _film_soon(vid: str, length: bool = True) -> dict:
+    """A film's page for its player, which waits for no list and no TMDB (0.3-2 s the first time): what is known, with
+    how long it is from its list, or from its own file, which the encoder is opening just now (whichever is first)."""
+    m = movies.get(vid)
+    if not m:
+        raise HTTPException(404, "No such film.")
+    hit = _info.get(vid)
+    if hit:  # (however old: a film's facts don't change)
+        return hit[1]
+    asked = _soon.get(vid)
+    if not asked or asked.done():
+        asked = _soon[vid] = _leaf_films.submit(film_info, vid)
+        asked.add_done_callback(lambda f: _soon.pop(vid, None) if _soon.get(vid) is f else None)
+    had = kept.get("vod:" + vid)
+    known = _num(((had or [0, {}])[1] or {}).get("duration_secs")) or None
+    until = time.time() + (0.05 if known or _probe_cache.get(vid) or not length else 60)
+    while time.time() < until:
+        if asked.done():
+            if not asked.exception():
+                return asked.result()
+            break
+        if not known and (_probe_cache.get(vid) or {}).get("duration"):  # (its encoder has opened it)
+            break
+        time.sleep(0.01)
+    return {"title": shown(m["n"]), "year": m["y"], "backdrop": "", "poster": img(m["i"], "w500"), "plot": "", "tmdb": m["t"],
+            "duration": known, "exact": known}
+
+
+_soon: dict[str, Future] = {}
+_leaf_films = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vod-film")
 
 
 def upstream(vid: str) -> tuple[str, dict]:
@@ -1501,7 +1588,19 @@ IDX_DIR = Path(tempfile.gettempdir()) / "svt-filmindex"  # (not svt-vod-*: start
 IDX_MAX = 2_000_000_000      # bytes kept in all; the least lately used go first
 HEAD_MAX = 16 << 20          # (an MP4 with its index first has it here)
 TAIL_MAX = 32 << 20
+HEAD_MIN = 384 << 10         # read of a film's start whatever becomes of the read
+# An MP4's index at its end, 3-7 MB, read in pieces of this many bytes, one after the other over one connection (0: with one
+# request). One list sends the first half a megabyte of each answer at once and the rest at 0.3-1 MB/s: 3 MB took 4.3 and 6.8 s
+# with one request and 2.0 and 1.7 s in pieces of 512 kB (22 Dec 2026). The other list limits them all together, 5.4 s against
+# 6.6 s: as soon as a piece is slow the rest is asked for with one request. It asks that list six to twelve times for one, the
+# first time such a film is opened.
+IDX_PIECE = int(os.environ.get("SVT_IDX_PIECE", "0"))
+IDX_SLOW = 0.7  # s for a piece
 _idx_lock = threading.Lock()
+_led_to: dict[str, tuple[float, str]] = {}  # film -> (when, the address its own one led on to: kept in memory only)
+_raw_size: dict[str, int] = {}  # film -> its length in bytes, as its list said when it was last opened
+_head_busy: dict[str, threading.Event] = {}  # film -> set once its first bytes are here
+_raw_at: dict[str, float] = {}  # film -> when that was
 _raw_gen: dict[str, int] = {}  # film -> number of its latest read (an older one never opens the list again)
 
 
@@ -1548,9 +1647,57 @@ def _idx_keep(vid: str, size: int, start: int, data: bytes, head: bool) -> None:
                 g.unlink(missing_ok=True)
 
 
+# What a read leaves behind is stored by a thread of its own. A read that ffmpeg has left is sometimes closed by Python's
+# own clearing up, at any moment in any thread: once in one that held _idx_lock itself, which then waited for itself, and
+# no film could be opened until the server was started again. (Putting something in a SimpleQueue is safe even there.)
+_to_keep: queue.SimpleQueue = queue.SimpleQueue()
+
+
+def _keeper() -> None:
+    while True:
+        what = _to_keep.get()
+        try:
+            _idx_keep(*what)
+        except Exception as e:
+            log.info("%s: couldn't keep its index: %s", what[0], e)
+
+
+threading.Thread(target=_keeper, daemon=True, name="vod-keep").start()
+
+
 def _ranges(h: str | None) -> tuple[int, int | None]:
     m = re.match(r"bytes=(\d+)-(\d*)", h or "")
     return (int(m.group(1)), int(m.group(2)) if m and m.group(2) else None) if m else (0, None)
+
+
+def _index_last(vid: str) -> int:
+    """Where an MP4's index begins, when that is behind the pictures (from the film's first bytes, kept); 0 otherwise."""
+    try:
+        head = _idx_part(vid, 0).read_bytes()
+    except OSError:
+        return 0
+    at = 0
+    while at + 16 <= len(head):
+        n, kind = int.from_bytes(head[at:at + 4], "big"), head[at + 4:at + 8]
+        if n == 1:
+            n = int.from_bytes(head[at + 8:at + 16], "big")
+        if n < 8 or kind == b"moov" or (at == 0 and kind != b"ftyp"):
+            return 0
+        at += n
+    return at if at > len(head) else 0
+
+
+class _CutShort(Exception):
+    """The list broke a read off. The answer to ffmpeg is broken off too: ended in good order, it would take that for
+    the end of the film (1 in 6 MP4 films opened in the middle gave nothing at all), and now it asks again (-reconnect)."""
+
+
+def _say(rec: logging.LogRecord) -> bool:
+    e = rec.exc_info[1] if rec.exc_info else None
+    return not (isinstance(e, (_CutShort, iptv.Left)) or "shorter than Content-Length" in str(e))
+
+
+logging.getLogger("uvicorn.error").addFilter(_say)  # (at every jump in a film, and each time one is left: forty lines that say nothing)
 
 
 def vod_raw(vid: str, request: Request):
@@ -1563,15 +1710,30 @@ def vod_raw(vid: str, request: Request):
     with _idx_lock:
         gen = _raw_gen[vid] = _raw_gen.get(vid, 0) + 1
     meta = _idx_meta(vid)
-    size = meta.get("size")
+    size = meta.get("size") or _raw_size.get(vid)
     part = next((p for p in meta.get("parts", []) if p[0] <= start < p[1]), None) if size else None
 
-    def upstream_from(at: int):
+    def upstream_from(at: int, upto: int | None = end):
         if _raw_gen.get(vid) != gen:
             return None  # a newer read of this film has begun: this one is over
         c = net.client(headers={"User-Agent": iptv.UA}, follow_redirects=True, timeout=30)
+        want = {"Range": f"bytes={at}-" + (str(upto) if upto is not None else "")}
+        led = _led_to.get(vid)
+        if led and time.time() - led[0] < 30:  # (a start reads a film two or three times: 0.15-0.45 s less for each after the first)
+            try:
+                r = c.send(c.build_request("GET", led[1], headers=want), stream=True)
+                if r.status_code < 300 and not r.headers.get("content-type", "").startswith("text/"):
+                    return c, r
+                r.close()
+            except httpx.HTTPError:
+                pass  # (asked from the start, below)
+            _led_to.pop(vid, None)
         try:
-            r = c.send(c.build_request("GET", url, headers={"Range": f"bytes={at}-" + (str(end) if end is not None else "")}), stream=True)
+            r = c.send(c.build_request("GET", url, headers=want), stream=True)
+            if r.history and r.status_code < 300:
+                _led_to[vid] = (time.time(), str(r.url))
+                for k in [k for k, x in list(_led_to.items()) if time.time() - x[0] > 60]:
+                    _led_to.pop(k, None)
         except httpx.HTTPError as e:
             c.close()
             iptv.note_list(src["id"], vid, False, hard=isinstance(e, httpx.TransportError))
@@ -1581,6 +1743,120 @@ def vod_raw(vid: str, request: Request):
         elif r.status_code >= 500:
             iptv.note_list(src["id"], vid, False)
         return c, r
+
+    def passed(c, r, size, head: bool, tail: bool):
+        """The bytes as they come, and the start or the end of the film kept."""
+        if not (head and size):
+            yield from passing(c, r, size, r.iter_bytes(1 << 16), [], tail)
+            return
+        # An MP4's index is mostly at its end: ffmpeg opens the film, leaves for the index, and comes back for the
+        # first pictures, which cost a question more (0.3-0.6 s). So the first HEAD_MIN bytes are read to their end
+        # whether it stays or not (0.1 s), and it finds them here.
+        first, it, over, left, whole = iptv._Flow(), r.iter_bytes(1 << 16), threading.Event(), threading.Event(), []
+
+        def begin() -> None:
+            n = 0
+            try:
+                for b in it:
+                    whole.append(b)
+                    first.add(b)
+                    n += len(b)
+                    if n >= HEAD_MIN:
+                        break
+                got = list(whole)
+                first.end(None)
+                # (ffmpeg's next read waits for it: _head_busy. Kept also while this read is still open: ffmpeg asks for the
+                # index before it lets go of it, and then came back for these bytes to the list)
+                keep_part(size, got, True, now=True)
+            except Exception as e:
+                first.end(e)
+            finally:
+                over.set()
+                if left.is_set():
+                    r.close()
+                    c.close()
+        _head_busy[vid] = over
+        threading.Thread(target=begin, daemon=True, name="vod-head").start()
+        try:
+            yield from first.read()
+        except GeneratorExit:
+            left.set()
+            if over.is_set():  # (it had ended just before)
+                keep_part(size, whole, True)
+                r.close()
+                c.close()
+            raise
+        except Exception:
+            r.close()
+            c.close()
+            raise _CutShort() from None
+        yield from passing(c, r, size, it, whole, False, True)
+
+    def in_pieces(size: int, last: int):
+        """The index at a film's end, in pieces for as long as they come fast (see IDX_PIECE)."""
+        c, url, at, got, each = None, "", start, [], IDX_PIECE
+        try:
+            while at <= last:
+                if _raw_gen.get(vid) != gen:
+                    raise _CutShort()  # (a newer read has begun)
+                upto, t, n = min(at + each - 1, last) if each else last, time.time(), 0
+                if c is None:
+                    c, r = upstream_from(at, upto) or (None, None)
+                    if r is None:
+                        raise _CutShort()
+                    url = str(r.url)
+                else:
+                    r = c.send(c.build_request("GET", url, headers={"Range": f"bytes={at}-{upto}"}), stream=True)
+                try:
+                    if r.status_code != 206:
+                        raise _CutShort()
+                    for b in r.iter_bytes(1 << 16):
+                        n += len(b)
+                        got.append(b)
+                        yield b
+                finally:
+                    r.close()
+                if n != upto - at + 1:
+                    raise _CutShort()
+                at = upto + 1
+                if time.time() - t > IDX_SLOW:
+                    each = 0
+            keep_part(size, got, False)
+        except httpx.HTTPError:
+            raise _CutShort() from None
+        finally:
+            if c is not None:
+                c.close()
+
+    def keep_part(size, got: list, head: bool, now: bool = False) -> None:
+        data = b"".join(got)
+        if data and (head or start + len(data) >= size):  # a tail is kept only when it reaches the end
+            what = (vid, size, start, data[:HEAD_MAX] if head else data, head)
+            if not now:
+                _to_keep.put(what)
+                return
+            try:
+                _idx_keep(*what)
+            except OSError as e:
+                log.info("%s: couldn't keep its index: %s", vid, e)
+
+    def passing(c, r, size, it, got: list, tail: bool, head: bool = False):
+        keep, n = bool(size) and (head or tail), sum(map(len, got))
+        try:
+            for b in it:
+                if keep and n < (HEAD_MAX if head else TAIL_MAX):
+                    got.append(b)
+                n += len(b)
+                yield b
+            if size and start + n < (size if end is None else min(end + 1, size)):
+                raise _CutShort()  # (closed without a word)
+        except httpx.HTTPError:  # (another connection began)
+            raise _CutShort() from None
+        finally:
+            r.close()
+            c.close()
+            if keep:
+                keep_part(size, got, head)
 
     if part:  # kept: from here, then the list only if more is read
         last = size - 1 if end is None else min(end, size - 1)
@@ -1602,21 +1878,60 @@ def vod_raw(vid: str, request: Request):
                     left -= len(b)
                     yield b
             if part[1] <= last:
+                time.sleep(0.05)  # (ffmpeg may only have wanted this much: a read it has left must not cut off its next)
                 got = upstream_from(part[1])
-                if got:
-                    c, r = got
-                    try:
-                        yield from r.iter_bytes(1 << 16)
-                    except httpx.HTTPError:
-                        pass  # cut off by the list: ffmpeg asks again (-reconnect)
-                    finally:
-                        r.close()
-                        c.close()
+                if got and got[1].status_code != 206:  # (refused, or not from where it was asked for)
+                    got[1].close()
+                    got[0].close()
+                    got = None
+                if not got:
+                    raise _CutShort()
+                c, r = got
+                at = part[1]
+                try:
+                    for b in r.iter_bytes(1 << 16):
+                        at += len(b)
+                        yield b
+                    if at <= last:
+                        raise _CutShort()
+                except httpx.HTTPError:
+                    raise _CutShort() from None
+                finally:
+                    r.close()
+                    c.close()
         if os_ok:
-            whole = part[1] > last  # all of it is kept (else the rest may stop short: a newer read ends it)
+            # (with its length: ffmpeg asks again for what is missing only when it knows that something is)
             return StreamingResponse(body(), status_code=206 if ranged else 200, media_type="application/octet-stream",
-                                     headers={"Accept-Ranges": "bytes", **({"Content-Length": str(last + 1 - start)} if whole else {}),
+                                     headers={"Accept-Ranges": "bytes", "Content-Length": str(last + 1 - start),
                                               **({"Content-Range": f"bytes {start}-{last}/{size}"} if ranged else {})})
+    if size and ranged and 0 < start < size and time.time() - _raw_at.get(vid, 0) < 20:
+        # ffmpeg jumps about in a file it has just opened (to the index, back, to where it starts), and leaves some of
+        # those reads at once. Each cost a question to the list (0.2-0.4 s) before it could jump on: now it is
+        # answered here, and the list is asked only for a read that is still wanted a moment later.
+        last = size - 1 if end is None else min(end, size - 1)
+
+        def later():
+            time.sleep(0.05)
+            if vid in _head_busy:
+                _head_busy[vid].wait(0.5)
+            if IDX_PIECE and end is None and size - start <= TAIL_MAX and start == _index_last(vid):
+                yield from in_pieces(size, last)
+                return
+            try:
+                got = upstream_from(start)
+            except httpx.HTTPError:
+                raise _CutShort() from None
+            if not got:
+                raise _CutShort()
+            c, r = got
+            if r.status_code != 206:  # (refused, or not from where it was asked for)
+                r.close()
+                c.close()
+                raise _CutShort()
+            yield from passed(c, r, size, False, start >= size // 2)
+        return StreamingResponse(later(), status_code=206, media_type="application/octet-stream",
+                                 headers={"Accept-Ranges": "bytes", "Content-Length": str(last + 1 - start),
+                                          "Content-Range": f"bytes {start}-{last}/{size}"})
     try:
         c, r = upstream_from(start) or (None, None)
     except httpx.HTTPError as e:
@@ -1629,33 +1944,17 @@ def vod_raw(vid: str, request: Request):
         raise HTTPException(r.status_code, "The list's server refused it.")
     cr = re.match(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("content-range", ""))
     size = int(cr.group(3)) if cr else (int(r.headers["content-length"]) if r.status_code == 200 and r.headers.get("content-length") else None)
-    head = start == 0
-    keep = bool(size) and (head or start >= size // 2)
-
-    def body():
-        got, n = [], 0
-        try:
-            for b in r.iter_bytes(1 << 16):
-                if keep and n < (HEAD_MAX if head else TAIL_MAX):
-                    got.append(b)
-                n += len(b)
-                yield b
-        except httpx.HTTPError:
-            pass  # cut off by the list (another connection began): ffmpeg asks again (-reconnect)
-        finally:
-            r.close()
-            c.close()
-            data = b"".join(got)
-            if keep and data and (head or start + len(data) >= size):  # a tail is kept only when it reaches the end
-                try:
-                    _idx_keep(vid, size, start, data[:HEAD_MAX] if head else data, head)
-                except OSError as e:
-                    log.info("%s: couldn't keep its index: %s", vid, e)
-    # (no length beside a range: when ffmpeg jumps, the list cuts this read off before its end)
-    hdr = {k: v for k, v in r.headers.items() if k.lower() in ("content-range", "accept-ranges")
-           or (k.lower() == "content-length" and "content-range" not in r.headers)}
+    if size:
+        _raw_size[vid] = size
+        _raw_at[vid] = time.time()
+        for k in [k for k, t in list(_raw_at.items()) if time.time() - t > 600]:
+            _head_busy.pop(k, None)
+            _raw_at.pop(k, None)
+            _raw_size.pop(k, None)
+    hdr = {k: v for k, v in r.headers.items() if k.lower() in ("content-range", "accept-ranges", "content-length")}
     hdr.setdefault("Accept-Ranges", "bytes")
-    return StreamingResponse(body(), status_code=r.status_code, media_type="application/octet-stream", headers=hdr)
+    return StreamingResponse(passed(c, r, size, start == 0, bool(size) and start >= size // 2), status_code=r.status_code,
+                             media_type="application/octet-stream", headers=hdr)
 
 
 LANG3 = {"swe": "sv", "sv": "sv", "nor": "no", "nob": "no", "nno": "no", "no": "no", "dan": "da", "da": "da",
@@ -1666,7 +1965,31 @@ _probing: dict[str, threading.Lock] = {}
 _starting: dict[str, float] = {}  # film -> when its player asked to start it (its encoder opens it next)
 
 
-def probe(vid: str) -> dict:
+def _list_wanted(vid: str) -> bool:
+    """Whether a player uses this film's list just now (or a pointer rests on a channel): a read nobody waits for
+    would take the list's one connection from it."""
+    sid, now = iptv.list_of(vid), time.time()
+    return iptv.channel_ahead() or any(now - t < 15 and k != vid and iptv.list_of(k) == sid for k, t in list(iptv._using.items())) \
+        or any(r.running() and iptv.list_of(r.vid) == sid for r in list(_runs.values()))
+
+
+def _read_behind(vid: str, wait: float = 600) -> None:
+    """The film read for its subtitles, when nothing plays from its list. After a restart the last thirty jobs come
+    back, and each read its film at once: a channel pressed then was refused up to eight times (3-16 s)."""
+    until = time.time() + wait
+    while vid not in _probe_cache and time.time() < until:
+        r = _runs.get(vid)
+        if (r and r.running()) or not _list_wanted(vid):
+            try:
+                probe(vid, behind=True)
+                return
+            except HTTPException as e:
+                if e.status_code != 409:
+                    raise
+        time.sleep(0.3)
+
+
+def probe(vid: str, behind: bool = False) -> dict:
     """Length, sound tracks and text tracks of a film. One read at a time per film: a read ahead and
     pressing play at once share it (two would also count twice against the list's connections)."""
     hit = _probe_cache.get(vid)
@@ -1688,19 +2011,20 @@ def probe(vid: str) -> dict:
     with _probe_lock:
         lock = _probing.setdefault(vid, threading.Lock())
     with lock:
-        return _probe(vid)
+        return _probe(vid, behind=behind)
 
 
-def _probe(vid: str, again: bool = False) -> dict:
+def _probe(vid: str, again: bool = False, behind: bool = False) -> dict:
     """Length, sound tracks and text tracks of a film (ffprobe reads only its start). Remembered on disk:
-    the list's server takes 2-7 s to answer it. again: read it anyway (its index wasn't kept then)."""
+    the list's server takes 2-7 s to answer it. again: read it anyway (its index wasn't kept then). behind: nobody waits
+    for it, so it gives way to whatever plays from the list."""
     hit = _probe_cache.get(vid)
     if hit and not again:
         return hit
     shelf_yield()  # (made while idle: this needs the connection now)
     url, src = local_url(vid), _src(VID_RE.match(vid).group(1))
     cmd = ["ffprobe", "-v", "error", "-user_agent", iptv.UA, "-show_entries",
-           "format=duration:stream=index,codec_type,codec_name,height:stream_disposition=default:stream_tags=language,title",
+           "format=duration:stream=index,codec_type,codec_name,height,r_frame_rate,avg_frame_rate:stream_disposition=default:stream_tags=language,title",
            "-of", "json", url]
     for attempt in (1,) if again else (1, 2):  # the list's server sometimes cuts the first read short
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
@@ -1711,7 +2035,11 @@ def _probe(vid: str, again: bool = False) -> dict:
                 p.kill()  # a read ahead gives way at once (the account has one connection), and isn't tried again
                 p.communicate()
                 raise HTTPException(409, "Something began playing.")
-            time.sleep(0.1)
+            if behind and _list_wanted(vid):
+                p.kill()
+                p.communicate()
+                raise HTTPException(409, "Something began playing.")
+            time.sleep(0.02)
         if p.poll() is None:
             p.kill()
         out, err = p.communicate()
@@ -1719,14 +2047,31 @@ def _probe(vid: str, again: bool = False) -> dict:
             break
         time.sleep(0.5)
     if p.returncode:
-        if re.search(r"\b(?:403|404|410)\b|Forbidden|Not Found", err):
+        if _WONT.search(err):
             _refused[vid] = time.time()  # (its list won't give this copy: the player is given another, api_play)
         raise HTTPException(502, "The film couldn't be opened: " + iptv._scrub(err.strip()[-200:], src))
     j = json.loads(out or "{}")
     st = [{"index": s["index"], "type": s.get("codec_type"), "codec": s.get("codec_name"), "height": s.get("height") or 0,
-           "default": bool((s.get("disposition") or {}).get("default")), "lang": ((s.get("tags") or {}).get("language") or "").lower(),
+           "rate": _rate(_ratio(s.get("r_frame_rate")), _ratio(s.get("avg_frame_rate"))), "default": bool((s.get("disposition") or {}).get("default")), "lang": ((s.get("tags") or {}).get("language") or "").lower(),
            "title": (s.get("tags") or {}).get("title") or ""} for s in j.get("streams") or []]
     return _keep(vid, _shape(_num((j.get("format") or {}).get("duration")) or None, st))
+
+
+def _ratio(s: str | None) -> float:
+    a, _, b = (s or "0").partition("/")
+    try:
+        return float(a) / float(b or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _rate(claimed: float, real: float) -> str:
+    """The pictures a second to send of a film that claims more than a TV can show, as ffmpeg writes it ("" for all others).
+    One claimed 100 and had 25: ffmpeg made up the other 75, and the TV stuttered with its buffer full."""
+    if claimed <= 61 or not 5 < real <= 61:
+        return ""
+    near = min(("24000/1001", "24", "25", "30000/1001", "30", "50", "60000/1001", "60"), key=lambda x: abs(_ratio(x) - real))
+    return near if abs(_ratio(near) - real) < 0.02 * real else f"{real:.3f}"
 
 
 def _shape(duration: float | None, st: list[dict]) -> dict:
@@ -1735,7 +2080,7 @@ def _shape(duration: float | None, st: list[dict]) -> dict:
     pick = next((i for i, s in enumerate(audio) if s["default"]), 0)
     video = next((s for s in st if s["type"] == "video"), {})
     return {"duration": duration, "audio": pick, "language": LANG3.get(audio[pick]["lang"]) if audio else None,
-            "height": video.get("height") or 0,
+            "height": video.get("height") or 0, "rate": video.get("rate") or "",
             "texts": [{"index": s["index"], "codec": s["codec"], "lang": LANG3.get(s["lang"]), "title": s["title"]}
                       for s in st if s["type"] == "subtitle"]}
 
@@ -1763,6 +2108,9 @@ def _from_dump(lines: list[str]) -> dict | None:
             h = re.search(r", (\d{2,5})x(\d{2,5})", l)
             cur = {"index": int(m.group(1)), "lang": (m.group(2) or "").lower(), "type": m.group(3).lower(), "codec": m.group(4),
                    "default": "(default)" in l, "height": int(h.group(2)) if h else 0, "title": ""}
+            f = re.search(r", ([\d.]+)(k?) fps, ([\d.]+)(k?) tbr", l)
+            if f:
+                cur["rate"] = _rate(float(f[3]) * (1000 if f[4] else 1), float(f[1]) * (1000 if f[2] else 1))
             st.append(cur)
             continue
         t = re.match(r"\s+title\s*:\s*(.*)", l)
@@ -1809,15 +2157,17 @@ _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vod")       # work
 _leaf = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vod-leaf")  # single lookups those wait on; never wait themselves
 
 
-def play_info(vid: str, wait: bool = False) -> dict:
+def play_info(vid: str, wait: bool = False, soon: bool = False, length: bool = True) -> dict:
     """What the player shows, and the length (for the playlist). The list's own length is to the second, so
-    the film isn't read first unless it has none (or wait: the subtitles need its language)."""
+    the film isn't read first unless it has none (or wait: the subtitles need its language). soon: the player is
+    waiting (_film_soon). length=False: without the length, if that isn't known yet (the playlist waits for it)."""
     m = VID_RE.match(vid or "")
     if not m:
         raise HTTPException(404)
     pr = _probe_cache.get(vid)
     if m.group(2):
-        f = film_info(vid)
+        f = _film_soon(vid, length) if soon else film_info(vid)
+        pr = pr or _probe_cache.get(vid)
         out = {"show": f["title"], "title": f"{f['title']}" + (f" ({f['year']})" if f["year"] else ""), "img": f["backdrop"] or f["poster"],
                "poster": f["poster"],
                "year": f["year"], "plot": f["plot"], "tmdb": f["tmdb"], "is_series": False, "season": None, "episode": None,
@@ -1833,7 +2183,7 @@ def play_info(vid: str, wait: bool = False) -> dict:
         exact = e.get("exact")
     if not pr and wait:
         pr = probe(vid)
-    elif not pr and not exact:  # the list doesn't say how long it is: it has to be read
+    elif not pr and not exact and length:  # the list doesn't say how long it is: it has to be read
         pr = _length_later(vid)
     out["duration"] = (pr or {}).get("duration") or exact or out["duration"]
     out["measured"] = bool((pr or {}).get("duration") or exact)  # (not what the list or TMDB says a film is about)
@@ -1845,13 +2195,16 @@ def play_info(vid: str, wait: bool = False) -> dict:
 def _length_later(vid: str) -> dict | None:
     """Only needed when the list doesn't give the length: wait a moment for the encoder (started just before)
     to report it, else read the film."""
-    time.sleep(0.3)
+    until = time.time() + 0.3
+    while time.time() < until and not _probe_cache.get(vid):
+        time.sleep(0.02)
     return probe(vid)
 
 
 def job_info(vid: str) -> dict:
     """The `info` of a subtitle job (main.py) for a film or episode, shaped like svt.resolve's."""
-    i = play_info(vid, wait=True)
+    _read_behind(vid)
+    i = play_info(vid, wait=vid in _probe_cache, length=vid in _probe_cache)
     url, _ = upstream(vid)
     return {"svt_id": vid, "url": "", "title": i["show"], "episode_name": i["episode_name"], "is_series": i["is_series"],
             "season": i["season"], "episode": i["episode"], "year": i["year"], "duration": i["duration"], "drm": False,
@@ -1861,9 +2214,13 @@ def job_info(vid: str) -> dict:
 
 # ---------------------------------------------------------------- playback: 6-second pieces made on the GPU
 
-def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str, seconds: float = 0) -> list[str]:
+def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str = "", seconds: float = 0,
+            turn: int = 0) -> list[str]:
     """ffmpeg making pieces n, n+1, … (named s%05d.ts in `out`) of a film, read through this PC
-    (local_url: its index is kept). seconds: stop after that much."""
+    (local_url: its index is kept). seconds: stop after that much.
+    Without a playlist each piece is written as it is made (s00012.ts.3.tmp, for the film's third encoder), and named on stdout when it is whole:
+    the first moment is there after 0.4 s. (The hls writer keeps a piece in memory until it is whole: 0.8 s from a
+    disk, 2-3 s from a list that sends no faster than the film needs.) The pieces are the same."""
     at = n * SEG
     vf = ["-vf", "scale=-2:1080"] if (pr["height"] or 0) > 1080 else []
     if encoder == "h264_nvenc":
@@ -1872,15 +2229,45 @@ def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str, 
     else:
         enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"]
         hw = []
+    enc += ["-r", pr["rate"]] if pr.get("rate") else ["-fpsmax", "60"]
     return ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info"] + hw + [
         "-user_agent", iptv.UA, "-reconnect", "1", "-reconnect_delay_max", "5",
-        "-analyzeduration", "2000000", "-probesize", "4000000", "-ss", f"{at:.3f}", "-i", local_url(vid),
+        # (a film's own index names its streams: 1 MB is looked at, half a second's download, not 4 MB)
+        "-analyzeduration", "500000", "-probesize", "1000000",
+        # (one decoder thread for each processor core holds back as many pictures: 20 of them, 0.3-0.8 s of download)
+        "-threads", "4",
+        # (from the beginning nothing is looked up: MKV's index is at its end, and going there and back is 0.8 s)
+        ] + (["-ss", f"{at:.3f}"] if n else []) + ["-i", local_url(vid),
         "-map", "0:v:0", "-map", f"0:a:{pr['audio']}?"] + vf + enc + (["-t", f"{seconds:g}"] if seconds else []) + [
         "-pix_fmt", "yuv420p", "-g", "600", "-force_key_frames", f"expr:gte(t,n_forced*{SEG:g})",
         "-c:a", "aac", "-ac", "2", "-b:a", "160k", "-output_ts_offset", f"{at:.3f}",
+        ] + (["-f", "segment", "-segment_time", f"{SEG:g}", "-segment_start_number", str(n), "-segment_format", "mpegts",
+              "-segment_list", "pipe:1", "-segment_list_type", "flat", "-flush_packets", "1", str(out / f"s%05d.ts.{turn}.tmp")]
+             if not playlist else [
         "-f", "hls", "-hls_time", f"{SEG:g}", "-hls_list_size", "0", "-start_number", str(n),
         "-hls_flags", "independent_segments+temp_file", "-hls_segment_type", "mpegts",
-        "-hls_segment_filename", str(out / "s%05d.ts"), str(out / playlist)]
+        "-hls_segment_filename", str(out / "s%05d.ts"), str(out / playlist)])
+
+
+def _open_shared(f: Path):
+    """A file opened for reading that can still be renamed and deleted meanwhile (Windows refuses that otherwise, and
+    ffmpeg renames each piece when it is whole)."""
+    if os.name != "nt":
+        return open(f, "rb")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    make = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    make.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    make.restype = wintypes.HANDLE
+    h = make(str(f), 0x80000000, 1 | 2 | 4, None, 3, 0x80, None)  # read; others may read, write, delete; it exists
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise OSError(ctypes.get_last_error(), "couldn't open it", str(f))
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb", buffering=0)
+
+
+def _bad_guess(pr: dict, guessed: bool = True) -> bool:
+    return bool(pr.get("rate")) or (guessed and (pr["audio"] != 0 or (pr["height"] or 0) > 1080))
 
 
 class _Run:
@@ -1896,14 +2283,69 @@ class _Run:
         self.stolen = False     # stopped because another film started
         self.reopened = 0.0     # when it was last started again because the film could not be opened
         self.lock = threading.Lock()
+        self.flows: dict[int, iptv._Flow] = {}  # pieces read while they are written
+        self.flow_lock = threading.Lock()
+        self.redone = 0         # how many times its pieces were thrown away (the wrong sound track)
         self.encoder = "h264_nvenc"
         self.started = 0.0
         self.known = threading.Event()  # ffmpeg has reported the film's tracks
+        self.halted: subprocess.Popen | None = None  # the encoder last stopped on purpose
+        self.turn = 0           # how many encoders it has had
+        self.wrong = False      # what is being made is on a wrong guess, and is about to be thrown away (_recheck)
         self.err: deque = deque(maxlen=40)
         self.reader: threading.Thread | None = None
+        self.sounds: dict = {}  # (piece, when made) -> from when to when it has sound
+        self.quiet = threading.Lock()
+        self.namer: threading.Thread | None = None  # gives each whole piece its name
 
     def path(self, n: int) -> Path:
         return self.dir / f"s{n:05d}.ts"
+
+    def unfinished(self, n: int) -> Path:
+        return self.dir / f"s{n:05d}.ts.{self.turn}.tmp"
+
+    def flow(self, n: int) -> "iptv._Flow | None":
+        """Piece n while ffmpeg writes it (it has the name s00012.ts.3.tmp until it is whole): its bytes as they come,
+        for any number of readers. None when nothing of it is there yet."""
+        with self.flow_lock:
+            f = self.flows.get(n)
+            if f is not None and not (f.done and f.error is not None):
+                return f
+            tmp = self.unfinished(n)
+            try:
+                if not self.running() or self.wrong or not self.known.is_set() or tmp.stat().st_size == 0:
+                    return None
+                fh = _open_shared(tmp)
+            except OSError:
+                return None
+            f = self.flows[n] = iptv._Flow()
+            for k in [k for k, x in self.flows.items() if x.done and time.time() - x.made > 60]:
+                del self.flows[k]
+        threading.Thread(target=self._tail, args=(fh, f, self.path(n), self.proc), daemon=True, name="vod-tail").start()
+        return f
+
+    def _tail(self, fh, f: "iptv._Flow", whole: Path, proc: subprocess.Popen) -> None:
+        try:
+            with fh:
+                quiet = time.time()
+                while True:
+                    over = whole.exists() or proc.poll() is not None  # (asked before the read: what was written last is read too)
+                    b = fh.read(1 << 18)
+                    if b:
+                        f.add(b)
+                        quiet = time.time()
+                    elif over:
+                        end = time.time() + 1  # (it may be about to get its name)
+                        while not whole.exists() and time.time() < end:
+                            time.sleep(0.01)
+                        break
+                    elif time.time() - quiet > 30:
+                        raise TimeoutError("nothing more was written")
+                    else:
+                        time.sleep(0.01)
+            f.end(None if whole.exists() else iptv.Left("nobody wants it now") if self.halted is proc else RuntimeError("ffmpeg stopped"))
+        except Exception as e:
+            f.end(e)
 
     def stretch(self) -> int:
         """The first piece of the unbroken stretch the player is in (made before, ahead or now)."""
@@ -1915,6 +2357,11 @@ class _Run:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def halt(self) -> None:
+        """Its encoder is stopped on purpose: the viewer left, went elsewhere in the film, or began something else."""
+        self.halted = self.proc
+        self.proc.kill()
+
     def edge(self) -> int:
         """The last piece the running ffmpeg has finished (or first - 1)."""
         n = self.first - 1
@@ -1925,28 +2372,54 @@ class _Run:
     def start(self, n: int) -> None:
         shelf_yield()  # (made while idle: this needs the connection now)
         if self.running():
-            self.proc.kill()
+            self.halt()
             self.proc.wait(5)
+        with self.flow_lock:
+            self.turn += 1  # (half a piece of the one before isn't taken for this one's, and Windows may hold on to it for a moment yet)
+            self.flows.clear()
+        for f in self.dir.glob("s*.tmp"):
+            try:
+                f.unlink()
+            except OSError:
+                pass  # (the next time)
         src = _src(VID_RE.match(self.vid).group(1))
         upstream(self.vid)  # (a film or episode the list still has)
         pr = _probe_cache.get(self.vid)
         guessed = pr is None
-        if guessed:
+        if guessed or "rate" not in pr:
             self.known.clear()
         if guessed:  # not read yet: start on the usual case (first sound track, at most 1080p) while it is read
             pr = {"audio": 0, "height": 0}
         at = n * SEG
-        cmd = _ffmpeg(self.vid, n, pr, self.encoder, self.dir, f"run{n}.m3u8")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        cmd = _ffmpeg(self.vid, n, pr, self.encoder, self.dir, turn=self.turn)
+        self.wrong = False
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.err = deque(maxlen=40)
         self.reader = threading.Thread(target=self._read, args=(self.proc, n, guessed, self.err), daemon=True)
         self.reader.start()
+        self.namer = threading.Thread(target=self._name, args=(self.proc,), daemon=True)
+        self.namer.start()
         self.stolen = False
         self.first = n
         self.started = time.time()
         self.src = src
         log.info("%s: making pieces from %d s (%s%s)", self.vid, at, self.encoder, ", guessing its tracks" if guessed else "")
+
+    def _name(self, proc: subprocess.Popen) -> None:
+        for raw in proc.stdout:
+            f = self.dir / raw.decode("utf-8", "replace").strip()
+            for _ in range(50):
+                if not f.exists():
+                    break  # (thrown away meanwhile)
+                try:
+                    if f.stat().st_size < 188:  # (ffmpeg that fails says its empty piece is ready all the same)
+                        f.unlink()
+                        break
+                    f.replace(f.with_suffix("").with_suffix(""))
+                    break
+                except OSError:  # (a virus scanner has it open for a moment)
+                    time.sleep(0.02)
 
     def _read(self, proc: subprocess.Popen, n: int, guessed: bool, err: deque) -> None:
         """ffmpeg's messages: the film's tracks as it starts (kept like a read of its own), then any errors."""
@@ -1962,25 +2435,32 @@ class _Run:
                     continue
                 state = 2
                 pr = _from_dump(dump)
-                if pr and self.vid not in _probe_cache:
+                old_rate = "rate" not in _probe_cache.get(self.vid, {})
+                if pr and old_rate:  # (not read before, or before the rate was looked at)
                     _keep(self.vid, pr)
+                wrong = bool(pr) and (guessed or old_rate) and _bad_guess(pr, guessed)
+                if wrong and self.proc is proc:
+                    self.wrong = True
                 self.known.set()
-                if pr and guessed:
-                    _leaf.submit(self._recheck, n, proc, pr)
-            if not line.startswith("[hls @"):
+                if wrong:
+                    _leaf.submit(self._recheck, n, proc, pr, guessed)
+            if not line.startswith(("[hls @", "[segment @")):
                 err.append(line)
         self.known.set()
 
-    def _recheck(self, n: int, proc: subprocess.Popen, pr: dict) -> None:
-        """Started on a guess: start again if the film has another default sound track or is bigger than 1080p."""
-        if pr["audio"] == 0 and (pr["height"] or 0) <= 1080:
+    def _recheck(self, n: int, proc: subprocess.Popen, pr: dict, guessed: bool = True) -> None:
+        """Started on a guess: start again if the film has another default sound track, is bigger than 1080p or
+        claims more pictures a second than it has."""
+        if not _bad_guess(pr, guessed):
             return
         with self.lock:
             if self.proc is not proc or not self.running():
                 return
-            log.info("%s: the guess was wrong (sound track %d, %dp): starting again", self.vid, pr["audio"], pr["height"])
-            self.proc.kill()
+            log.info("%s: the guess was wrong (sound track %d, %dp%s): starting again", self.vid, pr["audio"], pr["height"],
+                     f", {pr['rate']} pictures a second" if pr["rate"] else "")
+            self.halt()
             self.proc.wait(5)
+            self.redone += 1
             for f in self.dir.glob("s*.ts"):  # made with the wrong track
                 try:
                     if int(f.stem[1:]) >= n:
@@ -1998,7 +2478,7 @@ class _Run:
 
 _runs: dict[str, _Run] = {}
 _runs_lock = threading.Lock()
-_NOT_OPENED = re.compile(r"Error opening input|Server returned|HTTP error|Connection (?:refused|reset|timed out)|End of file|I/O error")
+_NOT_OPENED = re.compile(r"Error opening input|nothing was encoded|Server returned|HTTP error|Connection (?:refused|reset|timed out)|End of file|I/O error")
 
 
 def stop_others(vid: str) -> None:
@@ -2009,7 +2489,7 @@ def stop_others(vid: str) -> None:
         for other in list(_runs.values()):
             if other.vid != vid and other.running() and iptv.list_of(other.vid) == sid:
                 other.stolen = True
-                other.proc.kill()
+                other.halt()
 
 
 def _taken(vid: str) -> str | None:
@@ -2022,12 +2502,105 @@ def _taken(vid: str) -> str | None:
     return other if other and not iptv.in_use(iptv.list_of(other)) else None
 
 
-def warm(vid: str, at: float) -> None:
-    """Start making pieces from `at` seconds before the player asks for them (it is still reading the playlist)."""
+MUX = 1.4  # ffmpeg's MPEG-TS clock runs this much ahead of the film's
+
+
+def _sound(r: _Run, n: int) -> tuple[float, float] | None:
+    """From when to when piece n has sound (the film's time), or None when it has none."""
+    f = r.path(n)
+    key = (n, f.stat().st_mtime_ns)
+    if key in r.sounds:
+        return r.sounds[key]
+    data, pts = f.read_bytes(), []
+    for i in range(0, len(data) - 187, 188):
+        if data[i] != 0x47 or not data[i + 1] & 0x40 or not data[i + 3] & 0x10:
+            continue  # (only where a new block of sound or picture begins)
+        k = i + 4 + (data[i + 4] + 1 if data[i + 3] & 0x20 else 0)
+        h = data[k:min(k + 14, i + 188)]
+        if len(h) == 14 and h[:3] == b"\0\0\1" and 0xC0 <= h[3] <= 0xDF and h[7] & 0x80:
+            pts.append(((h[9] >> 1 & 7) << 30 | h[10] << 22 | (h[11] >> 1) << 15 | h[12] << 7 | h[13] >> 1) / 90000 - MUX)
+    r.sounds[key] = (pts[0], pts[-1]) if pts else None
+    return r.sounds[key]
+
+
+def gap(vid: str, t: float) -> dict:
+    """The next stretch the film's file lacks, as far as it is made: {"from", "to"}, "to" None while it isn't known yet.
+    ffmpeg fills such a stretch with the last picture standing still and no sound, and a player waited there for ever (one
+    copy lacked ten minutes). It is found while it is still ahead, and the player jumps over it."""
+    r = _runs.get(vid)
+    n, start, heard = max(0, int(t // SEG) - 1), None, None
     try:
-        piece(vid, max(0, int(at // SEG)), wait=False)
+        while r and r.path(n).exists():
+            s = _sound(r, n)
+            if s and start is not None:
+                return {"from": start, "to": round(s[0] + 0.05, 2)}
+            if s:
+                heard = s[1]
+            elif start is None and heard is not None:  # (never heard anything: a film without sound)
+                start = round(heard, 2)
+            n += 1
+    except OSError:
+        pass  # (being cleared away)
+    if start is None:
+        return {}
+    if not r.running() and not r.stolen and t > start - 60:
+        with r.lock:
+            if not r.running() and not r.path(n).exists():
+                r.start(n)
+    return {"from": start, "to": None}
+
+
+def _silent(r: _Run, n: int) -> Path:
+    """A piece within a gap, given silence: without a sound track it can't be made MP4, and stops the player."""
+    f, out = r.path(n), r.dir / f"q{n:05d}.ts"
+    if not out.exists():
+        with r.quiet:
+            if not out.exists():
+                near = next((r.path(k) for k in range(n - 1, -1, -1) if r.path(k).exists() and _sound(r, k)), None)
+                if near is None:
+                    return f
+                rate = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "csv=p=0", str(near)],
+                                      capture_output=True, text=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.split()
+                tmp = out.with_suffix(".tmp")
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-i", str(f), "-itsoffset", f"{n * SEG + MUX:.3f}", "-t", f"{SEG:g}",
+                                "-f", "lavfi", "-i", f"anullsrc=r={(rate or ['48000'])[0].strip(',')}:cl=stereo", "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                                "-c:a", "aac", "-ac", "2", "-b:a", "160k", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", str(tmp)],
+                               check=True, capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                tmp.replace(out)
+    return out
+
+
+def warm(vid: str, at: float, mp4: int = 0) -> None:
+    """Start making pieces from `at` seconds before the player asks for them (it is still reading the playlist).
+    mp4=2: a TV will ask, and the first piece is made MP4 for it too (made when asked for, that was 0.15 s)."""
+    n = max(0, int(at // SEG))
+    try:
+        piece(vid, n, wait=False)
+        if mp4 == 2 and iptv.mp4_wanted(vid):
+            _parts_ahead(vid, n)
     except Exception as e:
         log.info("%s: couldn't start early: %s", vid, e)
+
+
+def _parts_ahead(vid: str, n: int) -> None:
+    r, until = _runs.get(vid), time.time() + 20
+    while r and time.time() < until and _runs.get(vid) is r:
+        f = r.path(n) if r.path(n).exists() else r.flow(n)
+        if f is None:
+            if not r.running():
+                return
+            time.sleep(0.02)
+            continue
+        if not isinstance(f, Path) and n and r.path(n - 1).exists():
+            return  # (whether it has sound is looked at when it is asked for: _with_sound)
+        f = _with_sound(vid, n, f)
+        e = iptv._parts_of(_parts_key(r, vid, n), vid, f.read_bytes if isinstance(f, Path) else iptv._not_again, None if isinstance(f, Path) else f)
+        e["t"] += 120  # (a film's page is read for longer than a channel is rested on)
+        return
+
+
+def _parts_key(r: "_Run | None", vid: str, n: int) -> str:
+    return f"{r.dir if r else vid}|{n}|{r.redone if r else 0}"
 
 
 def follow_piece(vid: str, n: int) -> Path:
@@ -2048,13 +2621,16 @@ def follow_piece(vid: str, n: int) -> Path:
     raise HTTPException(504, "The film is slow.")
 
 
-def piece(vid: str, n: int, wait: bool = True) -> Path | None:
+def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | iptv._Flow | None":
     """Piece n of a film, made if need be. wait=False: only begin making it (read ahead), and not at all
-    while anything else is being watched, so that keeps the provider's one connection."""
+    while anything else is being watched, so that keeps the provider's one connection.
+    soon: as soon as the first of it is made, as a flow of what is still being written."""
     if wait:
         iptv.using(vid)  # (409 when another screen has its list's turn)
         if _other_version(vid):  # refused a moment ago, and there is another copy: the player opens that one
             raise HTTPException(502, "Its list won't give this copy.")
+    if _struck_out(vid):
+        raise HTTPException(410, "Its list won't give the file.")  # (the player says so, and stops asking)
     with _runs_lock:
         r = _runs.get(vid)
         if not wait and (iptv.busy(but=vid) or iptv.lost(vid) or (r and time.time() - r.asked < 15)):
@@ -2064,7 +2640,7 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
         for other in list(_runs.values()):  # one film at a time from each list: its connection is one
             if other is not r and other.running() and iptv.list_of(other.vid) == iptv.list_of(vid):
                 other.stolen = True
-                other.proc.kill()
+                other.halt()
     r.seen = time.time()
     if wait:
         r.asked, r.at = time.time(), n
@@ -2085,14 +2661,26 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
     while time.time() < deadline:
         if f.exists():
             return f
+        if soon:
+            flow = r.flow(n)
+            if flow is not None:
+                return flow
+        if _is_stub(vid):  # (the player asks once more, and is given another copy or told)
+            with r.lock:
+                if r.running():
+                    r.halt()
+            raise HTTPException(502, "Its file is broken at the list.")
         if not r.running() and not f.exists():
+            if r.namer:
+                r.namer.join(1)  # (the last piece may be about to get its name)
             with r.lock:
                 if r.running() or f.exists():
                     continue
                 if r.stolen:  # another film took the connection: that's no fault of the encoder
                     raise HTTPException(503, "Another film is playing.")
                 err = r.failed()
-                if _NOT_OPENED.search(err) and re.search(r"\b(?:403|404|410)\b|Forbidden|Not Found", err):
+                if _NOT_OPENED.search(err) and _WONT.search(err):
+                    _strike(vid, err)
                     _refused[vid] = time.time()  # (the next ask for it gets another copy: api_play)
                     if _other_version(vid):  # (at once: tried again, the same copy kept the player waiting 30 s)
                         log.warning("%s: its list won't give it (%s); another copy is played", vid, " / ".join(err.splitlines()[-2:])[-200:])
@@ -2100,7 +2688,7 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
                 if _NOT_OPENED.search(err) and time.time() - r.reopened > 30:
                     r.reopened = time.time()  # the list didn't let the read in: that's no fault of the encoder either
                     log.warning("%s: could not be opened (%s); once more", vid, " / ".join(err.splitlines()[-3:])[-260:])
-                    time.sleep(0.5)
+                    time.sleep(0.25)
                     r.start(n)
                     continue
                 if r.encoder == "h264_nvenc" and time.time() - r.started < 20 and not _NOT_OPENED.search(err):  # (not opened: no fault of the encoder)
@@ -2109,7 +2697,7 @@ def piece(vid: str, n: int, wait: bool = True) -> Path | None:
                     r.start(n)
                     continue
                 raise HTTPException(502, "The film stopped: " + err)
-        time.sleep(0.15)
+        time.sleep(0.02)
     raise HTTPException(504, "The film is slow to start.")
 
 
@@ -2163,17 +2751,53 @@ def from_shelf(r: _Run, n: int) -> int | None:
     return last
 
 
+def _shelve(r: _Run) -> None:
+    """A film is left: the pieces made around there are kept as if made ahead, so going on with it plays at once, also
+    before the PC has been idle long enough to make them, and after the run's own folder is gone. (Opened anew in the
+    middle, a film took 3-4 s: its list sends it from the key picture before, up to 10 s of film that isn't shown.)"""
+    if r.at is None:
+        return
+    a = b = next((k for k in range(r.at, max(-1, r.at - 8), -1) if r.path(k).exists()), None)
+    if a is None:
+        return
+    while a > 0 and r.at - a < 8 and r.path(a - 1).exists():  # (the player asks up to 40 s ahead of the picture)
+        a -= 1
+    while b - r.at < SHELF_N and r.path(b + 1).exists():
+        b += 1
+    if b - a < 2:
+        return
+    d, tmp = SHELF_DIR / r.vid, SHELF_DIR / f"{r.vid}.left.part"
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        for k in range(a, b + 1):
+            try:
+                os.link(r.path(k), tmp / r.path(k).name)
+            except OSError:
+                shutil.copyfile(r.path(k), tmp / r.path(k).name)
+        (tmp / "ready.json").write_text(json.dumps({"n": a, "count": b - a + 1}), encoding="utf-8")
+        shutil.rmtree(d, ignore_errors=True)
+        os.replace(tmp, d)
+        _shelf_trim({v for v, _ in _wishes})
+    except OSError as e:
+        log.info("%s: its last pieces weren't kept: %s", r.vid, type(e).__name__)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def film_yield(what: str = "") -> None:
     """A channel is wanted from a list whose connection a film still holds, though no player has asked for that
     film for a while (paused, or left open on another tab): the film stops reading, or the list's server would
-    go on cutting off one for the other. The film starts again where it is when its player asks."""
+    go on cutting off one for the other. The film starts again where it is when its player asks.
+    A film the very device that now opens the channel had on stops at once: it was left (while it was still starting, it
+    began after the word that it was left)."""
     if what not in iptv.channels:
         return
-    sid, now = iptv.channels[what]["source"], time.time()
+    sid, now, me = iptv.channels[what]["source"], time.time(), iptv.lock.who.get()
     with _runs_lock:
         for r in list(_runs.values()):
-            if r.running() and iptv.list_of(r.vid) == sid and now - iptv._using.get(r.vid, 0) > 15:
-                r.proc.kill()
+            if r.running() and iptv.list_of(r.vid) == sid and (
+                    now - iptv._using.get(r.vid, 0) > 15 or (me and iptv._users.get(r.vid) == me and not iptv.watched_by_others(r.vid))):
+                r.halt()
                 log.info("%s: stopped reading, a channel of its list is wanted", r.vid)
 
 
@@ -2268,7 +2892,8 @@ def _shelf_round() -> None:
         del _shelf_failed[k]
     for vid, n in want:
         got = _shelf_has(vid)
-        if (got and got[0] == n) or (vid, n) in _shelf_failed:
+        # (made from there, or kept from where it was left with a good stretch after it)
+        if (got and (got[0] == n or got[0] < n <= got[0] + got[1] - 3)) or (vid, n) in _shelf_failed:
             continue
         if not _idle() or not _nobody_on_account(vid):
             return
@@ -2364,7 +2989,8 @@ def _upkeep() -> None:
             for vid, r in list(_runs.items()):
                 idle = time.time() - r.seen
                 if r.running() and idle > 60:  # the player stopped asking: stop making pieces
-                    r.proc.kill()
+                    r.halt()
+                    _pool.submit(_shelve, r)  # (left without a word: the TV turned off)
                 if idle > 30 * 60:
                     shutil.rmtree(r.dir, ignore_errors=True)
                     del _runs[vid]
@@ -2378,7 +3004,7 @@ def stop_all() -> None:
     with _runs_lock:
         for r in _runs.values():
             if r.running():
-                r.proc.kill()
+                r.halt()
             shutil.rmtree(r.dir, ignore_errors=True)
         _runs.clear()
 
@@ -2739,6 +3365,10 @@ def api_play(vid: str, at: float = -1, force: int = 0):
     other = _instead(vid) or _taken(vid) or _other_version(vid)
     if other:
         return {"instead": other}  # its list isn't answering, is taken, or won't give this copy: the player opens another
+    if _is_stub(vid):
+        raise HTTPException(502, "filen är trasig på listans server")
+    if _struck_out(vid):
+        raise HTTPException(502, "listans server lämnar inte ut filen")
     sid = iptv.list_of(vid)
     if not force and iptv.in_use(sid, but={vid}):  # only this list has it: playing it here ends what plays there
         return {"busy": iptv.name_of(iptv.used_by(sid, but={vid})) or "något annat"}
@@ -2746,8 +3376,44 @@ def api_play(vid: str, at: float = -1, force: int = 0):
     stop_others(vid)
     if at >= 0:
         _starting[vid] = time.time()
-        _pool.submit(warm, vid, at)  # pieces from there begin while the details are gathered
-    return play_info(vid)
+        # pieces from there begin while the details are gathered (a thread of its own: the pool may be busy with pages)
+        threading.Thread(target=warm, args=(vid, at), daemon=True, name="vod-warm").start()
+    return play_info(vid, soon=True, length=False)
+
+
+@router.get("/api/iptv/vod/{vid}/gap")
+def vod_gap(vid: str, t: float = 0):
+    return gap(vid, t)
+
+
+_holes: dict[str, tuple[int, list]] = {}  # film -> (its size, its holes)
+
+
+def holes_of(vid: str) -> list | None:
+    """The stretches a film's file lacks, from its kept index; None until that has been read (its page has it read)."""
+    meta = _idx_meta(vid)
+    if not meta.get("parts"):
+        return None
+    had = _holes.get(vid)
+    if had and had[0] == meta["size"]:
+        return had[1]
+    try:
+        head, tail = (next((_idx_part(vid, a).read_bytes() for a, _ in meta["parts"] if (a == 0) == first), b"") for first in (True, False))
+    except OSError:
+        return None  # (just cleared away)
+    if not head or not (tail or len(head) >= HEAD_MAX):
+        return None  # (still being read)
+    _holes[vid] = (meta["size"], film_holes.of(head, tail))
+    return _holes[vid][1]
+
+
+@router.get("/api/iptv/vod/{vid}/holes")
+def api_holes(vid: str):
+    if not is_vod(vid):
+        raise HTTPException(404)
+    h = holes_of(vid)
+    return {"known": h is not None, "count": len(h or []), "missing": round(sum(b - a for a, b in h or [])),
+            "duration": round((_probe_cache.get(vid) or {}).get("duration") or 0)}
 
 
 @router.post("/api/iptv/vod/{vid}/stop")
@@ -2761,12 +3427,14 @@ def api_stop(vid: str):
         r = _runs.get(vid)
         if r and r.running():
             r.stolen = True
-            r.proc.kill()
+            r.halt()
+    if r:
+        _pool.submit(_shelve, r)
     return {"ok": True}
 
 
 @router.post("/api/iptv/warm/{vid}")
-def api_warm(vid: str, at: float = -1):
+def api_warm(vid: str, at: float = -1, mp4: int = 0):
     """The page of a film or series is open: read the film (or the episode to go on with) ahead, and with
     at >= 0 begin its first pieces from there, so Spela starts at once. Unasked-for pieces stop within a
     minute or so (_upkeep)."""
@@ -2775,11 +3443,12 @@ def api_warm(vid: str, at: float = -1):
 
     def go():
         if at >= 0:
-            warm(vid, at)  # it starts on a guess, and ffmpeg reports the tracks (not while anything else plays)
+            warm(vid, at, mp4)  # it starts on a guess, and ffmpeg reports the tracks (not while anything else plays)
         else:
             warm_up_later(vid)
     _pool.submit(go)
-    return {"ok": True}
+    # go: nothing stands in the way of playing it (as api_play finds), so the player begins at once when it is pressed
+    return {"ok": True, "go": at >= 0 and not (_instead(vid) or _taken(vid) or _other_version(vid) or iptv.in_use(iptv.list_of(vid), but={vid}))}
 
 
 @router.post("/api/iptv/ready")
@@ -2790,8 +3459,11 @@ def api_ready(items: list[dict]):
 
 
 @router.get("/iptv/v/{vid}/index.m3u8")
-def vod_playlist(vid: str, mp4: int = 0):
-    d = play_info(vid)["duration"]
+def vod_playlist(vid: str, mp4: int = 0, at: float = 0, soon: int = 0):
+    """mp4=2: the first pieces from `at` (where the player starts, in seconds) in parts, as a channel's are ("MP4 pieces
+    in parts", iptv.py), and the others whole: a film in parts from end to end is a list of 6 000 for a TV to read.
+    soon: each piece is sent while it is being made (for a player that shows what it has of one)."""
+    d = play_info(vid, soon=True)["duration"]
     if not d:
         raise HTTPException(502, "The film's length is unknown.")
     n = math.ceil(d / SEG)
@@ -2801,6 +3473,18 @@ def vod_playlist(vid: str, mp4: int = 0):
     if mp4 and iptv.mp4_wanted(vid):  # for a TV that unpacks MPEG-TS too slowly (iptv.py, "MP4 pieces")
         q = "?mp4=1"
         lines.append('#EXT-X-MAP:URI="init.mp4"')
+    elif soon:
+        q = "?soon=1"
+    if q == "?mp4=1" and mp4 == 2:
+        first, cut = max(0, min(n - 1, int(at // SEG))), [0.0, 0.25, 0.5, 1.0, 2.0, 4.0]
+        lines[-1] = f'#EXT-X-MAP:URI="init.mp4?n={first}"'
+        for k in range(n):
+            long = min(SEG, d - k * SEG)
+            ends = [c for c in cut if c < long - 0.3] if first <= k < first + 3 else [0.0]
+            for j, a in enumerate(ends):
+                b = ends[j + 1] if j + 1 < len(ends) else 0
+                lines += [f"#EXTINF:{(b or long) - a:.3f},", f"{k}.ts?mp4=2&a={a:g}&b={b:g}"]
+        n = 0
     for k in range(n):
         lines += [f"#EXTINF:{min(SEG, d - k * SEG):.3f},", f"{k}.ts{q}"]
     lines.append("#EXT-X-ENDLIST")
@@ -2828,12 +3512,66 @@ def _piece_key(f: Path) -> str:
     return f"{f}|{f.stat().st_mtime_ns}"  # (a piece is made again when another sound track is chosen)
 
 
+def _heard(flow: "iptv._Flow") -> bool:
+    """Whether a piece being made has sound: known from its first moments (or, without any, when it is whole)."""
+    rest = b""
+    try:
+        for b in flow.read():
+            b = rest + b
+            for i in range(0, len(b) - 187, 188):
+                if b[i] == 0x47 and b[i + 1] & 0x40 and b[i + 3] & 0x10:
+                    k = i + 4 + (b[i + 4] + 1 if b[i + 3] & 0x20 else 0)
+                    if b[k:k + 3] == b"\0\0\1" and 0xC0 <= b[k + 3] <= 0xDF:
+                        return True
+            rest = b[len(b) // 188 * 188:]
+    except (RuntimeError, TimeoutError):
+        return True  # (it broke off: whoever reads it is told)
+    return False
+
+
+def _with_sound(vid: str, n: int, f: "Path | iptv._Flow") -> "Path | iptv._Flow":
+    """Piece n as it can be played: one within a stretch the film lacks is given silence, once it is whole."""
+    r = _runs.get(vid)
+    if not r:
+        return f
+    if not isinstance(f, Path):
+        if n == 0 or not r.path(n - 1).exists() or _heard(f):
+            return f
+        f = piece(vid, n)
+    if f == r.path(n):
+        try:
+            if _sound(r, n) is None:
+                return _silent(r, n)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.info("%s: piece %d stays without sound (%s)", vid, n, type(e).__name__)
+    return f
+
+
+def _in_parts(vid: str, n: int) -> dict:
+    """Piece n being made MP4 in parts, from the first of it ffmpeg writes."""
+    if n < 0:
+        raise HTTPException(404)
+    f = _with_sound(vid, n, piece(vid, n, soon=True))
+    r = _runs.get(vid)
+    key = _parts_key(r, vid, n)
+    if isinstance(f, Path):
+        return iptv._parts_of(key, vid, f.read_bytes)
+    return iptv._parts_of(key, vid, lambda: piece(vid, n).read_bytes(), f)
+
+
 @router.get("/iptv/v/{vid}/init.mp4")
-def vod_init(vid: str):
+def vod_init(vid: str, n: int | None = None):
     """The header the film's MP4 pieces share: that of a piece already made, else of the one being made first
     (asking for any other would move the encoder away from where the player starts)."""
     if not is_vod(vid):
         raise HTTPException(404)
+    if n is not None:  # in parts: the header of the piece the player starts with, once its first moment is made
+        try:
+            return Response(iptv.parts_init(vid, "v", _in_parts(vid, n)), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise iptv._mp4_failed(vid, e)
     r = _runs.get(vid)
     made = sorted(r.dir.glob("s*.ts")) if r else []
     f = made[0] if made else piece(vid, r.first if r else 0)
@@ -2847,10 +3585,23 @@ def vod_init(vid: str):
 
 
 @router.get("/iptv/v/{vid}/{n}.ts")
-def vod_piece(vid: str, n: int, follow: int = 0, mp4: int = 0):
+def vod_piece(vid: str, n: int, follow: int = 0, mp4: int = 0, a: float = 0, b: float = 0, soon: int = 0):
     if not is_vod(vid) or n < 0:
         raise HTTPException(404)
-    f = follow_piece(vid, n) if follow else piece(vid, n)
+    if mp4 == 2:
+        try:
+            body = iptv.parts_piece(vid, "v", _in_parts(vid, n), a, b)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise iptv._mp4_failed(vid, e)
+        return StreamingResponse(body, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+    if soon and not follow:
+        f = _with_sound(vid, n, piece(vid, n, soon=True))
+        if not isinstance(f, Path):
+            return StreamingResponse(f.read(), media_type="video/mp2t", headers={"Cache-Control": "no-store"})
+        return FileResponse(f, media_type="video/mp2t", headers={"Cache-Control": "no-store"})
+    f = follow_piece(vid, n) if follow else _with_sound(vid, n, piece(vid, n))
     if mp4:
         try:
             return Response(iptv.mp4_piece(vid, "v", _piece_key(f), f.read_bytes), media_type="video/mp4",

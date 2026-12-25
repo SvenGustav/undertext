@@ -23,7 +23,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
-from . import config
+from . import brand, config
 
 VW, VH = 1920.0, 1080.0
 WEB = config.STATIC_DIR / "web"
@@ -394,7 +394,7 @@ def _tv_text(size: str) -> str:
     if not m:
         return size
     px = float(m.group(1))
-    return f"{round(px * (1.2 if px <= 24 else 1.12 if px <= 34 else 1.06 if px <= 46 else 1.0), 1):g}px"
+    return f"{round(px * (1.4 if px <= 24 else 1.25 if px <= 34 else 1.12 if px <= 46 else 1.05 if px <= 60 else 1.0), 1):g}px"
 
 
 def convert_css(css: str) -> str:
@@ -554,7 +554,7 @@ def app_css() -> bytes:
 def index_html() -> str:
     """The web app's page with the TV's files around app.js. Every file carries a stamp of its own, so a
     change reaches the TV at its next start (or at once: app.js looks for updates itself)."""
-    html = (WEB / "index.html").read_text(encoding="utf-8")
+    html = brand.page((WEB / "index.html").read_text(encoding="utf-8"))
     v = {name: _stamp(LG / name) for name in ("compat.js", "remote.js", "tv.css")}
     v["app.js"] = _stamp(WEB / "app.js")
     v["app.css"] = hashlib.md5(app_css()).hexdigest()[:10]  # (of what the TV is given: a change in the conversion counts too)

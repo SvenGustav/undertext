@@ -72,9 +72,13 @@ Sport** picks leagues and teams. What was watched is kept in `data/iptv/watched.
 so on, the same match on several channels as one card. It reads the channels' names and the guide, leaves out repeats
 and summaries, and says "Pågår" instead of "Direkt" where the guide doesn't say that it is live. The words for the
 sports and leagues are in `app/sport_world.py`; what is on now is put together by `app/sport_live.py`.
+A guide lists a repeat like the match itself, so it is checked against two public pages, read every 4 to 6 hours and kept in `data/`:
+ESPN's scoreboard (`app/sport_results.py`) and tvmatchen.nu, which also tells the Swedish channel (`app/sport_tv.py`). What neither
+knows is marked "Pågår" and not "Direkt".
 The team lists in `app/iptv_sport.py` are for the 2026–27 season. The photos on the matches come from
-Unsplash and Wikimedia Commons, the badges from TheSportsDB and flags from flagcdn.com: only team names are sent, a few a minute, and the
-pictures are kept in `data/iptv/teams`.
+Unsplash, TheSportsDB and Wikimedia Commons (for football the home team's ground when there is a photo of it), the badges from ESPN's
+team lists (`app/sport_teams.py`, read every two months) and TheSportsDB, and flags from flagcdn.com: only team and league names are
+sent, a few a minute, and the pictures are kept in `data/iptv/teams`.
 
 The bandy photos in `static/web/sport` come from Wikimedia Commons, made smaller, and keep their own licences:
 [Bandy game at Zinkensdamms IP](https://commons.wikimedia.org/wiki/File:Bandy_game_at_Zinkensdamms_IP.jpg) (Erik Lindvall, CC BY-SA 4.0),
@@ -88,7 +92,7 @@ The bandy photos in `static/web/sport` come from Wikimedia Commons, made smaller
 
 Turn on Developer Mode on the TV, then install `undertext-lg-tv.ipk` from the
 [latest release](https://github.com/SvenGustav/undertext/releases/latest) with webOS Dev Manager
-(**Apps → Install**). It shows up as **sven play** and asks for the computer's address the first time.
+(**Apps → Install**). It shows up as **undertext** and asks for the computer's address the first time.
 Developer Mode has to be extended about every 1,000 hours, or the TV removes the app.
 
 The app is a small launcher that opens `http://<computer>:8000/lg/`, so updates to undertext reach the TV
@@ -114,6 +118,8 @@ without reinstalling. To build one with the address built in:
 - **From source** (Windows): `install.ps1` sets up a `.venv` instead, and `scripts\start.ps1` runs the server
   in a window. Stop the background one first: both want the same port.
 - **The log** is `data/server.log`.
+- **Name and logo:** an installation from before the plain undertext look keeps the name and logo sven play. To change,
+  write `undertext` or `sven` in `data/brand.txt` and reload the page.
 - **Sleep:** undertext keeps the computer awake while something plays; otherwise your sleep settings
   apply, and nothing can reach a sleeping computer.
 - **Firewall:** if other devices can't reach it, allow Python on private networks when Windows asks, or run once
@@ -131,8 +137,8 @@ app/opensubs.py, subdl.py, subsource.py, match.py, subtitles.py   subtitle sites
 app/translate.py, hymt.py, translators.py                         opus-mt and Hy-MT3
 app/whisper_live.py, live_channel.py, live_subs.py                Whisper and live channels
 app/live_captions.py                                              SVT's live captions, translated
-app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py, lock.py   IPTV and its parental lock
-app/sport_world.py, sport_live.py                                 sports and leagues from all over, and what is on now
+app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py, sport_teams.py, film_holes.py, lock.py   IPTV and its parental lock
+app/sport_world.py, sport_live.py, sport_results.py, sport_tv.py   sports and leagues from all over, and what is on now
 app/tmdb.py, catalog.py, genres.py, trailers.py                   ratings, themed rows, categories
 app/lgtv.py         the LG TV version at /lg/
 static/web/         the web app (index.html, app.css, app.js); static/lg/ the TV layer; static/tv/ the older LG app

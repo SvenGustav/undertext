@@ -344,7 +344,7 @@ def test_a_channel_begins_to_come_when_the_player_says_it_is_opening_it(two_list
         time.sleep(0.3)  # the provider takes its time
         return media, "http://edge.example/tok1/index.m3u8"
     monkeypatch.setattr(iptv, "_fetch_playlist", fetch)
-    monkeypatch.setattr(iptv, "_segs_ahead", lambda text, final, headers, now, resting="", still=None: begun.append(final))
+    monkeypatch.setattr(iptv, "_segs_ahead", lambda text, final, headers, now, resting="", still=None, parts="": begun.append(final))
     monkeypatch.setattr(iptv, "_seen_pl", {})
     monkeypatch.setattr(iptv, "_ahead_pl", {})
     monkeypatch.setattr(iptv, "_pressed", {})
@@ -361,10 +361,10 @@ def test_a_channel_begins_to_come_when_the_player_says_it_is_opening_it(two_list
     assert begun and not iptv._ahead_going   # its first pieces were begun, and nothing is left waiting
 
 
-def test_a_list_is_asked_one_thing_at_a_time_when_a_channel_starts(two_lists, monkeypatch):
+def test_a_list_is_asked_once_for_the_channel_that_starts(two_lists, monkeypatch):
     """A list gives one connection. The pointer resting on a channel and the press that follows are one question,
-    not two; a channel chosen right after another waits for the first one's answer, and the first one's pieces
-    aren't begun; an address that is the stream itself is asked about once."""
+    not two; a channel chosen right after another is asked for at once (the lists answer one question while another
+    hangs: waiting for it was up to 3 s), and the first one's pieces aren't begun; an address that is the stream itself is asked about once."""
     i = two_lists
     at_once, most, asked, begun = [0], [0], [], []
     media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:40\n#EXTINF:6,\nhttp://edge.example/tok1/a.ts\n"
@@ -380,7 +380,7 @@ def test_a_list_is_asked_one_thing_at_a_time_when_a_channel_starts(two_lists, mo
         at_once[0] -= 1
         return (None, url) if url in plain else (media, "http://edge.example/tok1/index.m3u8")
     monkeypatch.setattr(iptv, "_fetch_playlist", fetch)
-    monkeypatch.setattr(iptv, "_segs_ahead", lambda text, final, headers, now, resting="", still=None:
+    monkeypatch.setattr(iptv, "_segs_ahead", lambda text, final, headers, now, resting="", still=None, parts="":
                         begun.append(resting or (still is None or still())))
     for name in ("_seen_pl", "_ahead_pl", "_pressed", "_not_hls", "_ahead_going"):
         monkeypatch.setattr(iptv, name, {})
@@ -403,7 +403,7 @@ def test_a_list_is_asked_one_thing_at_a_time_when_a_channel_starts(two_lists, mo
         if not iptv._ahead_going:
             break
         time.sleep(0.05)
-    assert most[0] == 1 and asked[-1] == iptv.channels[b]["url"]
+    assert most[0] == 2 and asked[-1] == iptv.channels[b]["url"]
     assert begun == [True]                      # only the pieces of the one that was chosen last
     # an address that is the stream itself
     del asked[:]

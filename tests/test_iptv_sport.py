@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app import iptv, iptv_sport as sport, sport_pics
+from app import iptv, iptv_sport as sport, sport_pics, sport_teams
 
 # Tuesday 15 December 2026, 19:00 in Sweden
 NOW = datetime(2026, 12, 15, 18, 0, tzinfo=timezone.utc).timestamp()
@@ -17,6 +17,8 @@ def tv(monkeypatch, tmp_path):
     monkeypatch.setattr(sport, "_loaded", [True])
     monkeypatch.setattr(sport.time, "time", lambda: NOW)
     monkeypatch.setattr(sport_pics, "_known", {})
+    monkeypatch.setattr(sport_teams, "_state", {"loaded": True, "reading": True})  # (no list is read)
+    monkeypatch.setattr(sport_teams, "_lists", {})
     monkeypatch.setattr(sport_pics, "_queue", [])
     monkeypatch.setattr(sport_pics, "_given", {})
     monkeypatch.setattr(sport_pics, "_loaded", [True])
@@ -214,9 +216,44 @@ def test_matches_keep_their_photo_and_do_not_share_one(tv):
 
 
 def test_every_sport_has_photos():
-    # (the sports from all over, sport_world.py, have none: their cards are a colour and the name, see app.css)
-    world = {w[0] for w in sport.sport_world.WORLD} - {"hb-landslag", "liiga"}
-    assert all(k in sport_pics.PHOTOS or v[0] in sport_pics.PHOTOS for k, v in sport.LEAGUES.items() if k not in world)
+    shown = sport.sport_world.SHOWN
+    assert all(sport_pics.PHOTOS.get(k) or sport_pics.PHOTOS.get(shown.get(k) or v[0]) for k, v in sport.LEAGUES.items())
+
+
+def _list(*teams):
+    return {"sports": [{"leagues": [{"teams": [{"team": {"displayName": a, "shortDisplayName": b, "location": c, "logos": [{"href": f"https://a.espncdn.com/i/{n}.png"}]}}
+                                                for n, (a, b, c) in enumerate(teams)]}]}]}
+
+
+def test_a_league_of_logos_is_known_without_asking_about_each_team(tv):
+    tv([])
+    sport_teams._lists.update({
+        "soccer/eng.1": {"at": NOW, "teams": sport_teams.parse(_list(("Everton", "Everton", "Everton"), ("Newcastle United", "Newcastle", "Newcastle")))},
+        "basketball/nba": {"at": NOW, "teams": sport_teams.parse(_list(("Los Angeles Lakers", "Lakers", "Los Angeles"), ("LA Clippers", "Clippers", "Los Angeles")))}})
+    assert sport_pics.badge("Fotboll", "newcastle united", "Newcastle Utd", "cup") and not sport_pics._queue
+    assert "/i/1.png" in sport_teams.logo("pl", "Fotboll", ["Newcastle United"])
+    assert sport_teams.logo("nba", "Basket", ["Lakers"]) and sport_teams.logo("nba", "Basket", ["Los Angeles"]) is None  # (two teams)
+    assert sport_teams.logo("libertadores", "Fotboll", ["Everton"]) is None  # (Chile's, not Liverpool's)
+
+
+def test_the_home_ground_is_looked_up_after_the_badges(tv, monkeypatch):
+    tv([])
+    assert sport_pics.ground("Fotboll", "sunderland", "Sunderland") is None and sport_pics.ground("Ishockey", "frolunda", "Frölunda") is None
+    sport_pics.badge("Fotboll", "horoya", "Horoya")
+    sport_pics.ground("Fotboll", "paris", "Paris")
+    sport_pics.badge("Fotboll", "roubaix", "Roubaix")
+    assert [len(q) for q in sport_pics._queue] == [4, 3, 3, 4]  # (the first may be being looked up already)
+    sport_pics.ground("Fotboll", "sunderland", "Sunderland")
+    assert len(sport_pics._queue) == 4
+    base = "https://r2.thesportsdb.com/"
+    monkeypatch.setattr(sport_pics, "_ask", lambda what, **p: {"venues": [{"strThumb": base + "street", "strFanart1": base + "pitch"}]})
+    monkeypatch.setattr(sport_pics.net, "get", lambda url, **p: type("R", (), {"status_code": 200, "content": url.encode()})())
+    monkeypatch.setattr(sport_pics, "_green", lambda b: 0.3 if b"pitch" in b else 0.01)
+    got = sport_pics._ground("Fotboll", ["Sunderland"], {"badge": "x", "venue": "1"})
+    assert got["pic"] == base + "pitch" and "badge" not in got
+    k = sport_pics.key("Fotboll", "sunderland")
+    sport_pics._known[k] = {"name": "Sunderland", "at": NOW, "badge": "x"} | got | {"pic_at": sport_pics.time.time()}
+    assert sport_pics.ground("Fotboll", "sunderland", "Sunderland") == f"/api/iptv/photo/team-{k}"
 
 
 def test_every_country_we_know_has_a_flag():

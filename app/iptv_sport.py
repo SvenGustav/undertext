@@ -73,20 +73,20 @@ DEFAULT = [k for k, v in LEAGUES.items() if v[3]]
 
 def norm(name: str) -> str:
     """"Malmö FF" -> "malmo", "HC Davos" -> "davos": how a club is written differs from list to list."""
-    s = (name or "").lower().replace("ø", "o").replace("æ", "ae").replace("ß", "ss").replace("&", " ")
+    s = (name or "").lower().replace("ø", "o").replace("æ", "ae").replace("ß", "ss").replace("ł", "l").replace("đ", "d").replace("ı", "i").replace("&", " ")
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
     words = re.findall(r"[a-z0-9]+", re.sub(r"['’.]", "", s))
     kept = [w for w in words if w not in _DROP]
     return " ".join(kept or words)
 
 
-_DROP = set("fc if ik hc bk ff cf afc ac as sc ssc hf hk bbk ifk cd rc ud sd vfb vfl rb ec bc fk aif the de club hockey ishockey".split())
+_DROP = set("fc if ik hc bk ff cf afc acf ac as sc ssc hf hk bbk ifk cd rc ud sd vfb vfl rb ec bc fk aif the de club hockey ishockey".split())
 
 # Clubs: "name=other name=another". A club keeps one identity however it is written.
 _CLUBS = {
     "pl": "Arsenal|Aston Villa=Villa|Bournemouth|Brentford|Brighton=Brighton Hove Albion|Chelsea|Coventry City=Coventry|Crystal Palace=Palace|Everton|"
           "Fulham|Hull City=Hull|Ipswich Town=Ipswich|Leeds United=Leeds|Liverpool|Manchester City=Man City|Manchester United=Man United=Man Utd|"
-          "Newcastle United=Newcastle|Nottingham Forest=Forest=Nottingham|Sunderland|Tottenham Hotspur=Tottenham=Spurs",
+          "Newcastle United=Newcastle=Newcastle Utd|Nottingham Forest=Forest=Nottingham=Nott'm Forest|Sunderland|Tottenham Hotspur=Tottenham=Spurs",
     "championship": "Birmingham City=Birmingham|Blackburn Rovers=Blackburn|Bolton Wanderers=Bolton|Bristol City|Burnley|Cardiff City=Cardiff|"
                     "Charlton Athletic=Charlton|Derby County=Derby|Lincoln City=Lincoln|Norwich City=Norwich|Middlesbrough|Millwall|Portsmouth|"
                     "Preston North End=Preston|Queens Park Rangers=QPR|Sheffield United|Southampton|Stoke City=Stoke|Swansea City=Swansea|Watford|"
@@ -601,10 +601,13 @@ def _big(now: float, ahead: float) -> list[dict]:
     photos = sport_pics.photos([(m["cid"], m["league"] if m["league"] in sport_pics.PHOTOS else sport_of[m["cid"]]) for m, _ in out])
 
     def badges(m: dict) -> list[str]:
-        both = [sport_pics.badge(sport_of[m["cid"]], team_id(m["league"], t), t) for t in (m["a"], m["b"])] if m["b"] else []
-        return both if all(both) else []
+        both = [sport_pics.badge(sport_of[m["cid"]], team_id(m["league"], t), t, m["league"]) or "" for t in (m["a"], m["b"])] if m["b"] else []
+        return both if any(both) else []
 
-    return [{"photo": photos.get(m["cid"]), "badges": badges(m), "id": m["cid"], "title": m["title"], "a": m["a"], "b": m["b"], "sport": LEAGUES[m["league"]][0], "slug": sport_world.slug(sport_world.SHOWN.get(m["league"]) or LEAGUES[m["league"]][0]), "league": _short(m["league"], m["a"], m["b"]),
+    def photo(m: dict) -> str | None:
+        return (sport_pics.ground(sport_of[m["cid"]], team_id(m["league"], m["a"]), m["a"]) if m["b"] else None) or photos.get(m["cid"])
+
+    return [{"photo": photo(m), "badges": badges(m), "id": m["cid"], "title": m["title"], "a": m["a"], "b": m["b"], "sport": LEAGUES[m["league"]][0], "slug": sport_world.slug(sport_world.SHOWN.get(m["league"]) or LEAGUES[m["league"]][0]), "league": _short(m["league"], m["a"], m["b"]),
              "start": m["start"], "stop": m["stop"], "live": m["start"] <= now, "mine": mine, "where": m["copies"][0][1], "copies": len(m["copies"]),
              "channels": [x for x, _ in m["copies"]]} for m, mine in out]
 

@@ -456,7 +456,7 @@
         return;
       }
       exitArmed = Date.now();
-      toast('Tryck Tillbaka igen för att stänga sven play');
+      toast('Tryck Tillbaka igen för att stänga ' + (window.BRAND || 'undertext'));
       return;
     }
     history.back();

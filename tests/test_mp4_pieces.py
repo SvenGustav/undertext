@@ -103,7 +103,7 @@ def test_a_piece_is_downloaded_and_made_once_for_all_who_ask(monkeypatch):
 
 
 def test_a_film_asked_as_mp4(monkeypatch):
-    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"duration": 20.5})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid, **k: {"duration": 20.5})
     text = iptv_vod.vod_playlist("vod-0a1b2c3d-m1", 1).body.decode().splitlines()
     assert '#EXT-X-MAP:URI="init.mp4"' in text and text.index('#EXT-X-MAP:URI="init.mp4"') < text.index("#EXTINF:6.000,")
     assert [l for l in text if l and not l.startswith("#")] == ["0.ts?mp4=1", "1.ts?mp4=1", "2.ts?mp4=1", "3.ts?mp4=1"]

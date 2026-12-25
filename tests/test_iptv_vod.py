@@ -54,7 +54,7 @@ def test_ids():
 
 
 def test_playlist_covers_the_film(monkeypatch):
-    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"duration": 20.5})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid, **k: {"duration": 20.5})
     text = iptv_vod.vod_playlist("vod-0a1b2c3d-m1").body.decode()
     assert "#EXT-X-PLAYLIST-TYPE:VOD" in text and text.rstrip().endswith("#EXT-X-ENDLIST")
     assert [l for l in text.splitlines() if l.startswith("#EXTINF")] == ["#EXTINF:6.000,"] * 3 + ["#EXTINF:2.500,"]
@@ -225,7 +225,7 @@ def test_the_same_film_in_the_other_list(monkeypatch):
 def test_a_film_plays_from_the_other_list_only_while_its_own_is_down(monkeypatch):
     _two_lists(monkeypatch)
     monkeypatch.setattr(iptv_vod, "stop_others", lambda vid: None)
-    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"stream": vid})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid, **k: {"stream": vid})
     monkeypatch.setattr(iptv_vod, "film_info", lambda vid: {"id": vid})
     assert iptv_vod.api_play(f"vod-{A}-m1") == {"stream": f"vod-{A}-m1"}
     assert iptv_vod.api_film(f"vod-{A}-m1")["id"] == f"vod-{A}-m1"
@@ -312,7 +312,7 @@ def test_each_list_serves_a_viewer_of_its_own(monkeypatch):
     _two_lists(monkeypatch)
     monkeypatch.setattr(iptv, "channels", {"iptv-0000000001": {"id": "iptv-0000000001", "source": A, "name": "SVT1", "group": "Sweden"}})
     monkeypatch.setattr(iptv, "_using", {})
-    monkeypatch.setattr(iptv_vod, "play_info", lambda vid: {"stream": vid})
+    monkeypatch.setattr(iptv_vod, "play_info", lambda vid, **k: {"stream": vid})
 
     class Run:
         def __init__(self, vid):
@@ -321,7 +321,7 @@ def test_each_list_serves_a_viewer_of_its_own(monkeypatch):
         def running(self):
             return not self.dead
 
-        def kill(self):
+        def halt(self):
             self.dead = True
     runs = {v: Run(v) for v in (f"vod-{A}-m2", f"vod-{B}-m9", f"vod-{A}-m3")}
     monkeypatch.setattr(iptv_vod, "_runs", runs)
@@ -472,8 +472,50 @@ def test_a_film_s_copies_are_one_film_in_search_with_its_versions_on_its_page(mo
     assert all(v["list"] == "" for v in vs) and not any(v["refused"] for v in vs)   # (no two look the same: no list named)
     assert [v["id"] for v in iptv_vod.versions(f"vod-{A}-m5")] == [f"vod-{A}-m5"]   # (one copy: its page shows no versions)
 
+    # SVT's page for a film it hasn't got yet plays the nearest copy, not just the newest one
+    monkeypatch.setattr(iptv_vod, "_poster", lambda k, m: ("", 0))
+    assert iptv_vod.copy_of("movie", 245)["id"] == f"vod-{A}-m4"
+
     # its list refused the Italian copy: the next ask for it gets another (a free one, not refused itself)
     assert iptv_vod._other_version(f"vod-{B}-m3") is None
     iptv_vod._refused[f"vod-{B}-m3"] = __import__("time").time()
     assert iptv_vod._other_version(f"vod-{B}-m3") == f"vod-{A}-m4"
     assert [v["refused"] for v in iptv_vod.versions(f"vod-{B}-m3") if v["id"] == f"vod-{B}-m3"] == [True]
+
+
+def test_a_file_too_small_for_its_film_is_said_to_be_broken(monkeypatch):
+    small, whole = "vod-0a0a0a0a-m1", "vod-0a0a0a0a-m2"
+    for name in ("_stubs", "_refused"):
+        monkeypatch.setattr(iptv_vod, name, {})
+    monkeypatch.setattr(iptv_vod, "_probe_cache", {small: {"duration": 5587.0}, whole: {"duration": 5587.0}})
+    monkeypatch.setattr(iptv_vod, "_raw_size", {small: 50_000_000, whole: 700_000_000})
+    assert iptv_vod._is_stub(small) and not iptv_vod._is_stub(whole) and not iptv_vod._is_stub("vod-0a0a0a0a-m3")
+    iptv_vod._raw_size.clear()  # (forgotten after a while: that the file is broken isn't)
+    assert iptv_vod._is_stub(small)
+    monkeypatch.setattr(iptv_vod, "versions", lambda *a, **k: [])
+    monkeypatch.setattr(iptv_vod, "_taken", lambda vid: None)
+    with pytest.raises(iptv_vod.HTTPException) as e:
+        iptv_vod.api_play(small)
+    assert e.value.status_code == 502 and "trasig" in e.value.detail
+
+
+def test_a_file_that_is_not_there_is_not_asked_for_over_and_over(monkeypatch):
+    vid = "vod-0a0a0a0a-e1-s1"
+    monkeypatch.setattr(iptv_vod, "_strikes", {})
+    for said in ("Server returned 403 Forbidden", "Server returned 400 Bad Request", "Server returned 400 Bad Request"):
+        iptv_vod._strike(vid, said)
+    assert not iptv_vod._struck_out(vid)   # (403 is said by a busy list too: it counts half)
+    iptv_vod._strike(vid, "Server returned 403 Forbidden")
+    assert iptv_vod._struck_out(vid)
+    monkeypatch.setattr(iptv_vod, "_instead", lambda v: None)
+    monkeypatch.setattr(iptv_vod, "_taken", lambda v: None)
+    monkeypatch.setattr(iptv_vod, "_other_version", lambda v: None)
+    with pytest.raises(iptv_vod.HTTPException) as e:
+        iptv_vod.api_play(vid)
+    assert e.value.status_code == 502
+    monkeypatch.setattr(iptv_vod.iptv, "using", lambda v: None)
+    with pytest.raises(iptv_vod.HTTPException) as e:
+        iptv_vod.piece(vid, 0)
+    assert e.value.status_code == 410   # (what the player stops at)
+    iptv_vod._strikes[vid] = [(t - 61, n) for t, n in iptv_vod._strikes[vid]]
+    assert not iptv_vod._struck_out(vid)

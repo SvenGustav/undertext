@@ -1,4 +1,4 @@
-/* sven play – web app (mouse, scroll, touch). Dark, image-led, Netflix/SVT Play style. */
+/* undertext – web app (mouse, scroll, touch). Dark, image-led, Netflix/SVT Play style. */
 :root {
   --bg: #0f1012;
   --bg2: #17191c;
@@ -45,7 +45,7 @@ img { display: block; }
   transition: background .3s ease, box-shadow .3s ease;
 }
 #top.solid { background: rgba(15,16,18,.97); box-shadow: 0 1px 0 var(--line); }
-/* The sven play logo (static/web/brand/logo.png): "sven" in white and the green play mark. */
+/* The logo: static/web/brand/logo.png, or sven play's (app/brand.py). Both are 160 px high, with the word in the middle. */
 .logo { display: block; flex: 0 0 auto; line-height: 0; }
 .logo img { display: block; height: clamp(56px, 3.8vw, 68px); width: auto; }
 #nav { display: flex; gap: clamp(12px, 2vw, 30px); }
@@ -623,6 +623,7 @@ img { display: block; }
 .vod-ver.off { color: #888; }
 .vod-kicker { display: inline-block; color: var(--accent); font-size: 14px; font-weight: 750; letter-spacing: 1.4px; text-transform: uppercase; margin-bottom: 10px; }
 .vod-kicker:hover { color: #fff; }
+.vod-holes { font-size: clamp(15px, 1vw, 20px); color: #ffd27a; margin: 0 0 14px; }
 .vod-tagline { font-size: clamp(16px, 1.1vw, 21px); font-style: italic; color: #d4d8dc; margin: -4px 0 14px; }
 .vod-credits { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 22px 0 0; font-size: 15px; max-width: 720px; }
 .vod-credits dt { color: var(--faint); }
@@ -708,9 +709,10 @@ img { display: block; }
 /* matches and usual programmes on the start page */
 .match .thumb, .usual .thumb { background: #20262b; }
 .match-face { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
-.match-face > img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; filter: brightness(.82) saturate(.9); }
+.match-face > img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; filter: brightness(.9); }
 .match-badges { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; gap: 13%;
-  background: rgba(8,10,13,.38); }
+  background: rgba(8,10,13,.26); }
+.match-badges span { width: 25%; text-align: center; font-size: 26px; font-weight: 750; letter-spacing: .02em; color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.7); }
 .match-badges img { width: 25%; height: 46%; object-fit: contain; filter: drop-shadow(0 2px 6px rgba(0,0,0,.6)); }
 .match .card-sub b { color: var(--text); font-weight: 700; margin-right: 8px; }
 .match .card-sub b.match-live { color: #ff4d64; }
@@ -721,6 +723,9 @@ img { display: block; }
 .match-face.sp-cricket { --sp: 60; } .match-face.sp-baseboll { --sp: 15; } .match-face.sp-dart-och-snooker { --sp: 280; } .match-face.sp-simning { --sp: 195; }
 .match-face[class*=" sp-"] { background: hsl(var(--sp, 215), 26%, 21%); }
 .sp-name { position: absolute; left: 14px; right: 14px; bottom: 12px; font-size: 20px; font-weight: 700; line-height: 1.15; color: rgba(255,255,255,.86); }
+.sp-icon { position: absolute; top: 14%; right: 9%; width: 34%; color: hsl(var(--sp, 215), 30%, 40%); }
+.match-face .sp-icon { display: block; }
+.match-face .sp-icon svg { display: block; width: 100%; height: auto; fill: currentColor; }
 .sport-chips { flex-wrap: wrap; margin: 0 var(--pad) 22px; }
 .sport-chips button { flex: 0 0 auto; padding: 0 16px; }
 .sport-page .page-lead { margin: 0 var(--pad); }

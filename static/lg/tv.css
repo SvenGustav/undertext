@@ -33,8 +33,8 @@ body { height: 100%; overflow: visible; }
 .card.person, .grid.faces-grid > .card { width: 158px; margin-right: 10px; }
 .person .thumb { width: 110px; height: 110px; }
 .person.firm .thumb { width: 132px; }
-.person .card-title { font-size: 21px; }
-.person .card-sub { font-size: 18px; }
+.person .card-title { font-size: 28px; }
+.person .card-sub { font-size: 24px; }
 
 .channels { display: flex; flex-wrap: wrap; }
 .channels > * { width: 581.33px; margin: 0 24px 24px 0; }
@@ -53,16 +53,16 @@ body { height: 100%; overflow: visible; }
 
 /* Kanaler (IPTV): side list and channel list */
 .iptv-body { display: flex; align-items: flex-start; }
-.iptv-side { width: 360px; flex: none; margin-right: 36px; max-height: 860px; overflow-y: auto; background: #181a1d; padding: 8px; }
+.iptv-side { width: 400px; flex: none; margin-right: 36px; max-height: 860px; overflow-y: auto; background: #181a1d; padding: 8px; }
 /* The list of groups, read from the sofa: white text, bigger, countries as clear headings, the group shown in white. */
 .iptv-side { display: block; }
-.iptv-side-item { display: block; position: relative; width: 100%; box-sizing: border-box; color: #f1f2f4; font-size: 23px; line-height: 28px; padding: 13px 76px 13px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.iptv-side-item { display: block; position: relative; width: 100%; box-sizing: border-box; color: #f1f2f4; font-size: 30px; line-height: 36px; padding: 14px 86px 14px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .iptv-side-item .flag { margin-right: 10px; }
-.iptv-side-item::after { position: absolute; right: 14px; top: 13px; color: #b9bec5; font-size: 19px; }
-.iptv-side-sub { font-size: 22px; padding: 11px 76px 11px 30px; }
-.iptv-side-sub::after { top: 11px; }
-.iptv-side-country { font-size: 25px; margin-top: 16px; border-top: 2px solid #3a3f46; padding-top: 16px; }
-.iptv-side-title { color: #b9bec5; font-size: 17px; }
+.iptv-side-item::after { position: absolute; right: 14px; top: 14px; color: #b9bec5; font-size: 25px; }
+.iptv-side-sub { font-size: 28px; padding: 12px 86px 12px 30px; }
+.iptv-side-sub::after { top: 12px; }
+.iptv-side-country { font-size: 32px; margin-top: 16px; border-top: 2px solid #3a3f46; padding-top: 16px; }
+.iptv-side-title { color: #b9bec5; font-size: 23px; }
 .iptv-side-item.on, .iptv-side-item.on::after { background: #fff; color: #000; }
 .iptv-side-item:focus { outline: 4px solid #fff; outline-offset: -4px; background: #3a3f46; color: #fff; }
 .iptv-side-item.on:focus { background: #fff; color: #000; outline: 4px solid #22c322; }
@@ -70,7 +70,7 @@ body { height: 100%; overflow: visible; }
 .iptv-list { flex: 1; }
 /* The channel list on the TV. Every row is the same height: only those on the screen are drawn, and the page's
    length is counted from it (PITCH in app.js is this height and the gap). And every part of a row has its place
-   written out, in the 1396 px the list is wide there: boxes that size themselves by their content (flex) are the
+   written out, in the 1356 px the list is wide there: boxes that size themselves by their content (flex) are the
    slowest thing this browser lays out, and a row had seven. */
 .iptv-list.win { display: block; }
 .iptv-list.win .iptv-row { display: block; position: relative; height: 81px; margin: 0 0 6px; padding: 0; box-sizing: border-box; overflow: hidden; }
@@ -78,9 +78,9 @@ body { height: 100%; overflow: visible; }
 .iptv-list.win .iptv-row > * { position: absolute; margin: 0; }
 .iptv-list.win .iptv-row > .iptv-logo { display: block; left: 14px; top: 13px; width: 96px; height: 54px; line-height: 54px; text-align: center; }
 .iptv-list.win .iptv-row > .iptv-num { left: 126px; top: 28px; width: 44px; height: 24px; line-height: 24px; }
-.iptv-list.win .iptv-row > .iptv-main { left: 186px; top: 7px; width: 598px; height: 68px; }
+.iptv-list.win .iptv-row > .iptv-main { left: 186px; top: 7px; width: 560px; height: 68px; }
 .iptv-list.win .iptv-row.bare > .iptv-main { top: 12px; }
-.iptv-list.win .iptv-row > .iptv-next { left: 800px; top: 28px; width: 427px; height: 24px; line-height: 24px; }
+.iptv-list.win .iptv-row > .iptv-next { left: 762px; top: 28px; width: 392px; height: 24px; line-height: 24px; }
 .iptv-list.win .iptv-row > .iptv-btn { display: block; right: 78px; top: 20px; height: 40px; line-height: 38px; }
 .iptv-list.win .iptv-row > span { display: none; }
 .iptv-list.win .iptv-row > .iptv-star { right: 14px; top: 18px; width: 48px; height: 44px; }
@@ -122,8 +122,9 @@ body { height: 100%; overflow: visible; }
 .eval-heard > * + * { margin-left: 18px; }
 
 /* subtitles: the three sizes */
-#player.sub-s #subs span { font-size: 36px; }
-#player.sub-l #subs span { font-size: 60px; }
+#subs span { font-size: 58px; }
+#player.sub-s #subs span { font-size: 46px; }
+#player.sub-l #subs span { font-size: 74px; }
 
 /* ------------------------------------------------------------ the focus mark */
 a:focus, button:focus, input:focus, select:focus, [tabindex]:focus { outline: 3px solid #fff; outline-offset: 3px; }

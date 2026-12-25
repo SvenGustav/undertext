@@ -118,7 +118,15 @@ _nothing = lambda *a, **kw: None  # noqa: E731
 whisper_live.preload = _nothing
 iptv._upkeep = _nothing                 # (refreshing the lists and their guides)
 iptv_vod._upkeep = _nothing
-iptv_vod._shelf_start = _nothing        # (films read ahead while idle: a list's connection)
+
+def _shelf_hooks() -> None:
+    """No films read ahead while idle (that takes a list's connection), but what makes a film give way is kept as on the
+    real server: without it, a film went on being read after another screen had taken its list."""
+    iptv.claims += [iptv_vod.shelf_yield, iptv_vod.film_yield]
+    iptv.taken_hooks.append(iptv_vod.stop_others)
+
+
+iptv_vod._shelf_start = _shelf_hooks
 iptv_vod._adult_keep_up = _nothing
 main.check_opensubs = _nothing
 main.keep_awake_loop = _nothing

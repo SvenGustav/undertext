@@ -3,14 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sven play</title>
+<title>undertext</title>
+<script>window.BRAND = 'undertext';  /* (app/brand.py) */</script>
 <link rel="icon" href="/brand/favicon.png" type="image/png">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#0f1012">
 <script>/* the start page's data, asked for while the styles and app.js load */
 if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/home': fetch('/api/browse/home'), '/api/iptv/vod/rows': fetch('/api/iptv/vod/rows') }; }</script>
-<link rel="stylesheet" href="app.css?v=20261230k">
+<link rel="stylesheet" href="app.css?v=20261230z">
 <link rel="preconnect" href="https://www.youtube-nocookie.com">
 <link rel="preconnect" href="https://i.ytimg.com">
 <link rel="preconnect" href="https://image.tmdb.org">
@@ -18,7 +19,7 @@ if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/ho
 </head>
 <body>
 <header id="top">
-  <a class="logo" href="#/"><img src="/brand/logo.png" alt="sven play – Start" width="342" height="160"></a>
+  <a class="logo" href="#/"><img src="/brand/logo.png" alt="undertext – Start" width="471" height="160"></a>
   <nav id="nav">
     <a href="#/" data-nav="home">Start</a>
     <a href="#/kategorier" data-nav="categories">Kategorier</a>
@@ -76,6 +77,6 @@ if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/ho
 
 <div id="toast" class="hidden"></div>
 <script src="/tv/lib/hls.min.js"></script>
-<script src="app.js?v=20261230k"></script>
+<script src="app.js?v=20261230z"></script>
 </body>
 </html>

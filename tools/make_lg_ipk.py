@@ -25,16 +25,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "se.hemma.svengustav"
-VERSION = "1.1.2"  # (a new version makes the TV show a new icon)
-TITLE = "sven play"
-BRAND = ROOT / "static" / "web" / "brand"
+VERSION = "1.1.3"  # (a new version makes the TV show a new icon)
+PICTURES = ROOT / "static" / "web" / "brand"
+LOOKS = {"undertext": ("undertext", PICTURES), "sven": ("sven play", PICTURES / "sven")}  # name, pictures (as in app/brand.py)
 
 LAUNCHER = r"""<!DOCTYPE html>
 <html lang="sv">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=1920, user-scalable=no">
-<title>sven play</title>
+<title>__NAME__</title>
 <style>
 html, body { margin: 0; height: 100%; background: #0f1012; color: #f4f5f6; font-family: "LG Smart UI", "Museo Sans", Helvetica, Arial, sans-serif; overflow: hidden; }
 #box { position: absolute; left: 0; right: 0; top: 34%; text-align: center; }
@@ -51,7 +51,7 @@ input:focus { border-color: #fff; outline: none; }
 </head>
 <body>
 <div id="box">
-  <img class="logo" src="logo.png" alt="sven play">
+  <img class="logo" src="logo.png" alt="__NAME__">
   <div id="msg">Ansluter till datorn…</div>
   <div id="edit" class="hidden"><input id="addr" type="text" autocomplete="off"></div>
   <div id="btns" class="btns hidden"><button id="retry">Försök igen</button><button id="change">Ändra adress</button></div>
@@ -78,7 +78,7 @@ input:focus { border-color: #fff; outline: none; }
     say('Ansluter till datorn (' + s.replace(/^https?:\/\//, '') + ')…');
     function fail() {
       if (done) { return; } done = true; clearTimeout(giveUp); im.onload = im.onerror = null;
-      say('Hittar inte sven play på datorn (' + s.replace(/^https?:\/\//, '') + '). Är datorn på, och servern igång? Försöker igen var tionde sekund.');
+      say('Hittar inte __NAME__ på datorn (' + s.replace(/^https?:\/\//, '') + '). Är datorn på, och servern igång? Försöker igen var tionde sekund.');
       buttons(true);
       timer = setTimeout(connect, 10000);
     }
@@ -136,9 +136,9 @@ def lan_server() -> str:
     return f"http://{ip}:8000"
 
 
-def icon(size: int) -> bytes:
-    """The app's icon (the red play mark on dark), made from the logo by hand: static/web/brand/icon-<size>.png."""
-    return (BRAND / f"icon-{size}.png").read_bytes()
+def icon(size: int, look: str = "undertext") -> bytes:
+    """The app's icon, made from the logo by hand: static/web/brand/icon-<size>.png."""
+    return (LOOKS[look][1] / f"icon-{size}.png").read_bytes()
 
 
 def tar_gz(files: dict[str, bytes], dirs: list[str]) -> bytes:
@@ -168,31 +168,33 @@ def ar(members: list[tuple[str, bytes]]) -> bytes:
     return bytes(out)
 
 
-def build(server: str, dist: Path | None = None) -> Path:
+def build(server: str, dist: Path | None = None, look: str = "undertext") -> Path:
+    title, pictures = LOOKS[look]
+    page = LAUNCHER.replace("__SERVER__", server).replace("__NAME__", title)
     appinfo = {
         "id": APP_ID, "version": VERSION, "vendor": "Privat", "type": "web", "main": "index.html",
-        "title": TITLE, "icon": "icon.png", "largeIcon": "largeIcon.png", "bgColor": "#0f1012",
+        "title": title, "icon": "icon.png", "largeIcon": "largeIcon.png", "bgColor": "#0f1012",
         "resolution": "1920x1080", "disableBackHistoryAPI": True, "splashBackground": "splash.png",
         "iconColor": "#0f1012",
     }
     app = {
         "appinfo.json": json.dumps(appinfo, indent=2).encode(),
-        "index.html": LAUNCHER.replace("__SERVER__", server).encode("utf-8"),
-        "icon.png": icon(80),
-        "largeIcon.png": icon(130),
-        "splash.png": (BRAND / "splash.png").read_bytes(),
-        "logo.png": (BRAND / "logo.png").read_bytes(),
+        "index.html": page.encode("utf-8"),
+        "icon.png": icon(80, look),
+        "largeIcon.png": icon(130, look),
+        "splash.png": (pictures / "splash.png").read_bytes(),
+        "logo.png": (pictures / "logo.png").read_bytes(),
     }
     base = f"./usr/palm/applications/{APP_ID}/"
     files = {base + k: v for k, v in app.items()}
-    pkginfo = {"app": APP_ID, "id": APP_ID, "loc_name": TITLE, "package_format_version": 2,
+    pkginfo = {"app": APP_ID, "id": APP_ID, "loc_name": title, "package_format_version": 2,
                "vendor": "Privat", "version": VERSION}
     files[f"./usr/palm/packages/{APP_ID}/packageinfo.json"] = json.dumps(pkginfo, indent=2).encode()
     dirs = ["./", "./usr/", "./usr/palm/", "./usr/palm/applications/", base,
             "./usr/palm/packages/", f"./usr/palm/packages/{APP_ID}/"]
     size_kb = max(1, sum(len(v) for v in files.values()) // 1024)
     control = (f"Package: {APP_ID}\nVersion: {VERSION}\nSection: misc\nPriority: optional\nArchitecture: all\n"
-               f"Installed-Size: {size_kb}\nMaintainer: Privat <noreply@localhost>\nDescription: {TITLE}\n"
+               f"Installed-Size: {size_kb}\nMaintainer: Privat <noreply@localhost>\nDescription: {title}\n"
                f"webOS-Package-Format-Version: 2\nwebOS-Packager-Version: x.y.x\n").encode()
     ipk = ar([("debian-binary", b"2.0\n"),
               ("control.tar.gz", tar_gz({"./control": control}, ["./"])),
@@ -201,7 +203,7 @@ def build(server: str, dist: Path | None = None) -> Path:
     dist.mkdir(parents=True, exist_ok=True)
     path = dist / f"{APP_ID}_{VERSION}_all.ipk"
     path.write_bytes(ipk)
-    (dist / "lg-launcher-preview.html").write_text(LAUNCHER.replace("__SERVER__", server), encoding="utf-8")
+    (dist / "lg-launcher-preview.html").write_text(page, encoding="utf-8")
     return path
 
 
@@ -209,7 +211,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", default=None, help="the PC's address, e.g. http://192.168.1.20:8000")
     ap.add_argument("--ask", action="store_true", help="no address built in: the TV asks for it at the first start")
+    ap.add_argument("--look", choices=list(LOOKS), default="undertext", help="the name and logo it has on the TV")
     a = ap.parse_args()
     srv = "" if a.ask else (a.server or lan_server()).rstrip("/")
-    p = build(srv)
+    p = build(srv, look=a.look)
     print(f"{p}  ({p.stat().st_size // 1024} KB), " + (f"opens {srv}/lg/" if srv else "asks for the address"))

@@ -95,7 +95,7 @@ def test_version_changes_with_any_tv_file(monkeypatch):
 
 def test_text_is_a_step_bigger_on_the_tv():
     css = lgtv.convert_css(".a{font-size:16px} .b{font-size:20px;height:20px} .c{font-size:80px} #subs span{font-size:46px} .d{font-size:1.2em}")
-    assert ".a{font-size:19.2px}" in css and ".b{font-size:24px;height:20px}" in css  # (only text grows, not boxes)
+    assert ".a{font-size:22.4px}" in css and ".b{font-size:28px;height:20px}" in css  # (only text grows, not boxes)
     assert ".c{font-size:80px}" in css and "#subs span{font-size:46px}" in css and ".d{font-size:1.2em}" in css
 
 

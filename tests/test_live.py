@@ -44,9 +44,12 @@ class FakeResp:
         self.text, self.content, self.status_code = text, content, 200
 
 
-def test_live_cues_are_wall_clock(monkeypatch):
+@pytest.mark.parametrize("breaks", [(), ("105", "107")])  # (pieces that break off once: asked for again)
+def test_live_cues_are_wall_clock(monkeypatch, breaks):
     """Cues come out in Unix seconds, matching the segments' PROGRAM-DATE-TIME."""
     state = {"first": 100}
+
+    broken = []
 
     class FakeClient:
         def __init__(self, *a, **k):
@@ -63,6 +66,9 @@ def test_live_cues_are_wall_clock(monkeypatch):
                 state["first"] += 1  # the window slides a segment per refresh
                 return FakeResp(text=playlist(state["first"], 8))
             seq = url.rsplit("-", 1)[-1].split(".")[0]
+            if seq in breaks and seq not in broken:
+                broken.append(seq)
+                raise lc.httpx.RemoteProtocolError("peer closed connection")
             return FakeResp(content=(seq + ",").encode() if seq.isdigit() else b"")
 
     def fake_decode(data):  # 3.2 s of audio per fragment
@@ -87,7 +93,7 @@ def test_live_cues_are_wall_clock(monkeypatch):
         time.sleep(0.05)
     ch.stop()
     snap = ch.snapshot()
-    assert snap["error"] is None
+    assert snap["error"] is None and broken == list(breaks)
     a, b = snap["covered"][0]
     # Starts at the segment the viewer is in, and is one unbroken stretch.
     assert abs(a - (T0 + 4 * 3.2)) < 0.01

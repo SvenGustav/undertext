@@ -1,6 +1,16 @@
+import tempfile
+from pathlib import Path
+
 import pytest
 
-from app import kept, searches
+from app import brand, kept, searches
+
+# (For the whole run, and not only in each test: a thread that outlived its test found the real files between two tests,
+# and the next test's notes went into data/kept.db.)
+_dir = tempfile.TemporaryDirectory(prefix="svt-tests-", ignore_cleanup_errors=True)  # (gone when the run ends)
+_away = Path(_dir.name)
+kept.DB_FILE, searches.DB_FILE = _away / "kept.db", _away / "searches.db"
+brand.FILE = _away / "brand.txt"
 
 
 @pytest.fixture(autouse=True)

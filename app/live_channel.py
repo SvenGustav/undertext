@@ -33,6 +33,7 @@ log = logging.getLogger("live")
 CHANNEL_RE = re.compile(r"^(ch-[a-z0-9]+|iptv-[0-9a-f]{10})$")  # SVT's channels, and IPTV ones (iptv.py)
 IDLE_STOP = 60     # stop a minute after the last player asked
 KEEP = 20 * 60     # keep the last 20 minutes of cues
+BROKE_MAX = 60     # s of pieces that break off, one after another, before it gives up for a while
 LO, HI = 4.0, 9.0  # chunk length range in seconds
 
 
@@ -212,7 +213,7 @@ class LiveChannel:
             audio_url = live_audio_url(self.channel)
             log.info("%s: following %s from %s", self.channel, audio_url, time.strftime("%X", time.localtime(start)))
             init = b""
-            complained = 0.0
+            complained = broke = 0.0
             next_seq: int | None = None
             buf = np.empty(0, dtype=np.float32)
             buf_start: float | None = None
@@ -244,10 +245,19 @@ class LiveChannel:
                         time.sleep(1)
                         continue
                     got = []
-                    for s in new:  # (one by one: leaving the channel stops it between pieces)
-                        if stop.is_set():
-                            break
-                        got.append(c.get(s.url).content)
+                    try:
+                        for s in new:  # (one by one: leaving the channel stops it between pieces)
+                            if stop.is_set():
+                                break
+                            got.append(c.get(s.url).content)
+                    except httpx.HTTPError as e:  # (a piece that broke off: the list's connection was needed for something else)
+                        broke = broke or time.time()
+                        if time.time() - broke > BROKE_MAX:
+                            raise
+                        log.info("%s: a piece broke off (%s), asked for again", self.channel, type(e).__name__)
+                        stop.wait(1.0)
+                        continue
+                    broke = 0.0
                     if stop.is_set():
                         break
                     pcm = decode(init + b"".join(got))

@@ -124,6 +124,7 @@ def test_recommended_rows_take_turns(monkeypatch):
     assert rows[0]["title"] == "Rekommenderat för dig"
     assert [x["path"] for x in rows[0]["items"][:4]] == ["/a0", "/b0", "/a1", "/b1"]
     assert [r["title"] for r in rows[1:]] == ["Eftersom du såg A", "Eftersom du såg B"]
+    assert [r["title"] for r in main.browse_recommended("/a,/nothing")] == ["Eftersom du såg A"]  # not the same row twice
 
 
 def test_preview_prefers_trailer_then_excerpt(monkeypatch):

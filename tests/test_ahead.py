@@ -181,7 +181,7 @@ def test_transcriber_reads_pieces_made_ahead_before_the_player_asks(tmp_path, mo
 
 
 def test_transcriber_playlist_starts_where_the_player_is(tmp_path, monkeypatch):
-    monkeypatch.setattr(V, "play_info", lambda vid: {"duration": 600.0})
+    monkeypatch.setattr(V, "play_info", lambda vid, **k: {"duration": 600.0})
     monkeypatch.setattr(V, "_runs", {})
     full = V.vod_audio_playlist(FILM).body.decode()
     assert "#EXT-X-MEDIA-SEQUENCE:0" in full and "\n0.ts?follow=1" in full

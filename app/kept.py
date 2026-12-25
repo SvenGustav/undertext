@@ -22,23 +22,24 @@ _at: str = ""
 
 def _con() -> sqlite3.Connection:
     global _db, _at
-    if _db is None or _at != str(DB_FILE):  # (a test's own file)
+    path = DB_FILE  # (read once: changed between opening it and noting its name, one test's notes went into another file)
+    if _db is None or _at != str(path):  # (a test's own file)
         if _db is not None:
             _db.close()
             _db = None
-        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            db = _open(DB_FILE)
+            db = _open(path)
         except sqlite3.OperationalError:  # (locked just now: tried again by the next asker)
             raise
         except sqlite3.DatabaseError:     # not a database any more: put aside, and begun anew
-            for f in (DB_FILE, DB_FILE.with_name(DB_FILE.name + "-wal"), DB_FILE.with_name(DB_FILE.name + "-shm")):
+            for f in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
                 try:
                     f.replace(f.with_name(f.name + ".bad"))
                 except OSError:
                     pass
-            db = _open(DB_FILE)
-        _db, _at = db, str(DB_FILE)  # (only once it is whole: a half-made one would fail every ask until a restart)
+            db = _open(path)
+        _db, _at = db, str(path)  # (only once it is whole: a half-made one would fail every ask until a restart)
     return _db
 
 
