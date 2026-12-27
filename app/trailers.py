@@ -5,12 +5,11 @@ Looked up once per title and kept on disk for a week, misses included, so a hove
 TMDB request the first time and nothing after that."""
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
 
-from . import config
+from . import config, disk
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger(__name__)
@@ -28,19 +27,11 @@ def _load() -> None:
     if _loaded:
         return
     _loaded = True
-    try:
-        _cache.update(json.loads(FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    _cache.update({k: v for k, v in (disk.read(FILE) or {}).items() if isinstance(v, list) and len(v) == 2})
 
 
 def _save() -> None:
-    try:
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_cache), encoding="utf-8")
-        tmp.replace(FILE)
-    except OSError as e:
-        log.info("trailers: could not save: %s", e)
+    disk.keep(FILE, dict(_cache))
 
 
 def best(videos: list[dict]) -> str:
@@ -55,7 +46,7 @@ def best(videos: list[dict]) -> str:
 def youtube(kind: str, tmdb_id) -> str:
     """kind "movie" or "tv". "" when there is no trailer (or TMDB can't be asked right now: tried again later)."""
     global _dirty
-    if kind not in ("movie", "tv") or not str(tmdb_id or "").isdigit() or not tmdb.enabled:
+    if kind not in ("movie", "tv") or not str(tmdb_id or "").isdecimal() or not tmdb.enabled:
         return ""
     k = f"{kind}:{tmdb_id}"
     with _lock:

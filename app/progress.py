@@ -19,7 +19,7 @@ import time
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from . import config, iptv, iptv_vod, lock
+from . import config, disk, iptv, iptv_vod, lock, loose
 
 log = logging.getLogger("progress")
 
@@ -35,22 +35,12 @@ def _read() -> dict[str, dict]:
     if _read_from[0] != FILE:
         _read_from[0] = FILE
         _items.clear()
-        try:
-            d = json.loads(FILE.read_text(encoding="utf-8"))
-            _items.update({k: v for k, v in d.items() if isinstance(v, dict)})
-        except (OSError, ValueError, AttributeError):
-            pass
+        _items.update(loose.entries(disk.read(FILE), NOTE, "at"))
     return _items
 
 
 def _write() -> None:
-    try:
-        FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_items, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        tmp.replace(FILE)
-    except OSError as e:
-        log.info("not written: %s", e)
+    disk.keep(FILE, _items)
 
 
 def _shift(theirs: float, ours: float) -> float:
@@ -62,6 +52,9 @@ def _hidden(vid: str) -> bool:
         return False
     c = iptv.channels.get(vid)
     return bool(c and c.get("x18")) or iptv_vod._x18(vid) or bool(lock.age_limit() and iptv_vod._too_old(vid))
+
+
+NOTE = {"t": float, "d": float, "at": float, "seen": float, "title": str, "show": str, "sub": str, "path": str, "showPath": str}
 
 
 class Notes(BaseModel):
@@ -77,13 +70,15 @@ def api_put(body: Notes):
         shift = _shift(body.now, ours)
         items = _read()
         for vid, e in list(body.items.items())[:300]:
+            e = loose.fit(e, NOTE)
             try:
                 at = float(e.get("at") or 0) + shift
+                size = len(json.dumps(e, allow_nan=False))
             except (TypeError, ValueError):
                 continue
             if not math.isfinite(at):
                 continue  # ("nan" would be kept, and no answer with it in could be sent)
-            if not vid or len(vid) > 200 or len(json.dumps(e)) > 4000 or at <= items.get(vid, {}).get("at", 0):
+            if not vid or len(vid) > 200 or size > 4000 or at <= items.get(vid, {}).get("at", 0):
                 continue
             items[vid] = {**e, "at": min(at, ours), "seen": ours}
             kept += 1

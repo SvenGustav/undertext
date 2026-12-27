@@ -9,7 +9,6 @@ from this PC. A card with neither badge is just the photo.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 import shutil
@@ -24,7 +23,7 @@ from . import net
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
-from . import iptv, sport_teams
+from . import disk, iptv, loose, sport_teams
 
 log = logging.getLogger("iptv.sport")
 router = APIRouter()
@@ -129,17 +128,12 @@ def _load() -> None:
     with _lock:
         if not _loaded[0]:
             _loaded[0] = True
-            try:
-                _known.update(json.loads(_file().read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                pass
+            got = loose.entries(disk.read(_file()), {"at": float, "pic_at": float}, "at")  # (null in the others says that it was looked for)
+            _known.update({k: v for k, v in got.items() if all(isinstance(v.get(x) or "", str) for x in ("name", "badge", "photo", "venue", "pic"))})
 
 
 def _save() -> None:
-    iptv.DIR.mkdir(parents=True, exist_ok=True)
-    tmp = _file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(_known, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(_file())
+    disk.keep(_file(), _known, indent=1)
 
 
 def _ascii(s: str) -> str:
@@ -182,7 +176,7 @@ def _ask(what: str, **params) -> dict:
             break
         time.sleep(TOO_MANY)
     r.raise_for_status()
-    return r.json()
+    return loose.read(r.content, {})
 
 
 def _green(picture: bytes) -> float:
@@ -220,12 +214,15 @@ def _work() -> None:
             had = dict(_known.get(k) or {})
         try:
             found = _ground(sport, names, had) if len(job) > 3 else _look_up(sport, names)
-        except (httpx.HTTPError, ValueError, OSError, subprocess.SubprocessError) as e:
+        except (httpx.HTTPError, OSError, subprocess.SubprocessError) as e:
             log.info("team pictures: %s; trying again later", type(e).__name__)
             with _lock:
                 _queue.clear()
                 _worker.clear()
             return
+        except Exception as e:  # (an answer that made no sense: this team goes without, and the worker goes on)
+            log.info("team pictures: %s: %s: %s", names[0], type(e).__name__, e)
+            found = {}
         with _lock:
             if found.get("badge") is None and (_known.get(k) or {}).get("badge"):
                 found.pop("badge", None)  # (one it has already is kept)

@@ -40,3 +40,26 @@ def test_the_real_ffmpeg_is_used_and_not_a_package_managers_launcher(tmp_path):
     real.mkdir(parents=True), (real / "ffmpeg.exe").touch()
     assert config.behind_launcher(str(tmp_path / "chocolatey" / "bin" / "ffmpeg.exe")) == real
     assert config.behind_launcher(str(real / "ffmpeg.exe")) is None and config.behind_launcher(None) is None
+
+
+def test_light_whisper_reads_long_pieces_once_and_drops_loops(monkeypatch):
+    from types import SimpleNamespace as NS
+    from app import whisper_live as W
+    asked = []
+
+    class Model:
+        def transcribe(self, chunk, **kw):
+            asked.append(kw)
+            return iter([NS(text=" Good evening", start=0.0, end=2.0, compression_ratio=1.2, avg_logprob=-1.5),
+                         NS(text=" la la la la la la la la", start=2.0, end=5.0, compression_ratio=3.1, avg_logprob=-0.4)]), None
+    monkeypatch.setattr(W, "get_model", lambda: Model())
+    monkeypatch.setattr(config, "LIGHT", True)
+    assert [c["t"] for c in W.translate(W.np.zeros(W.SR * 7, dtype=W.np.float32), 0.0)] == ["Good evening"]
+    assert asked[-1]["temperature"] == 0.0
+
+
+def test_the_pieces_nearly_fill_whispers_30_seconds_on_a_weak_computer(tmp_path):
+    for light, want in (("1", "(22, 29) 2"), ("0", "(12, 24) 5")):
+        out = subprocess.run([sys.executable, "-c", "from app import whisper_live as w; print(w.PIECES, w.BEAM)"], text=True,
+                             env=os.environ | {"DATA_DIR": str(tmp_path), "LIGHT": light}, capture_output=True, cwd=config.ROOT)
+        assert out.stdout.strip() == want

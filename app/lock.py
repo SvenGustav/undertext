@@ -19,7 +19,6 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import hmac
-import json
 import re
 import secrets
 import threading
@@ -28,7 +27,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from . import config
+from . import config, disk, loose
 
 FILE = config.DATA_DIR / "lock.json"
 COOKIE = "sg_lock"
@@ -93,10 +92,11 @@ def too_old(age) -> bool:
 # ---------------------------------------------------------------- the code
 
 def _stored() -> dict:
-    try:
-        return json.loads(FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    s = loose.fit(disk.read(FILE) or {}, {"salt": str, "hash": str, "age": int, "open": {}})
+    if s.get("hash") and not re.fullmatch(r"(?:[0-9a-f]{2})+", s.get("salt") or ""):
+        s.pop("hash")
+    s["open"] = {k: u for k, u in (s.get("open") or {}).items() if loose.number(u) is not None}
+    return s
 
 
 def _hash(pin: str, salt: str) -> str:
@@ -133,10 +133,7 @@ def set_pin(new: str) -> None:
             _age[0] = 0
         else:
             salt = secrets.token_hex(16)
-            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"salt": salt, "hash": _hash(new, salt), "age": age_limit()}), encoding="utf-8")
-            tmp.replace(FILE)
+            disk.write(FILE, {"salt": salt, "hash": _hash(new, salt), "age": age_limit()})
         _opened().clear()  # every device is locked again
         _keep_opened()
 
@@ -145,9 +142,7 @@ def set_age(age: int) -> None:
     with _mutex:
         s = _stored()
         s["age"] = age
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s), encoding="utf-8")
-        tmp.replace(FILE)
+        disk.write(FILE, s)
         _age[0] = age
     for f in list(age_changed):
         f()
@@ -180,12 +175,7 @@ def _keep_opened() -> None:
         return
     now = time.time()
     s["open"] = {k: u for k, u in _tokens.items() if u > now}
-    try:
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s), encoding="utf-8")
-        tmp.replace(FILE)
-    except OSError:  # (then a restart locks them, as before)
-        pass
+    disk.keep(FILE, s)  # (if it can't be, a restart locks them)
 
 
 def _valid(token: str) -> bool:

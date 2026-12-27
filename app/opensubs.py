@@ -1,12 +1,20 @@
 """OpenSubtitles.com REST API client (search + download English subtitles)."""
+import re
 import threading
 
 import httpx
 from . import net
 
-from . import config
+from . import config, loose
+from .subtitles import decode
 
 API = "https://api.opensubtitles.com/api/v1"
+MAX_FILE = 5_000_000
+
+
+SEARCH = {"data": [{"attributes": {"release": str, "download_count": int, "fps": float, "files": [{"file_id": int, "file_name": str}],
+                                   "feature_details": {"parent_title": str, "title": str, "year": int, "imdb_id": int, "parent_imdb_id": int,
+                                                       "episode_number": int, "season_number": int}}}]}
 
 
 class OpenSubsError(Exception):
@@ -50,10 +58,14 @@ class OpenSubtitles:
             headers=self._headers(),
         )
         if r.status_code == 200:
-            body = r.json()
+            try:
+                body = loose.read(r.content, {"token": str, "base_url": str})
+            except ValueError:
+                self.login_error = "login failed: the answer couldn't be read"
+                return
             self._token = body.get("token")
             self.login_error = ""
-            if body.get("base_url"):
+            if re.fullmatch(r"(?:[a-z0-9-]+\.)+opensubtitles\.(?:com|org)", body.get("base_url") or ""):
                 self._base = f"https://{body['base_url']}/api/v1"
         else:
             self.login_error = f"login failed ({r.status_code}): {r.text[:150]}"
@@ -71,14 +83,14 @@ class OpenSubtitles:
                     self._login(client)
                     if self._token:
                         r = client.get(f"{self._base}/infos/user", headers=self._headers())
-                        d = (r.json() or {}).get("data", {}) if r.status_code == 200 else {}
+                        d = (loose.read(r.content, {"data": {}}).get("data") or {}) if r.status_code == 200 else {}
                         st.update(ok=True, logged_in=True, user=config.OPENSUBTITLES_USERNAME,
                                   remaining_downloads=d.get("remaining_downloads"))
                     else:
                         r = client.get(f"{API}/infos/formats", headers=self._headers())
                         st["ok"] = r.status_code == 200
                         st["error"] = self.login_error or ("" if st["ok"] else f"API key rejected ({r.status_code}): {r.text[:150]}")
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, ValueError) as e:
                 st["error"] = f"OpenSubtitles unreachable: {e}"
         self.status = st
         return st
@@ -115,19 +127,20 @@ class OpenSubtitles:
 
         results = []
         for item in data:
-            a = item.get("attributes", {})
-            fd = a.get("feature_details", {}) or {}
+            a = item.get("attributes") or {}
+            fd = a.get("feature_details") or {}
             if is_series and episode is not None:
                 if fd.get("episode_number") not in (None, episode) or fd.get("season_number") not in (None, 1 if season is None else season):
                     continue
-            if not a.get("files"):
+            files = [f for f in a.get("files") or [] if f.get("file_id")]
+            if not files:
                 continue
             got = str((fd.get("parent_imdb_id") if is_series else fd.get("imdb_id")) or "").lstrip("0")
             if imdb and got and got != num:
                 continue
             results.append({
-                "file_id": a["files"][0]["file_id"],
-                "release": a.get("release") or a["files"][0].get("file_name") or "",
+                "file_id": files[0]["file_id"],
+                "release": a.get("release") or files[0].get("file_name") or "",
                 "title": fd.get("parent_title") or fd.get("title") or "",
                 "year": fd.get("year"),
                 "downloads": a.get("download_count", 0),
@@ -146,7 +159,7 @@ class OpenSubtitles:
         if r.status_code != 200:
             raise OpenSubsError(f"OpenSubtitles search failed ({r.status_code}): {r.text[:200]}")
         try:
-            return r.json().get("data") or []
+            return loose.read(r.content, SEARCH).get("data") or []
         except ValueError:
             raise OpenSubsError(f"OpenSubtitles answered with something that isn't JSON: {r.text[:150]}")
 
@@ -162,18 +175,15 @@ class OpenSubtitles:
                 if r.status_code != 200:
                     raise OpenSubsError(f"OpenSubtitles download failed ({r.status_code}): {r.text[:200]}")
                 try:
-                    link = r.json()["link"]
+                    link = loose.read(r.content, {"link": str})["link"]
                 except (ValueError, KeyError, TypeError):
                     raise OpenSubsError(f"OpenSubtitles gave no download link: {r.text[:150]}")
                 sub = client.get(link)
                 if sub.status_code != 200:
                     raise OpenSubsError(f"OpenSubtitles file download failed ({sub.status_code})")
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise OpenSubsError(f"OpenSubtitles unreachable: {e}")
-        try:
-            return sub.content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return sub.content.decode("cp1252", errors="replace")
+        return decode(sub.content[:MAX_FILE])
 
 
 client = OpenSubtitles()

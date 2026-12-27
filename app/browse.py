@@ -14,10 +14,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
-from . import net
+from . import loose, net
 
 from . import kept, quick
-from .svt import UA, SvtError
+from .svt import UA, SvtError, page_entries
 
 log = logging.getLogger("browse")
 
@@ -33,6 +33,26 @@ PQ = {
     "search": ("AutoCompleteSearch", "8989b62115022fda8a6129d0f512b94f4d2de3bf2110415647c09c4316ce4a91"),
     "programs": ("ProgramsListing", "17252e11da632f5c0d1b924b32be9191f6854723a0f50fb2adb35f72bb670efa"),
 }
+
+# What the code below relies on in SVT's answers (see loose.py)
+IMG = {"id": loose.ID, "changed": loose.ID, "blurHash": str, "description": str}
+IMAGES = {k: IMG for k in ("wide", "cleanWide", "portrait", "cleanPortrait")}
+URLS = {"svtplay": str}
+ITEM = {"name": str, "svtId": str, "videoSvtId": str, "__typename": str, "urls": URLS, "positionInSeason": str, "number": loose.ID, "duration": int,
+        "images": IMAGES, "videos": [{"name": str}], "parent": {"name": str, "__typename": str, "svtId": str, "images": IMAGES}}
+TEASER = {"heading": str, "subHeading": str, "images": IMAGES, "badge": {"text": str}, "description": str, "durationFormatted": str, "byline": str, "item": ITEM}
+SELECTION = {"id": str, "name": str, "items": [TEASER]}
+HERO = {"heading": str, "subheading": str, "byline": str, "urls": URLS, "image": IMG}
+DETAILS = {"id": loose.ID, "heading": str, "subHeading": str, "description": str, "images": IMAGES, "item": ITEM, "video": {"svtId": str, "urls": URLS},
+           "moreDetails": {"titleDescription": str, "byline": str, "productionYearRange": str, "restrictions": {"onlyAvailableInSwedenFormatted": str}},
+           "categories": [{"id": str, "heading": str}], "smartStart": {"label": str, "videoSvtId": str, "item": ITEM},
+           "associatedContent": [{"id": loose.ID, "name": str, "selectionType": str, "items": [TEASER]}]}
+CATEGORY = {"heading": str, "description": str, "image": IMG, "lazyLoadedTabs": [{"modules": [{}]}]}
+CHANNEL = {"id": str, "name": str, "running": {"id": str, "name": str, "subHeading": str, "description": str, "progress": float, "image": IMG,
+                                               "item": {"parent": {"svtId": str, "__typename": str}}}}
+ANSWER = {"errors": [{"message": str}],
+          "data": {"startForSvtPlay": {"modules": {"items": [{}]}}, "detailsPageByPath": DETAILS, "programAtillO": {"selections": [SELECTION]},
+                   "searchPage": {"flat": {"hits": [{"teaser": TEASER}]}}}}
 
 _client = net.client(headers=UA, follow_redirects=True, timeout=25)
 _cache: dict[str, tuple[float, object]] = {}
@@ -104,25 +124,30 @@ def persisted(name: str, variables: dict, host: str = GQL) -> dict:
             r = _client.get(GQL_ALT, params=params)
     except httpx.HTTPError as e:
         raise SvtError(f"SVT Play didn't answer ({e.__class__.__name__}).")
-    d = r.json()
+    try:
+        d = loose.read(r.content, ANSWER)
+    except ValueError:
+        raise SvtError(f"SVT Play's answer ({r.status_code}) couldn't be read.")
     if not d.get("data"):
-        raise SvtError("SVT Play: " + str((d.get("errors") or [{}])[0].get("message", "no data"))[:120])
+        raise SvtError("SVT Play: " + str((d.get("errors") or [{}])[0].get("message") or "no data")[:120])
     return d["data"]
 
 
 def page_data(path: str) -> list[dict]:
     """The data blob svtplay.se embeds in a page (what the site renders from)."""
-    r = _client.get(SITE + path)
+    try:
+        r = _client.get(SITE + path)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise SvtError(f"SVT Play didn't answer ({e.__class__.__name__}).")
     if r.status_code == 404:
         raise SvtError("Not found on SVT Play.")
     m = re.search(r"URQL_DATA\s*=\s*({.+?});\s*</script>", r.text, re.S) or re.search(r"URQL_DATA\s*=\s*({.+});", r.text)
     if not m:
         raise SvtError("Could not read the SVT Play page.")
-    out = []
-    for entry in json.loads(m.group(1)).values():
-        if entry.get("data"):
-            out.append(json.loads(entry["data"]) if isinstance(entry["data"], str) else entry["data"])
-    return out
+    try:
+        return page_entries(m.group(1))
+    except ValueError:
+        raise SvtError("Could not read the SVT Play page.")
 
 
 # ---------------------------------------------------------------- normalising
@@ -138,7 +163,7 @@ def _ep_numbers(item: dict) -> tuple[int | None, int | None]:
     pos = item.get("positionInSeason") or ""
     s = re.search(r"Säsong (\d+)", pos)
     e = re.search(r"Avsnitt (\d+)", pos)
-    ep = int(e.group(1)) if e else (int(item["number"]) if str(item.get("number") or "").isdigit() else None)
+    ep = int(e.group(1)) if e else (int(item["number"]) if str(item.get("number") or "").isdecimal() else None)
     return (int(s.group(1)) if s else (1 if ep else None)), ep
 
 
@@ -197,14 +222,14 @@ def _row(module: dict) -> dict | None:
     found = _selection(module)
     if not found:
         return None
-    kind, sel = found
+    kind, sel = found[0], loose.fit(found[1], SELECTION)
     items = [x for x in (tile(t) for t in sel.get("items") or []) if x]
     if not items:
         return None
     style = {"portraitSelection": "portrait", "showcaseSelection": "showcase", "gridSelection": "grid"}.get(kind, "wide")
     if style == "portrait" and not all(i["portrait"] for i in items):
         style = "wide"
-    return {"id": sel.get("id") or module.get("id"), "title": sel.get("name") or "", "style": style, "items": items}
+    return {"id": str(sel.get("id") or module.get("id") or ""), "title": sel.get("name") or "", "style": style, "items": items}
 
 
 # ---------------------------------------------------------------- pages
@@ -215,12 +240,12 @@ def home() -> dict:
                                    "includeMissingConsentForContinueWatchingBanner": False,
                                    "includeSlurpBanner": False, "kidsProfile": False})
         hero, rows = [], []
-        for m in data["startForSvtPlay"]["modules"]["items"]:
-            h = m.get("hero") or m.get("superhero")
-            if isinstance(h, dict) and h.get("heading"):
+        for m in ((data.get("startForSvtPlay") or {}).get("modules") or {}).get("items") or []:
+            h = loose.fit(m.get("hero") or m.get("superhero"), HERO)
+            if h and h.get("heading"):
                 hero.append({"title": h["heading"], "sub": h.get("subheading") or h.get("byline") or "",
                              "byline": h.get("byline") or "", "path": (h.get("urls") or {}).get("svtplay"),
-                             "img": _img(h.get("image")), "description": (h.get("image") or {}).get("description", "")})
+                             "img": _img(h.get("image")), "description": (h.get("image") or {}).get("description") or ""})
                 continue
             row = _row(m)
             if not row:
@@ -229,6 +254,8 @@ def home() -> dict:
                 hero += row["items"]
                 continue
             rows.append(row)
+        if not rows:  # (not kept: what it said before is better than an empty page)
+            raise SvtError("SVT Play's start page had nothing on it.")
         return {"hero": [h for h in hero if h.get("img")][:8], "rows": rows}
 
     return cached("home", 300, load)
@@ -239,7 +266,7 @@ def title(path: str, fresh: bool = False) -> dict:
         path = "/" + path
 
     def load():
-        d = persisted("details", {"includeFullOppetArkiv": True, "path": path})["detailsPageByPath"]
+        d = persisted("details", {"includeFullOppetArkiv": True, "path": path}).get("detailsPageByPath")
         if not d:
             raise SvtError("Not found on SVT Play.")
         item = d.get("item") or {}
@@ -298,8 +325,8 @@ def categories() -> list[dict]:
     def load():
         for entry in page_data("/"):
             mc = entry.get("mainCategories")
-            if mc:
-                cats = mc.get("categories") if isinstance(mc, dict) else mc
+            cats = loose.fit(mc.get("categories") if isinstance(mc, dict) else mc, [{"id": str, "heading": str}])
+            if cats:
                 return [{"id": c["id"], "title": c.get("heading") or c["id"]} for c in cats if c.get("id")]
         raise SvtError("No categories found.")
 
@@ -311,7 +338,7 @@ def category(cat_id: str) -> dict:
         raise SvtError("Unknown category.")
 
     def load():
-        page = next((e["categoryPage"] for e in page_data("/kategori/" + cat_id) if e.get("categoryPage")), None)
+        page = next((loose.fit(e["categoryPage"], CATEGORY) for e in page_data("/kategori/" + cat_id) if e.get("categoryPage")), None)
         if not page:
             raise SvtError("Unknown category.")
         rows = []
@@ -372,7 +399,7 @@ def programs() -> list[dict]:
     """Every programme on SVT Play, A–Ö (names only, as on the site's own A–Ö page)."""
     def load():
         out = []
-        for sel in persisted("programs", {})["programAtillO"].get("selections") or []:
+        for sel in (persisted("programs", {}).get("programAtillO") or {}).get("selections") or []:
             items = []
             for t in sel.get("items") or []:
                 item = t.get("item") or {}
@@ -381,6 +408,8 @@ def programs() -> list[dict]:
                     items.append({"title": t["heading"], "path": path, "type": item.get("__typename")})
             if items:
                 out.append({"letter": sel.get("name") or sel.get("id") or "", "items": items})
+        if not out:
+            raise SvtError("SVT Play's list of programmes was empty.")
         return out
 
     return cached("programs", 3600, load)
@@ -391,7 +420,9 @@ def channels(fresh: bool = False) -> list[dict]:
         out = []
         for entry in page_data("/kanaler"):
             chs = (entry.get("channels") or {}).get("channels") if isinstance(entry.get("channels"), dict) else None
-            for c in chs or []:
+            for c in loose.fit(chs, [CHANNEL]) or []:
+                if not c.get("id"):
+                    continue
                 run = c.get("running") or {}
                 out.append({
                     "id": c["id"], "name": c.get("name") or c["id"],
@@ -404,8 +435,8 @@ def channels(fresh: bool = False) -> list[dict]:
                     "svt_type": ((run.get("item") or {}).get("parent") or {}).get("__typename") or "",
                 })
             if out:
-                break
-        return out
+                return out
+        raise SvtError("SVT Play's page showed no channels.")
 
     return cached("channels", 60, load, fresh)
 

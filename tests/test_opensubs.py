@@ -1,4 +1,6 @@
 """OpenSubtitles client: network trouble becomes OpenSubsError, and an expired login is renewed."""
+from json import dumps
+
 import httpx
 import pytest
 
@@ -7,7 +9,8 @@ from app import opensubs as O
 
 class Resp:
     def __init__(self, status=200, json=None, content=b""):
-        self.status_code, self._json, self.content, self.text = status, json, content, ""
+        self.status_code, self._json, self.text = status, json, ""
+        self.content = content if json is None else dumps(json).encode()
 
     def json(self):
         if self._json is None:

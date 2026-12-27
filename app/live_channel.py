@@ -24,7 +24,7 @@ import httpx
 from . import net
 import numpy as np
 
-from . import svt
+from . import loose, svt
 from .live_captions import Captions
 from .whisper_live import SR, LanguageGuess, _quietest_cut, detect, get_model, model_status, translate
 
@@ -54,19 +54,28 @@ def parse_media_playlist(text: str, base: str) -> tuple[str | None, list[Segment
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            seq = int(line.split(":", 1)[1])
+            seq = loose.whole(line.split(":", 1)[1].strip(), seq)
         elif line.startswith("#EXT-X-MAP:"):
             m = re.search(r'URI="([^"]+)"', line)
-            init = urljoin(base, m.group(1)) if m else None
+            try:
+                init = urljoin(base, m.group(1)) if m else None
+            except ValueError:
+                init = None
         elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
-            pdt = _parse_time(line.split(":", 1)[1])
+            try:
+                pdt = _parse_time(line.split(":", 1)[1])
+            except (ValueError, OverflowError, OSError):  # (not a time: counted on from the piece before)
+                pdt = None
         elif line.startswith("#EXTINF:"):
-            dur = float(line.split(":", 1)[1].split(",")[0])
+            dur = loose.number(line.split(":", 1)[1].split(",")[0])
         elif line and not line.startswith("#"):
             if pdt is None and out:
                 pdt = out[-1].start + out[-1].dur
             if pdt is not None and dur is not None:
-                out.append(Segment(seq, pdt, dur, urljoin(base, line)))
+                try:
+                    out.append(Segment(seq, pdt, float(dur), urljoin(base, line)))
+                except ValueError:  # (not an address)
+                    pass
             seq += 1
             pdt = dur = None
     return init, out
@@ -87,7 +96,10 @@ def live_audio_url(channel: str) -> str:
         r = c.get(svt.VIDEO_API + channel)
         if r.status_code >= 400:
             raise svt.SvtError(f"SVT has no channel {channel}.")
-        refs = {v["format"]: v["url"] for v in r.json().get("videoReferences", [])}
+        try:
+            refs = svt.streams(loose.read(r.content, svt.VIDEO))
+        except ValueError:
+            raise svt.SvtError("SVT's answer about the channel couldn't be read.")
         master = refs.get("hls-cmaf-live") or refs.get("hls")
         if not master:
             raise svt.SvtError("No HLS stream for this channel.")
@@ -224,7 +236,15 @@ class LiveChannel:
                     if time.time() - self.last_seen > IDLE_STOP:
                         log.info("%s: no viewer for %d s, stopping", self.channel, IDLE_STOP)
                         break
-                    r = c.get(audio_url)
+                    try:
+                        r = c.get(audio_url)
+                    except httpx.HTTPError as e:  # (a moment without network: the channel is followed again when it is back)
+                        broke = broke or time.time()
+                        if time.time() - broke > BROKE_MAX:
+                            raise
+                        log.info("%s: the playlist wasn't read (%s), asked for again", self.channel, type(e).__name__)
+                        stop.wait(1.0)
+                        continue
                     if r.status_code >= 400:  # (said, not just waited out: a playlist that stopped answering looked like silence)
                         if time.time() - complained > 30:
                             complained = time.time()
@@ -236,7 +256,15 @@ class LiveChannel:
                         time.sleep(1)
                         continue
                     if not init and init_url:
-                        init = c.get(init_url).content
+                        try:
+                            got_init = c.get(init_url)
+                        except httpx.HTTPError:
+                            stop.wait(1.0)
+                            continue
+                        if got_init.status_code >= 400:
+                            stop.wait(1.0)
+                            continue
+                        init = got_init.content
                     if next_seq is None:
                         later = [s for s in segs if s.start + s.dur > start]
                         next_seq = later[0].seq if later else segs[-1].seq

@@ -12,11 +12,15 @@ import time
 import httpx
 from . import net
 
-from . import config
-from .opensubs import OpenSubsError
+from . import config, loose
+from .opensubs import BadSubtitleFile, OpenSubsError
 from .subdl import episode_re, from_archive
 
 API = "https://api.subsource.net/api/v1"
+
+
+SEARCH = {"data": [{"movieId": loose.ID, "subtitleId": loose.ID, "imdbId": str, "season": int, "title": str, "alternateTitle": str, "releaseYear": int,
+                    "releaseInfo": [str], "files": int, "downloads": int, "productionType": str}]}
 
 
 class SubSourceError(OpenSubsError):
@@ -75,7 +79,7 @@ class SubSource:
         if raw:
             return r.content
         try:
-            return r.json()
+            return loose.read(r.content, SEARCH)
         except ValueError:
             raise SubSourceError("SubSource sent something that isn't JSON.")
 
@@ -100,7 +104,7 @@ class SubSource:
         if season is not None:  # each season is its own entry
             entries = [m for m in entries if m.get("season") in (None, season)]
         out = []
-        for m in entries[:2]:
+        for m in [m for m in entries if m.get("movieId")][:2]:
             title = m.get("title") or ""
             listed = (self._get("/subtitles", {"movieId": m["movieId"], "language": "swedish" if lang == "sv" else "english", "limit": 100,
                                                "sort": "popular"}) or {}).get("data") or []
@@ -116,8 +120,8 @@ class SubSource:
                         if len(eps) == 1 or (s.get("files") or 1) == 1:
                             continue  # another episode's file
                     # A season pack (or a file whose name doesn't say): only the file named for the episode will do.
-                    loose = (s.get("files") or 0) == 1 and (season, episode) in eps
-                    file_id += f"|{season}x{episode}" + ("?" if loose else "")
+                    alone = (s.get("files") or 0) == 1 and (season, episode) in eps
+                    file_id += f"|{season}x{episode}" + ("?" if alone else "")
                 out.append({
                     "file_id": file_id, "provider": self.name,
                     "release": names[0] if names else "", "title": title, "alt_title": m.get("alternateTitle") or "",
@@ -132,9 +136,10 @@ class SubSource:
 
     def download(self, file_id: str) -> str:
         sid, _, want = file_id.removeprefix("subsource:").partition("|")
-        loose = want.endswith("?")
+        if not sid.isdecimal():
+            raise BadSubtitleFile("Not one of SubSource's files.")
         data = self._get(f"/subtitles/{int(sid)}/download", raw=True)
-        return from_archive(data, want.rstrip("?"), loose, "SubSource")
+        return from_archive(data, want.rstrip("?"), want.endswith("?"), "SubSource")
 
     def check(self) -> dict:
         st: dict = {"ok": False, "checked": True, "enabled": self.enabled, "error": ""}

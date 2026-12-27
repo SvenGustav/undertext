@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from . import config
+from .subtitles import decode
 
 router = APIRouter()
 WEB = config.STATIC_DIR / "web"
@@ -23,7 +24,7 @@ _USED = ("catalog.json", "jobs.json", "progress.json")  # made by a server that 
 
 def name() -> str:
     try:
-        said = FILE.read_text(encoding="utf-8-sig").strip().lower()
+        said = decode(FILE.read_bytes()).strip().lower()
     except OSError:
         said = "sven" if any((FILE.parent / f).exists() for f in _USED) else "undertext"
         try:

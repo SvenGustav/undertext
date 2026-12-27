@@ -4,6 +4,7 @@ of the films and series there are to watch, with their photos, from TMDB.
 Each title is asked about once, in the same request as its other facts (app/genres.py), and the answer is kept
 in data/people.db. A person's own facts (biography, birthday) are fetched when their page is first opened, and
 kept for half a year. Only TMDB's numbers are sent."""
+import functools
 import logging
 import re
 import sqlite3
@@ -11,7 +12,7 @@ import threading
 import time
 import unicodedata
 
-from . import config, quick
+from . import config, disk, quick
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("people")
@@ -33,14 +34,51 @@ def _con() -> sqlite3.Connection:
     global _db
     if _db is None:
         DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _db = sqlite3.connect(DB_FILE, check_same_thread=False)
-        _db.executescript("""PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        try:
+            _db = _open()
+        except sqlite3.DatabaseError as e:
+            if not disk.is_damaged(e):
+                raise
+            disk.put_aside(DB_FILE)
+            _db = _open()
+    return _db
+
+
+def _or(empty):
+    """What is asked for, or `empty` when the database can't give it: a title's page opens without its people rather
+    than not at all. A damaged one is begun anew (genres.py then asks TMDB again, as for a new title)."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def run(*a, **k):
+            global _db
+            try:
+                return fn(*a, **k)
+            except sqlite3.Error as e:
+                log.warning("people: %s: %s", fn.__name__, e)
+                if disk.is_damaged(e):
+                    with _lock:
+                        if _db is not None:
+                            _db.close()
+                            _db = None
+                            disk.put_aside(DB_FILE)
+                return empty()
+        return run
+    return wrap
+
+
+def _open() -> sqlite3.Connection:
+    db = sqlite3.connect(DB_FILE, check_same_thread=False)
+    try:
+        db.executescript("""PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS title (key TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS person (id TEXT PRIMARY KEY, name TEXT, find TEXT, photo TEXT);
             CREATE TABLE IF NOT EXISTS credit (key TEXT, id TEXT, job TEXT, role TEXT, ord INTEGER, PRIMARY KEY (key, id, job)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS credit_id ON credit (id);
             CREATE TABLE IF NOT EXISTS bio (id TEXT PRIMARY KEY, at REAL, text TEXT, born TEXT, died TEXT, place TEXT);""")
-    return _db
+    except Exception:
+        db.close()
+        raise
+    return db
 
 
 def _plain(s: str) -> str:
@@ -103,6 +141,7 @@ def parse(kind: str, d: dict) -> list[tuple]:
     return out
 
 
+@_or(lambda: None)
 def keep(kind: str, tid, d: dict) -> None:
     key, rows = f"{kind}:{tid}", parse(kind, d)
     with _lock, _con() as con:
@@ -127,6 +166,7 @@ def _card(i: str, name: str, photo: str, sub: str = "") -> dict:
 JOB_SV = {"actor": "Skådespelare", "director": "Regi", "creator": "Skapare", "writer": "Manus", "producer": "Producent", "company": "Produktionsbolag"}
 
 
+@_or(list)
 def of(key: str) -> list[dict]:
     """Everyone known for a title: the director or creator first, then the cast, then writers and producers.
     Someone with several jobs is there once, with all of them."""
@@ -214,6 +254,7 @@ def _rank_now(titles: dict[str, dict], n: int) -> dict[str, list]:
     return made
 
 
+@_or(lambda: {"count": 0, "items": []})
 def listing(titles: dict[str, dict], job: str = "actor", q: str = "", offset: int = 0, limit: int = 60) -> dict:
     """The people with one job (or with any, for job ""), the best known here first; q: words in the name."""
     _rank(titles)
@@ -228,6 +269,7 @@ def listing(titles: dict[str, dict], job: str = "actor", q: str = "", offset: in
     return {"count": len(hits), "items": out}
 
 
+@_or(dict)
 def _bio(pid: str) -> dict:
     with _lock:
         hit = _con().execute("SELECT at, text, born, died, place FROM bio WHERE id=?", (pid,)).fetchone()
@@ -238,7 +280,7 @@ def _bio(pid: str) -> dict:
     except TmdbError as e:
         log.info("person %s: %s", pid, e)
         return dict(zip(("text", "born", "died", "place"), hit[1:])) if hit else {}
-    en = next((t["data"].get("biography") for t in (d.get("translations") or {}).get("translations") or [] if t.get("iso_639_1") == "en"), "")
+    en = next(((t.get("data") or {}).get("biography") for t in (d.get("translations") or {}).get("translations") or [] if t.get("iso_639_1") == "en"), "")
     b = {"text": re.sub(r"_+([^_]+)_+", r"\1", d.get("biography") or en or ""),  # written as _Title_
          "born": d.get("birthday") or "", "died": d.get("deathday") or "", "place": d.get("place_of_birth") or ""}
     if tmdb.enabled:
@@ -247,6 +289,7 @@ def _bio(pid: str) -> dict:
     return b
 
 
+@_or(lambda: None)
 def person(pid: str, titles: dict[str, dict]) -> dict | None:
     """One person or company: the facts, and what there is to watch by each job."""
     with _lock:

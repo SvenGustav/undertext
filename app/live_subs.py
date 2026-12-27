@@ -270,7 +270,7 @@ def guide_programme(ch: dict) -> tuple[str, dict] | None:
     text = " ".join(x for x in (ch.get("sub"), more.get("onscreen"), ch.get("description")) if x)
     sn, en = season_episode(text, more.get("ep", ""))
     length = (ch["end"] - ch["start"]) if ch.get("end") and ch.get("start") else None
-    year = int(more["date"][:4]) if (more.get("date") or "")[:4].isdigit() else None
+    year = int(more["date"][:4]) if (more.get("date") or "")[:4].isdecimal() else None
     if en is not None:
         if sn is None:
             return None  # "Episode 251/377" of a daily show: which season is anyone's guess

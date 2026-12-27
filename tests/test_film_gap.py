@@ -9,10 +9,10 @@ from app import iptv, iptv_vod as vod
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 
 
-@pytest.fixture
-def film(tmp_path, monkeypatch):
-    """A film of 20 s with sound, 40 s missing, then 20 s more, made into pieces as the server does."""
-    src = tmp_path / "film.mkv"
+@pytest.fixture(scope="module")
+def made(tmp_path_factory):
+    """A film of 20 s with sound, 40 s missing, then 20 s more, made into pieces as the server does (once: it takes a while)."""
+    src = tmp_path_factory.mktemp("film") / "film.mkv"
     cut = "lt(t,20)+gte(t,60)"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=80", "-f", "lavfi", "-i", "sine=r=48000:d=80",
                     "-vf", f"select='{cut}'", "-af", f"aselect='{cut}'", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
@@ -21,14 +21,26 @@ def film(tmp_path, monkeypatch):
                         capture_output=True, text=True).stdout.replace(",", " ").split()
     if any(25 < float(x) < 55 for x in at):
         pytest.skip("this ffmpeg closes the gap when the film is made")
-    monkeypatch.setattr(vod, "local_url", lambda vid: str(src))
-    r = vod._Run("vod-x-m1")
-    monkeypatch.setitem(vod._runs, "vod-x-m1", r)
-    cmd = vod._ffmpeg("vod-x-m1", 0, {"audio": 0, "height": 180}, "libx264", r.dir, "run0.m3u8")
+    pieces = src.parent / "pieces"
+    pieces.mkdir()
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(vod, "local_url", lambda vid: str(src))
+        cmd = vod._ffmpeg("vod-x-m1", 0, {"audio": 0, "height": 180}, "libx264", pieces, "run0.m3u8")
     for a in ("-reconnect", "-reconnect_delay_max", "-user_agent"):  # (for a file on the net)
         k = cmd.index(a)
         del cmd[k:k + 2]
     subprocess.run(cmd, check=True, capture_output=True)
+    return src, pieces
+
+
+@pytest.fixture
+def film(made, monkeypatch):
+    """That film as one being watched, with pieces of its own to change."""
+    src, pieces = made
+    monkeypatch.setattr(vod, "local_url", lambda vid: str(src))
+    r = vod._Run("vod-x-m1")
+    monkeypatch.setitem(vod._runs, "vod-x-m1", r)
+    shutil.copytree(pieces, r.dir, dirs_exist_ok=True)
     r.stolen = True  # (all of it is made: nothing to start)
     yield r
     shutil.rmtree(r.dir, ignore_errors=True)

@@ -10,7 +10,6 @@ a key, a pasted YouTube link still works (YouTube's oEmbed needs none).
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -20,7 +19,7 @@ import httpx
 from . import net
 from fastapi import APIRouter, HTTPException
 
-from . import config, kept
+from . import config, disk, kept, loose
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -65,21 +64,15 @@ def _load() -> None:
     if _loaded:
         return
     _loaded = True
-    try:
-        _cache.update(json.loads(FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    got = disk.read(FILE) or {}
+    for part in ("videos", "search"):
+        if isinstance(got.get(part), dict):
+            _cache[part] = {k: v for k, v in got[part].items() if isinstance(v, list) and len(v) == 2}
 
 
 def _save() -> None:
-    try:
-        with _lock:
-            data = json.dumps(_cache, ensure_ascii=False)
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(data, encoding="utf-8")
-        tmp.replace(FILE)
-    except OSError as e:
-        log.warning("couldn't save the YouTube cache: %s", e)
+    with _lock:
+        disk.keep(FILE, _cache)
 
 
 def _today() -> str:
@@ -91,6 +84,12 @@ def searches_left() -> int:
     if _cache.get("day") != _today():
         return SEARCHES_PER_DAY
     return max(0, SEARCHES_PER_DAY - int(_cache.get("searches") or 0))
+
+
+_PICS = {k: {"url": str} for k in ("maxres", "standard", "high", "medium", "default")}
+ANSWER = {"items": [{"snippet": {"title": str, "channelTitle": str, "channelId": str, "description": str, "publishedAt": str, "thumbnails": _PICS,
+                                 "liveBroadcastContent": str, "defaultAudioLanguage": str, "defaultLanguage": str},
+                     "contentDetails": {"duration": str, "caption": str}, "statistics": {"viewCount": int}, "status": {"embeddable": bool}}]}
 
 
 def _get(path: str, **params) -> dict:
@@ -106,7 +105,10 @@ def _get(path: str, **params) -> dict:
         raise YoutubeError("YouTube refused the key (check YOUTUBE_API_KEY in .env)")
     if r.status_code != 200:
         raise YoutubeError(f"YouTube answered {r.status_code}")
-    return r.json()
+    try:
+        return loose.read(r.content, ANSWER)
+    except ValueError:
+        raise YoutubeError("YouTube's answer couldn't be read")
 
 
 # ---------------------------------------------------------------- videos
@@ -149,6 +151,8 @@ def videos(ids: list[str]) -> dict[str, dict]:
         got = _get("videos", part="snippet,contentDetails,statistics,status", id=",".join(ask[n:n + 50]), maxResults=50)
         with _lock:
             for v in got.get("items") or []:
+                if v.get("id") not in ask:
+                    continue
                 b = _brief(v)
                 _cache["videos"][v["id"]] = [now, b]
                 out[v["id"]] = b
@@ -174,7 +178,10 @@ def _oembed(vid: str) -> dict | None:
         return None
     if r.status_code != 200:
         return None
-    d = r.json()
+    try:
+        d = loose.read(r.content, {"title": str, "author_name": str})
+    except ValueError:
+        return None
     return {"vid": vid, "title": d.get("title") or "", "channel": d.get("author_name") or "", "channel_id": "",
             "description": "", "published": "", "img": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", "duration": 0,
             "captions": False, "licensed": False, "live": False, "language": "", "views": 0, "embeddable": True, "stub": True}

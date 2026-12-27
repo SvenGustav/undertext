@@ -3,6 +3,9 @@ import os
 import shutil
 from pathlib import Path
 
+from . import loose
+from .subtitles import decode
+
 ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT / "static"
 
@@ -11,8 +14,12 @@ def _load_dotenv() -> None:
     env = ROOT / ".env"
     if not env.exists():
         return
-    for line in env.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
+    try:  # (Notepad may save it in the old Windows way, and PowerShell's > as UTF-16)
+        text = decode(env.read_bytes())
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip().replace("\0", "")  # (a NUL in one can't be put in the environment)
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
@@ -24,7 +31,8 @@ _load_dotenv()
 DATA_DIR = Path(os.environ.get("DATA_DIR") or ROOT / "data")
 CACHE_DIR = DATA_DIR / "cache"
 
-PORT = int(os.environ.get("PORT", "8000"))
+PORT = loose.whole(os.environ.get("PORT"), 0)
+PORT = PORT if 0 < PORT < 65536 else 8000
 
 # OpenSubtitles.com REST API. The key is required for any search; username and
 # password are optional but raise the daily download quota.

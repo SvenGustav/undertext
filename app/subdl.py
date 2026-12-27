@@ -5,12 +5,14 @@ apps ("download_token_required") once an address has made a few."""
 import io
 import re
 import zipfile
+import zlib
 
 import httpx
 from . import net
 
-from . import config
+from . import config, loose
 from .opensubs import BadSubtitleFile, OpenSubsError
+from .subtitles import decode
 
 API = "https://api.subdl.com/api/v1"
 DL = "https://dl.subdl.com"
@@ -18,15 +20,13 @@ SUB_EXT = (".srt", ".vtt")
 MAX_FILE = 5_000_000
 
 
+SEARCH = {"message": str, "error": str, "results": [{"name": str, "imdb_id": str}],
+          "subtitles": [{"url": str, "release_name": str, "name": str, "episode_from": int, "episode_end": int, "episode": int, "season": int,
+                         "unpack_files": [{"episode": int, "season": int, "format": str, "url": str}]}]}
+
+
 class SubdlError(OpenSubsError):
     pass
-
-
-def _decode(data: bytes) -> str:
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
 
 
 def _bare(url: str | None) -> str:
@@ -45,7 +45,7 @@ def from_archive(data: bytes, want: str, loose: bool, site: str) -> str:
     if not data.startswith(b"PK"):
         if not data.strip():
             raise BadSubtitleFile(f"{site}'s file was empty.")
-        return _decode(data[:MAX_FILE])
+        return decode(data[:MAX_FILE])
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             files = [i for i in z.infolist() if i.filename.lower().endswith(SUB_EXT) and 0 < i.file_size <= MAX_FILE]
@@ -58,8 +58,9 @@ def from_archive(data: bytes, want: str, loose: bool, site: str) -> str:
             if not files:
                 raise BadSubtitleFile(f"{site}'s file had no subtitles for this episode inside.")
             files.sort(key=lambda i: (".srt" not in i.filename.lower(), i.filename))
-            return _decode(z.read(files[0]))
-    except zipfile.BadZipFile:
+            return decode(z.read(files[0]))
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, ValueError, EOFError, OSError, KeyError):
+        # (damaged in one of the many ways zipfile tells apart, packed in a way it doesn't know, or with a password)
         raise BadSubtitleFile(f"{site}'s file was a broken zip.")
 
 
@@ -80,7 +81,7 @@ class SubDL:
         except httpx.HTTPError as e:
             raise SubdlError(f"SubDL unreachable: {e}")
         try:
-            body = r.json()
+            body = loose.read(r.content, SEARCH)
         except ValueError:
             raise SubdlError(f"SubDL answered {r.status_code}: {r.text[:150]}")
         if not body.get("status"):
@@ -105,8 +106,8 @@ class SubDL:
             params.update(season_number=season, episode_number=episode, unpack=1)
             want = episode_re(season, episode)
         body = self._get("subtitles", params)
-        first = (body.get("results") or [{}])[0] or {}
-        title = first.get("name", "")
+        first = (body.get("results") or [{}])[0]
+        title = first.get("name") or ""
         if imdb and first.get("imdb_id") and str(first["imdb_id"]).lower() != imdb.lower():
             return []  # SubDL answered with some other programme
         out = []

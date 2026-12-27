@@ -26,7 +26,9 @@ import threading
 import time
 from urllib.parse import urljoin
 
-from . import hymt, net, svt, translators
+import httpx
+
+from . import hymt, loose, net, svt, translators
 
 log = logging.getLogger("live")
 
@@ -43,7 +45,7 @@ _ENDS = re.compile(r"[.!?…][\"'”)]*\s*$")
 def parse(text: str) -> list[tuple[float, float, str]]:
     """(start, end, text) of each caption in a WebVTT piece, on the stream's clock."""
     out = []
-    for m in _CUE.finditer(text.replace("\r", "")):
+    for m in _CUE.finditer(text.replace("\r", "").replace("\x00", "")):
         g = m.groups()
         s = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3]) / 1000
         e = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7]) / 1000
@@ -66,7 +68,10 @@ def caption_url(channel: str) -> str | None:
         r = c.get(svt.VIDEO_API + channel)
         if r.status_code >= 400:
             return None
-        refs = {v["format"]: v["url"] for v in r.json().get("videoReferences", [])}
+        try:
+            refs = svt.streams(loose.read(r.content, svt.VIDEO))
+        except ValueError:
+            return None
         master = refs.get("hls-cmaf-live") or refs.get("hls")
         if not master:
             return None
@@ -123,8 +128,16 @@ class Captions:
                 return
             self.off = ""
             with net.client(headers=svt.UA, follow_redirects=True, timeout=15) as c:
+                failed = 0.0
                 while not stop.is_set():
-                    r = c.get(url)
+                    try:
+                        r = c.get(url)
+                    except httpx.HTTPError:  # (a moment without network: asked again, for two minutes)
+                        failed = failed or time.time()
+                        if time.time() - failed > 120:
+                            raise
+                        stop.wait(2.0)
+                        continue
                     _, segs = parse_media_playlist(r.text, url) if r.status_code < 400 else (None, [])
                     added = False
                     for s in segs:
@@ -132,9 +145,16 @@ class Captions:
                             return
                         if self._next is not None and s.seq < self._next:
                             continue
-                        body = c.get(s.url)
+                        try:
+                            body = c.get(s.url)
+                        except httpx.HTTPError:
+                            failed = failed or time.time()
+                            if time.time() - failed > 120:
+                                raise
+                            break
                         if body.status_code >= 400:
                             break  # (asked for again at the next round)
+                        failed = 0.0
                         self._next = s.seq + 1
                         added |= self.take(s.seq, s.start, s.dur, body.content.decode("utf-8", "replace"))
                     if added:

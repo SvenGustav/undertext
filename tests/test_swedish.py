@@ -114,9 +114,7 @@ def test_the_sites_are_asked_for_swedish_under_their_own_names(monkeypatch):
     seen = {}
 
     class R:
-        status_code = 200
-        def json(self):
-            return {"data": []}
+        status_code, content = 200, b'{"data": []}'
     monkeypatch.setattr(config, "OPENSUBTITLES_API_KEY", "k")
     monkeypatch.setattr(opensubs.httpx.Client, "get", lambda self, url, params=None, headers=None: seen.update(params) or R())
     opensubs.OpenSubtitles().search("Klovn", 1, 2, None, True, imdb="tt0434695", lang="sv")

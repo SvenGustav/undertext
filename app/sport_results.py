@@ -10,7 +10,6 @@ every six hours (which is why no score is shown: it would be old). A restart ask
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -21,7 +20,7 @@ from pathlib import Path
 
 import httpx
 
-from . import config, iptv_sport as sp, net
+from . import config, disk, iptv_sport as sp, loose, net
 
 log = logging.getLogger("iptv.results")
 DIR = config.DATA_DIR / "sport_results"
@@ -49,7 +48,7 @@ def _norm(s: str) -> str:
 
 
 def _tokens(s: str) -> set[str]:
-    return {t for t in _norm(s).split() if t not in _STOP and (len(t) > 1 or t.isdigit())}
+    return {t for t in _norm(s).split() if t not in _STOP and (len(t) > 1 or t.isdecimal())}
 
 
 def _same(ours: str, names: list[str]) -> bool:
@@ -77,26 +76,24 @@ def _load() -> None:
     if _loaded:
         return
     _loaded.append(True)
-    try:
-        for f in DIR.glob("*.json"):
-            d = json.loads(f.read_text(encoding="utf-8"))
+    for f in list(DIR.glob("*.json")):  # (one damaged file is one board less, not all that come after it)
+        d = disk.read(f)
+        if d and isinstance(d.get("path"), str) and isinstance(d.get("day"), str) and isinstance(d.get("events"), list) and loose.number(d.get("at")) is not None:
             _boards[(d["path"], d["day"])] = d
-    except (OSError, ValueError, KeyError):
-        log.exception("couldn't read the kept scoreboards")
 
 
 def _events(raw: dict) -> list[dict]:
     out = []
-    for e in raw.get("events") or []:
+    for e in (loose.fit(raw, {"events": [{"date": str}]}) or {}).get("events") or []:
         try:
             c = e["competitions"][0]
             st = e["status"]["type"]
             when = datetime.fromisoformat(e["date"].replace("Z", "+00:00")).timestamp()
-            out.append({"id": str(e["id"]), "start": when, "state": st.get("state", ""), 
-                        "teams": [[x["team"].get(k, "") for k in ("displayName", "shortDisplayName", "name", "location", "abbreviation")]
+            out.append({"id": str(e["id"]), "start": when, "state": str(st.get("state") or ""), 
+                        "teams": [[str(x["team"].get(k) or "") for k in ("displayName", "shortDisplayName", "name", "location", "abbreviation")]
                                   for x in c["competitors"]],
                         "logos": [x["team"].get("logo", "") if str(x["team"].get("logo", "")).startswith("https://a.espncdn.com/") else "" for x in c["competitors"]]})
-        except (KeyError, IndexError, TypeError, ValueError):
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
             continue
     return out
 
@@ -131,11 +128,7 @@ def refresh(keys: set[str], now: float | None = None, fetch=None) -> int:
                 b = {"path": path, "day": day, "at": now, "err": True, "events": (old or {}).get("events", [])}
             with _lock:
                 _boards[(path, day)] = b
-            try:
-                DIR.mkdir(parents=True, exist_ok=True)
-                _file(path, day).write_text(json.dumps(b), encoding="utf-8")
-            except OSError:
-                log.exception("couldn't keep a scoreboard")
+            disk.keep(_file(path, day), b)
             if fetch is None:
                 time.sleep(0.4)  # (slowly)
     return asked
@@ -144,7 +137,7 @@ def refresh(keys: set[str], now: float | None = None, fetch=None) -> int:
 def _get(path: str, day: str) -> dict:
     r = net.get(URL.format(path=path, day=day), timeout=10, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=True)
     r.raise_for_status()
-    return r.json()
+    return loose.read(r.content, {})
 
 
 def verdict(key: str, a: str, b: str, now: float | None = None) -> dict | None:

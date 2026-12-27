@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 
-from . import config
+from . import config, disk
 
 log = logging.getLogger("kept")
 
@@ -30,14 +30,10 @@ def _con() -> sqlite3.Connection:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             db = _open(path)
-        except sqlite3.OperationalError:  # (locked just now: tried again by the next asker)
-            raise
-        except sqlite3.DatabaseError:     # not a database any more: put aside, and begun anew
-            for f in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
-                try:
-                    f.replace(f.with_name(f.name + ".bad"))
-                except OSError:
-                    pass
+        except sqlite3.DatabaseError as e:
+            if not disk.is_damaged(e):  # (locked just now: tried again by the next asker)
+                raise
+            disk.put_aside(path)
             db = _open(path)
         _db, _at = db, str(path)  # (only once it is whole: a half-made one would fail every ask until a restart)
     return _db
@@ -56,6 +52,17 @@ def _open(path) -> sqlite3.Connection:
     return db
 
 
+def _failed(e: Exception) -> None:
+    """Damaged further in than opening it showed: begun anew, or nothing would be kept from here on."""
+    global _db
+    if disk.is_damaged(e):
+        with _lock:
+            if _db is not None:
+                _db.close()
+                _db = None
+                disk.put_aside(DB_FILE)
+
+
 def get(key: str) -> tuple[float, object] | None:
     try:
         with _lock:
@@ -63,6 +70,7 @@ def get(key: str) -> tuple[float, object] | None:
         return (hit[0], json.loads(zlib.decompress(hit[1]))) if hit else None
     except (sqlite3.Error, ValueError, zlib.error, OSError) as e:  # kept things are a nicety: asked again instead
         log.info("%s not read: %s", key[:40], e)
+        _failed(e)
         return None
 
 
@@ -73,6 +81,7 @@ def put(key: str, value) -> None:
             con.execute("INSERT OR REPLACE INTO kept VALUES (?,?,?)", (key, time.time(), blob))
     except (sqlite3.Error, TypeError, ValueError, OSError) as e:
         log.info("%s not kept: %s", key[:40], e)
+        _failed(e)
 
 
 def drop(key: str) -> None:

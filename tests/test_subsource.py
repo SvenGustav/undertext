@@ -1,5 +1,6 @@
 """SubSource: season entries, episode picking from release names and season packs."""
 import io
+from json import dumps
 import zipfile
 
 import pytest
@@ -12,7 +13,8 @@ SRT = "1\n00:00:01,000 --> 00:00:02,000\nHello.\n"
 
 class FakeResp:
     def __init__(self, json=None, content=b"", status=200):
-        self._json, self.content, self.status_code = json, content, status
+        self._json, self.status_code = json, status
+        self.content = content if json is None else dumps(json).encode()
 
     def json(self):
         return self._json

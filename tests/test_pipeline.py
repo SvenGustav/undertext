@@ -574,3 +574,10 @@ def test_hymt_failure_keeps_opus(fake_job):
     main.process(job)
     _wait_upgrade(job)
     assert job.translated_by == "opus" and job.os_cues[0]["t"].startswith("[opus]")
+
+
+def test_line_breaks_spelled_out_in_a_file():
+    srt = ("1\n00:00:01,000 --> 00:00:03,000\n-Where to?\\n-Home.\n\n"
+           "2\n00:00:04,000 --> 00:00:06,000\nOne \\N two\\r\\nthree\\hfour\n\n"
+           "3\n00:00:07,000 --> 00:00:09,000\nAn ordinary\nline\n")
+    assert [c["t"] for c in S.parse(srt)] == ["-Where to?\n-Home.", "One\ntwo\nthree four", "An ordinary\nline"]

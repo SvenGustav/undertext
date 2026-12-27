@@ -7,13 +7,18 @@ import re
 
 import numpy as np
 
-_TS = r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})"
-_CUE_LINE = re.compile(_TS + r"\s*-->\s*" + _TS)
+_TS = r"(?:(\d{1,3}):)?\s?(\d{1,2})\s?:\s?(\d{1,2})(?:\s?[.,:]\s?(\d{1,3}))?\d*"
+_CUE_LINE = re.compile(_TS + r"\s*-{1,2}>\s*" + _TS)
 _TAG = re.compile(r"<[^>]+>|\{\\[^}]*\}")
+# Some files spell their line breaks out as "\n" (or "\N", from the ASS format) in the middle of a line.
+_BREAK = re.compile(r"\s*(?:\\r)?\\[nN]\s*")
+_NEVER = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufeff\u200b\u2028\u2029\ud800-\udfff]")  # what no line of text has in it
+_ASIDE = re.compile(r"\s*(?:NOTE|STYLE|REGION|WEBVTT)\b")
+LONGEST = 48 * 3600  # s: a time past this is a fault
 
 
 def _secs(h, m, s, ms) -> float:
-    return int(h or 0) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000
+    return int(h or 0) * 3600 + int(m) * 60 + int(s) + int((ms or "0").ljust(3, "0")) / 1000
 
 
 # SVT's WebVTT marks what a cue is with classes: <c.ljud>JUBEL</c> is a sound, <c.sang> lyrics,
@@ -35,25 +40,57 @@ def _kind(body: str) -> str | None:
 
 def parse(text: str) -> list[dict]:
     """Parse SRT or WebVTT into cues. Formatting tags are stripped."""
-    text = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
-    cues = []
+    text = _NEVER.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    cues, bare = [], None  # (bare: a time with a blank line between it and its text)
     for block in re.split(r"\n\s*\n", text):
         lines = block.strip("\n").split("\n")
-        for i, line in enumerate(lines):
-            m = _CUE_LINE.search(line)
-            if m:
-                g = m.groups()
-                body = "\n".join(l.strip() for l in lines[i + 1 :] if l.strip())
-                kind = _kind(body)
-                body = html.unescape(_TAG.sub("", body)).strip()
-                if body:
-                    cue = {"s": _secs(*g[:4]), "e": _secs(*g[4:]), "t": body}
-                    if kind:
-                        cue["k"] = kind
-                    cues.append(cue)
-                break
+        at = [i for i, line in enumerate(lines) if _CUE_LINE.search(line)]
+        if not at:
+            if bare and not _ASIDE.match(lines[0]):
+                _add(cues, bare, [l for l in lines if not l.strip().isdecimal()])
+            bare = None
+            continue
+        bare = None
+        for i, end in zip(at, at[1:] + [len(lines)]):  # (several in a block: a file without blank lines between them)
+            body = lines[i + 1 : end]
+            if end < len(lines) and body and body[-1].strip().isdecimal():
+                body = body[:-1]  # the next one's number
+            g = _CUE_LINE.search(lines[i]).groups()
+            if not _add(cues, g, body) and end == len(lines):
+                bare = g
     cues.sort(key=lambda c: c["s"])
+    for c, after in zip(cues, cues[1:] + [None]):  # one that ends as it begins, or before: until the next, 3 s at most
+        if c["e"] <= c["s"]:
+            c["e"] = c["s"] + (min(3.0, after["s"] - c["s"]) if after and after["s"] > c["s"] else 3.0)
     return cues
+
+
+def _add(cues: list[dict], g: tuple, lines: list[str]) -> bool:
+    body = "\n".join(l.strip() for l in lines if l.strip())
+    kind = _kind(body)
+    body = html.unescape(_TAG.sub("", body)).replace("\\h", " ")
+    body = _NEVER.sub("", _BREAK.sub("\n", body)).strip()
+    s, e = _secs(*g[:4]), _secs(*g[4:])
+    if not body or s > LONGEST:
+        return False
+    cues.append({"s": s, "e": min(e, LONGEST + 60), "t": body} | ({"k": kind} if kind else {}))
+    return True
+
+
+def decode(data: bytes) -> str:
+    """A subtitle file's text, whichever way it was written: UTF-8, Windows' UTF-16, or Western European."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    if len(data) > 20 and data[1:20:2].count(0) >= 9:  # (UTF-16 that doesn't say so)
+        return data.decode("utf-16-le", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    text = data.decode("utf-8-sig", errors="replace")
+    if text.count("\ufffd") <= 2 + len(text) // 5000 and re.search(r"[\u0080-\ufffc]", text):
+        return text  # UTF-8 with a damaged letter or two: read as the other, every å would be two wrong ones
+    return data.decode("cp1252", errors="replace")
 
 
 def _fmt(t: float) -> str:

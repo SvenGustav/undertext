@@ -14,6 +14,7 @@ import os
 import asyncio
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 import logging
 import socket
 import sys
@@ -27,11 +28,11 @@ from . import net
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import browse, config, live_channel, subtitles, svt, whisper_live
+from . import browse, config, disk, live_channel, loose, subtitles, svt, whisper_live
 from .opensubs import BadSubtitleFile, OpenSubsError, client as opensubs
 from .subdl import client as subdl
 from .subsource import client as subsource
@@ -152,16 +153,7 @@ def save_jobs() -> None:
     leave a broken file behind."""
     with jobs_lock:
         data = [j.to_disk() for j in sorted((j for j in jobs.values() if not j.prepared), key=lambda j: -j.created)[:30]]
-        tmp = JOBS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        for wait in (0.05, 0.2, 0.5, 0):
-            try:
-                os.replace(tmp, JOBS_FILE)
-                break
-            except PermissionError:  # (Windows: something is reading the file just now, a virus scanner say)
-                if not wait:
-                    raise
-                time.sleep(wait)
+        disk.keep(JOBS_FILE, data, indent=1)
 
 
 def add_job(job: "Job") -> None:
@@ -240,6 +232,13 @@ def use_whisper(job: Job, start_at: float | None = None) -> None:
     upgrade_translation(job, "foreign")  # SVT's lines for the speech that isn't Swedish
 
 
+def _keep_text(path: Path, text: str) -> None:
+    try:
+        disk.write_text(path, text)
+    except OSError as e:  # (a full disk is no reason not to show the subtitles that were just fetched)
+        log.warning("%s wasn't kept: %s", path.name, e)
+
+
 def _file_cues(job: Job, file_id) -> list[dict]:
     """One subtitle file's lines, downloaded or kept from before."""
     prov = provider_of(file_id)
@@ -250,6 +249,7 @@ def _file_cues(job: Job, file_id) -> list[dict]:
             path.unlink()
     except OSError:
         pass
+    text = None
     if not path.exists():
         try:
             text = prov.download(file_id)
@@ -259,8 +259,8 @@ def _file_cues(job: Job, file_id) -> list[dict]:
             except OSError:
                 pass
             raise
-        path.write_text(text, encoding="utf-8")
-    cues = subtitles.parse(path.read_text(encoding="utf-8"))
+        _keep_text(path, text)
+    cues = subtitles.parse(text if text is not None else path.read_text(encoding="utf-8", errors="replace"))
     if not cues:
         raise BadSubtitleFile("The subtitle file had no lines in it.")
     if subtitles.looks_swedish(cues):
@@ -627,21 +627,24 @@ def _sv_english(job: Job, file_id) -> list[dict]:
     prov = provider_of(file_id)
     base = f"sv_{prov.name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}"
     kept, srt = job.cache / (base + ".json"), job.cache / (base + ".srt")
-    if kept.exists():
-        return json.loads(kept.read_text(encoding="utf-8"))
+    had = disk.cues(kept)
+    if had is not None:
+        return had
+    text = None
     if not srt.exists():
         try:
-            srt.write_text(prov.download(file_id), encoding="utf-8")
+            text = prov.download(file_id)
+            _keep_text(srt, text)
         except BadSubtitleFile as e:  # (a season's files without this episode, an empty file: not fetched again)
             log.info("job %s: Swedish file %s: %s", job.id, file_id, e)
-            kept.write_text("[]", encoding="utf-8")
+            disk.keep(kept, [])
             return []
-    cues, out = subtitles.parse(srt.read_text(encoding="utf-8")), []
+    cues, out = subtitles.parse(text if text is not None else srt.read_text(encoding="utf-8", errors="replace")), []
     if len(cues) >= 20 and subtitles.looks_swedish(cues):
         english = translators.run("opus", cues)
         if len(english) == len(cues):
             out = [{"s": c["s"], "e": c["e"], "t": e["t"], "sv": c["t"]} for e, c in zip(english, cues)]
-    kept.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    disk.keep(kept, out)
     return out
 
 
@@ -656,10 +659,12 @@ def _find_swedish(job: Job, st: dict) -> None:
             st.update(state="nothing", again=time.time() + SV_LATER)
             return
         saved, chosen, english = _sv_file(job), None, None
-        kept = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None
+        kept = disk.read(saved)
+        if kept and not (loose.number(kept.get("at")) is not None and isinstance(kept.get("cues"), list)):
+            kept = None
 
         def nothing() -> None:
-            saved.write_text(json.dumps({"at": time.time(), "cues": []}), encoding="utf-8")
+            disk.keep(saved, {"at": time.time(), "cues": []})
             st.update(state="nothing", again=time.time() + searches.NOTHING)
 
         def for_now() -> None:
@@ -721,8 +726,7 @@ def _find_swedish(job: Job, st: dict) -> None:
                     st["cues"] = cues
                     st["version"] += 1
                 st.update(state="ready", source=provider_of(chosen).name, final=final)
-                saved.write_text(json.dumps({"at": time.time(), "cues": st["cues"], "source": st["source"], "file": chosen,
-                                             "final": final}, ensure_ascii=False), encoding="utf-8")
+                disk.keep(saved, {"at": time.time(), "cues": st["cues"], "source": st["source"], "file": chosen, "final": final})
             if final and st["state"] == "ready":
                 break
             time.sleep(SV_AGAIN if st["state"] == "ready" else 3)
@@ -776,8 +780,9 @@ def prepare_foreign(job: Job, open_cues: list[dict]) -> None:
         return
     key = hashlib.sha1(json.dumps(open_cues, sort_keys=True).encode()).hexdigest()[:12]
     path = job.cache / f"svt_translated_{key}.json"
-    if path.exists():
-        job.foreign_cues, job.foreign_sv = json.loads(path.read_text(encoding="utf-8")), open_cues
+    had = disk.cues(path)
+    if had is not None:
+        job.foreign_cues, job.foreign_sv = had, open_cues
         return
     try:
         job.foreign_cues = translate.cues(open_cues)
@@ -785,7 +790,7 @@ def prepare_foreign(job: Job, open_cues: list[dict]) -> None:
         log.warning("Translating SVT's subtitles failed: %s", e)
         return
     job.foreign_sv = open_cues
-    path.write_text(json.dumps(job.foreign_cues, ensure_ascii=False), encoding="utf-8")
+    disk.keep(path, job.foreign_cues)
 
 
 def svt_track_ok(job: Job) -> bool:
@@ -807,8 +812,7 @@ def _svt_english_file(job: Job, engine: str):
 
 def svt_english(job: Job, engine: str) -> list[dict] | None:
     """SVT's Swedish lines in English by `engine`, if already made."""
-    f = _svt_english_file(job, engine)
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    return disk.cues(_svt_english_file(job, engine))
 
 
 def translate_svt(job: Job, engine: str) -> list[dict]:
@@ -855,7 +859,7 @@ def _translate_svt(job: Job, engine: str) -> list[dict]:
         for k, c in zip(rest, tail):
             got[k] = c
     job.tr_first = []
-    _svt_english_file(job, engine).write_text(json.dumps(got, ensure_ascii=False), encoding="utf-8")
+    disk.keep(_svt_english_file(job, engine), got)
     log.info("job %s: %d of SVT's lines translated by %s in %.1f s", job.id, len(got), engine, time.time() - t)
     return got
 
@@ -945,11 +949,8 @@ def hymt_english(job: Job, src: list[dict]) -> list[dict] | None:
     """Hy-MT3's English for these Swedish cues, if already made."""
     if not src:
         return None
-    f = _hymt_file(job, src)
-    if not f.exists():
-        return None
-    got = json.loads(f.read_text(encoding="utf-8"))
-    return got if len(got) == len(src) else None
+    got = disk.cues(_hymt_file(job, src))
+    return got if got is not None and len(got) == len(src) else None
 
 
 def _hymt_lines(job: Job, kind: str) -> tuple[list[dict], list[dict]]:
@@ -1005,10 +1006,7 @@ def _upgrade(job: Job, kind: str, src: list[dict], base: list[dict]) -> None:
         todo = [u for u, x in enumerate(texts) if src[spans[u][0][0]].get("k") != "sound" and not hymt.skip(x)]
         english: list[str | None] = [None] * len(texts)
         part = _hymt_file(job, src).with_suffix(".part.json")  # what is done so far: a restart keeps it
-        try:
-            done = json.loads(part.read_text(encoding="utf-8")) if part.exists() else {}
-        except ValueError:
-            done = {}
+        done = {u: x for u, x in (disk.read(part) or {}).items() if u.isdecimal() and (x is None or isinstance(x, str))}
         for u, text in done.items():
             if int(u) < len(english):
                 english[int(u)] = text
@@ -1031,11 +1029,11 @@ def _upgrade(job: Job, kind: str, src: list[dict], base: list[dict]) -> None:
                 english[u] = done[str(u)] = text
                 kept += not text
             todo = [u for u in todo if u not in got]
-            part.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
+            disk.keep(part, done)
             if _hymt_wanted(job, kind):
                 _hymt_show(job, kind, _hymt_merge(src, base, spans, shape, english), False)
         cues = _hymt_merge(src, base, spans, shape, english)
-        _hymt_file(job, src).write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
+        disk.keep(_hymt_file(job, src), cues)
         part.unlink(missing_ok=True)
         if _hymt_wanted(job, kind):
             _hymt_show(job, kind, cues, True)
@@ -1276,16 +1274,15 @@ def on_startup() -> None:
 
     def step(name: str, fn) -> None:  # (what a start waits for, in the log: it has crept up before)
         t = time.time()
-        fn()
+        try:
+            fn()
+        except Exception:  # (a part that can't start is one thing that doesn't work, not a server that isn't there)
+            log.exception("The %s couldn't be started: the rest starts without.", name)
         took.append(f"{name} {time.time() - t:.1f}")
     _started.clear()
-    try:
-        step("whisper", whisper_live.preload)
-        step("catalogue", catalog.start_background)
-        step("channels", iptv.start_background)
-    except BaseException:
-        _started.set()
-        raise
+    step("whisper", whisper_live.preload)
+    step("catalogue", catalog.start_background)
+    step("channels", iptv.start_background)
 
     def rest() -> None:
         try:
@@ -1298,21 +1295,15 @@ def on_startup() -> None:
 
 
 def _start_rest(step, took: list, t0: float) -> None:
-    try:
-        step("films", iptv_vod.start)  # before the saved jobs: a job for an IPTV film needs the film list loaded
-    except Exception:  # (SVT, the channels and the saved jobs still start)
-        log.exception("The film lists couldn't be read: the rest starts without them.")
+    step("films", iptv_vod.start)  # before the saved jobs: a job for an IPTV film needs the film list loaded
     threading.Timer(3, _prebuild_home).start()  # so the first visit after a restart doesn't wait ~10 s
     t = time.time()
-    try:
-        saved = json.loads(JOBS_FILE.read_text(encoding="utf-8")) if JOBS_FILE.exists() else []
-    except ValueError:
-        log.warning("jobs.json was unreadable; starting with an empty list")
-        saved = []
+    saved = [d for d in loose.fit(disk.read(JOBS_FILE, list), [{"id": str, "url": str, "query": str, "created": float, "svt_id": str, "hints": {}, "source": str}]) or []
+             if d.get("id") and (d.get("svt_id") or d.get("url"))]
     if saved:
         again = []
         for d in saved:
-            job = Job(d["url"], d.get("query", ""), d["id"], d.get("created"), d.get("svt_id"), d.get("hints"))
+            job = Job(d.get("url") or "", d.get("query") or "", d["id"], d.get("created"), d.get("svt_id"), d.get("hints"))
             job.source, job.selected_file = d.get("source"), d.get("selected_file")
             job.os_tried = d.get("os_tried", False)
             job.hand_picked = d.get("hand_picked", False)
@@ -1363,6 +1354,19 @@ app.include_router(brand.router)  # the page itself, with this server's name and
 app.include_router(lgtv.router)  # /lg/: the web app for old LG TVs
 app.include_router(lock.router)
 app.include_router(progress.router)  # "Fortsätt titta", from one device to the next
+
+
+@app.exception_handler(httpx.HTTPError)
+@app.exception_handler(httpx.InvalidURL)
+async def _outside_failed(request: Request, e: Exception):
+    """Whatever is asked for that has to be fetched, and can't be just now: said so, and not as a fault in here."""
+    log.info("%s: %s: %s", request.url.path[:80], type(e).__name__, str(e)[:120])
+    return JSONResponse({"detail": f"Servern fick inget svar utifrån ({type(e).__name__})."}, 502)
+
+
+@app.exception_handler(UnicodeDecodeError)
+async def _not_text(request: Request, e: Exception):
+    return JSONResponse({"detail": "What was sent isn't text."}, 400)
 
 
 class _GzipSome:
@@ -1854,10 +1858,8 @@ def _whisper_lines(job: Job) -> tuple[list[dict], list[list[float]]]:
         snap = job.transcriber.snapshot()
         return snap["cues"], snap["covered"]
     f = job.cache / "whisper.json" if job.info else None
-    if f and f.exists():
-        d = json.loads(f.read_text(encoding="utf-8"))
-        return d["cues"], d["covered"]
-    return [], []
+    d = (disk.read(f) if f else None) or {}
+    return (d["cues"], d["covered"]) if isinstance(d.get("cues"), list) and isinstance(d.get("covered"), list) else ([], [])
 
 
 @app.get("/api/eval")
@@ -2003,7 +2005,7 @@ def people_of(path: str = "", id: str = ""):
     elif path:
         t = (catalog._items.get(path) or {}).get("tmdb") or {}
         kind, tid = t.get("kind", ""), t.get("id", "")
-    if not str(tid).isdigit():
+    if not str(tid).isdecimal():
         return []
     genres.ensure(kind, int(tid))
     return people.of(f"{kind}:{int(tid)}")

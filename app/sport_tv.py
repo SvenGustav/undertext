@@ -10,7 +10,6 @@ leaves out what has been on for a while, so what was read is kept until it is ov
 from __future__ import annotations
 
 import html
-import json
 import logging
 import re
 import threading
@@ -19,7 +18,7 @@ from datetime import datetime
 
 import httpx
 
-from . import config, iptv, iptv_sport as sp, net, sport_world
+from . import config, disk, iptv, iptv_sport as sp, loose, net, sport_world
 from .sport_results import _same
 
 log = logging.getLogger("iptv.sporttv")
@@ -78,10 +77,10 @@ def _load() -> None:
         if _loaded:
             return
         _loaded.append(True)
-        try:
-            _state.update(json.loads(FILE.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            pass
+        got = disk.read(FILE) or {}
+        if loose.number(got.get("at")) is not None and isinstance(got.get("events"), dict):
+            _state.update(at=got["at"], events={k: e for k, e in got["events"].items() if isinstance(e, dict) and loose.number(e.get("start")) is not None
+                                                  and e.get("key") in sp.LEAGUES and all(isinstance(e.get(x), str) for x in ("id", "title", "a", "b"))})
 
 
 def refresh(now: float | None = None, fetch=None) -> int:
@@ -100,13 +99,7 @@ def refresh(now: float | None = None, fetch=None) -> int:
     with _lock:
         events = {i: e for i, e in _state["events"].items() if e["start"] > now - 12 * 3600} | {e["id"]: e for e in got}
         _state.update(at=now if got else now - EVERY + RETRY, events=events)
-        try:
-            FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(_state, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(FILE)
-        except OSError:
-            log.exception("couldn't keep the listing")
+        disk.keep(FILE, _state)
     return 1
 
 

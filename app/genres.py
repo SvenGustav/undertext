@@ -9,7 +9,6 @@ kept, and of two that would show mostly the same titles only the more interestin
 The facts (genres, keywords, countries, year, rating, Swedish poster) are fetched once per title in the
 background, about 2 a second, and kept in data/genre_facts.json; only TMDB ids are sent. The same request
 brings the cast and crew, which app/people.py keeps."""
-import json
 import logging
 import math
 import re
@@ -18,7 +17,7 @@ import time
 import unicodedata
 from datetime import date
 
-from . import catalog, config, iptv_vod, people, quick
+from . import catalog, config, disk, iptv_vod, loose, people, quick
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("genres")
@@ -46,23 +45,19 @@ NOT_STORIES = {REALITY, TALK, NEWS, SOAP}
 
 # ---------------------------------------------------------------- facts from TMDB
 
+_FACT = {"t": float, "r": float, "v": int, "g": [int], "c": [str], "o": [str], "k": [str], "y": int, "l": str, "rt": int, "p": str, "n": int}
+
+
 def _load() -> None:
-    try:
-        _facts.update(json.loads(FACTS_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    got = loose.entries(disk.read(FACTS_FILE), _FACT, "t")
+    _facts.update({k: v for k, v in got.items() if re.fullmatch(r"(?:movie|tv):[0-9]+", k) and (v.get("gone") or all(x in v for x in ("r", "v", "g", "c", "k")))})
     _read.append(True)
 
 
 def _save() -> None:
     with _facts_lock:
-        data = json.dumps(_facts, ensure_ascii=False, separators=(",", ":"))
-    try:
-        tmp = FACTS_FILE.with_suffix(".tmp")
-        tmp.write_text(data, encoding="utf-8")
-        tmp.replace(FACTS_FILE)
-    except OSError as e:
-        log.info("could not save facts: %s", e)
+        data = dict(_facts)
+    disk.keep(FACTS_FILE, data)
 
 
 def _fetch(kind: str, tid: int) -> dict:
@@ -77,9 +72,9 @@ def _fetch(kind: str, tid: int) -> dict:
     run = d.get("runtime") or (d.get("episode_run_time") or [None])[0]
     prod = [c.get("iso_3166_1") for c in d.get("production_countries") or [] if c.get("iso_3166_1")]
     return {"t": time.time(), "r": round(float(d.get("vote_average") or 0), 1), "v": int(d.get("vote_count") or 0),
-            "g": [g["id"] for g in d.get("genres") or []], "c": sorted(set(d.get("origin_country") or []) | set(prod)),
+            "g": [g["id"] for g in d.get("genres") or [] if g.get("id")], "c": sorted(set(d.get("origin_country") or []) | set(prod)),
             "o": sorted(set(d.get("origin_country") or [])),
-            "k": sorted({k["name"].lower() for k in kw if k.get("name")}), "y": int(when) if when.isdigit() else None,
+            "k": sorted({k["name"].lower() for k in kw if k.get("name")}), "y": int(when) if when.isdecimal() else None,
             "l": d.get("original_language") or "", "rt": run, "p": d.get("poster_path") or "",
             "n": len(d.get("seasons") or []) if kind == "tv" else None}
 
@@ -178,8 +173,11 @@ def start_background() -> None:
     def loop():
         time.sleep(90)  # after the catalogue and the IPTV lists have loaded
         while not _stop.is_set():
-            _collect()
-            build(force=True)
+            try:
+                _collect()
+                build(force=True)
+            except Exception:  # (tried again the next time round: it used to end here until a restart)
+                log.exception("genres: the categories weren't made")
             _stop.wait(12 * 3600)
     threading.Thread(target=loop, daemon=True, name="genres").start()
 

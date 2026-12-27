@@ -35,7 +35,7 @@ from . import net
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from . import catalog, config, film_holes, iptv, kept, lock, quick, trailers
+from . import catalog, config, disk, film_holes, iptv, kept, lock, loose, quick, trailers
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("iptv.vod")
@@ -176,7 +176,27 @@ def _api(src: dict, action: str, timeout: float = 180, **kw):
     except (httpx.ConnectError, httpx.ConnectTimeout):
         iptv.note_list(src["id"], "catalogue", False, hard=True)  # no connection at all, twice: iptv.down (a stream answering ends it)
         raise
-    return r.json()
+    try:
+        return loose.read(r.content)
+    except ValueError as e:
+        raise httpx.DecodingError(f"The list's answer couldn't be read ({str(e)[:60]}).") from None
+
+
+def _entries(got, shape: dict, what: str, had: bool) -> list[dict]:
+    """The titles in a list's answer. One that is empty, or something else, when there were titles before is an
+    account that has lost its head for an hour: ValueError, and what was there stays."""
+    out = loose.fit(got, [shape])
+    if had and not out:
+        raise ValueError(f"The list came without {what}: the ones from before are kept.")
+    return out or []
+
+
+_FILM = {"stream_id": loose.ID, "name": str, "stream_icon": str, "tmdb": str, "container_extension": str, "added": int}
+_SAYS = {k: str for k in ("plot", "description", "director", "actors", "cast", "genre", "country", "age", "mpaa_rating", "cover_big", "movie_image", "cover",
+                          "releasedate", "releaseDate", "release_date", "tmdb_id", "tmdb", "youtube_trailer", "name", "o_name", "duration", "tagline")}
+_EPISODE = {"id": loose.ID, "title": str, "episode_num": int, "season": int, "container_extension": str,
+            "info": {"movie_image": str, "plot": str, "duration_secs": float}}
+_SHOW = {"series_id": loose.ID, "name": str, "cover": str, "tmdb": str, "last_modified": int, "plot": str, "genre": str}
 
 
 def _file(sid: str) -> Path:
@@ -188,25 +208,27 @@ def refresh(src: dict) -> None:
     if src.get("kind") != "xtream":
         return
     t = time.time()
-    mc = {str(c.get("category_id")): c.get("category_name") or "Övrigt" for c in _api(src, "get_vod_categories") or []}
-    sc = {str(c.get("category_id")): c.get("category_name") or "Övrigt" for c in _api(src, "get_series_categories") or []}
+    with _lock:
+        old = {"m": any(v["src"] == src["id"] for v in movies.values()), "s": any(v["src"] == src["id"] for v in series.values())}
+    mc = iptv._names(_entries(_api(src, "get_vod_categories"), {}, "its kinds of films", old["m"]))
+    sc = iptv._names(_entries(_api(src, "get_series_categories"), {}, "its kinds of series", old["s"]))
     ms = []
-    for v in _api(src, "get_vod_streams", timeout=300) or []:
+    for v in _entries(_api(src, "get_vod_streams", timeout=300), _FILM, "films", old["m"]):
         if v.get("stream_id") is None or v.get("is_adult") in (1, "1"):
             continue
         name, year = clean(v.get("name") or "")
         ms.append({"s": v["stream_id"], "n": name, "y": year, "i": v.get("stream_icon") or "",
                    "c": mc.get(str(v.get("category_id")), "Övrigt"), "t": str(v.get("tmdb") or ""),
-                   "x": v.get("container_extension") or "mp4", "a": int(v.get("added") or 0), "r": _num(v.get("rating"))})
+                   "x": v.get("container_extension") or "mp4", "a": v.get("added") or 0, "r": _num(v.get("rating"))})
     ss = []
-    for v in _api(src, "get_series", timeout=300) or []:
+    for v in _entries(_api(src, "get_series", timeout=300), _SHOW, "series", old["s"]):
         if v.get("series_id") is None:
             continue
         name, year = clean(v.get("name") or "")
         year = year or _year(v.get("releaseDate") or v.get("release_date"))
         ss.append({"s": v["series_id"], "n": name, "y": year, "i": v.get("cover") or "",
                    "c": sc.get(str(v.get("category_id")), "Övrigt"), "t": str(v.get("tmdb") or ""),
-                   "a": int(v.get("last_modified") or 0), "r": _num(v.get("rating")),
+                   "a": v.get("last_modified") or 0, "r": _num(v.get("rating")),
                    "p": (v.get("plot") or "")[:400], "g": v.get("genre") or ""})
     data = {"movies": ms, "series": ss}
     _load(src["id"], data)
@@ -215,10 +237,7 @@ def refresh(src: dict) -> None:
 
 
 def _num(v) -> float:
-    try:
-        return float(v or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    return float(loose.number(v, 0.0))
 
 
 def _year(s) -> int | None:
@@ -261,11 +280,21 @@ def _save_cleaned(sid: str, data: dict) -> None:
                for part in ("movies", "series")}
         out["clean"] = _clean_mark()
         with _saving:
-            tmp = _file(sid).with_suffix(".tmp")
-            tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(_file(sid))
+            disk.write(_file(sid), out)
     except Exception as e:  # (the file stays as it was: its names are cleaned again at the next start)
         log.info("%s: not kept with its names cleaned (%s)", _file(sid).name, type(e).__name__)
+
+
+_PROBE = {"duration": float, "audio": int, "language": str, "height": int, "rate": str, "texts": [{"index": int, "codec": str, "lang": str, "title": str}]}
+
+
+def _is_title(m) -> bool:
+    """Whether a kept film or series has what every page reads of it. (By hand: there are 300 000 of them at a start.)"""
+    try:
+        return (type(m["n"]) is type(m["c"]) is type(m["t"]) is type(m["i"]) is str and type(m["a"]) is int and type(m["s"]) in (int, str)
+                and type(m["r"]) in (float, int) and (m["y"] is None or type(m["y"]) is int) and type(m.get("p", "")) is type(m.get("g", "")) is type(m.get("x", "")) is str)
+    except (KeyError, TypeError):
+        return False
 
 
 def _load(sid: str, data: dict) -> bool:
@@ -273,6 +302,13 @@ def _load(sid: str, data: dict) -> bool:
     them: the 300 000 of them aren't put through it again at each start (a third of the eight seconds the film
     lists take)."""
     cleaned = data.get("clean") == _clean_mark()
+    for part in ("movies", "series"):
+        if not isinstance(data.get(part), list):
+            raise ValueError(f"no {part} in what was kept")
+        good = [m for m in data[part] if _is_title(m)]
+        if len(good) < .9 * len(data[part]):  # (written otherwise, by another version: the list is asked again)
+            raise ValueError(f"{len(data[part]) - len(good)} of {len(data[part])} {part} can't be read")
+        data[part] = good
     with _lock:
         for d in (movies, series):
             for k in [k for k, v in d.items() if v["src"] == sid]:
@@ -301,7 +337,7 @@ def _load(sid: str, data: dict) -> bool:
         id_year.clear()
         for kind, d in (("m", movies), ("s", series)):
             for k, v in d.items():
-                if v.get("t") and v["t"].isdigit() and int(v["t"]) and not v["x18"]:  # (0: none)
+                if v.get("t") and v["t"].isdecimal() and int(v["t"]) and not v["x18"]:  # (0: none)
                     by_tmdb.setdefault((kind, int(v["t"])), k)
                     if v["y"]:
                         id_year.setdefault((kind, int(v["t"])), v["y"])
@@ -479,10 +515,7 @@ def start() -> None:
     threading.Thread(target=_adult_keep_up, daemon=True, name="vod-adult").start()
     lock.age_changed.append(lambda: threading.Thread(target=fill_ages, daemon=True, name="vod-ages").start())
     lock.age_changed.append(_age_changed)
-    try:  # what reading each film found (start() of a film relies on it)
-        _probe_cache.update(json.loads(PROBES_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    _probe_cache.update(loose.entries(disk.read(PROBES_FILE), _PROBE, "duration", "audio", "height", "texts"))  # what reading each film found (start() of a film relies on it)
     for d in Path(tempfile.gettempdir()).glob("svt-vod-*"):  # left by a server that was stopped abruptly
         try:
             if time.time() - d.stat().st_mtime > 2 * 3600:
@@ -490,15 +523,15 @@ def start() -> None:
         except OSError:
             pass
     for s in iptv.sources:
-        f = _file(s["id"])
-        if f.exists():
+        data, good = disk.read(_file(s["id"])), False
+        if data is not None:
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
                 if not _load(s["id"], data):  # written before files said so: this once, behind the start
                     threading.Thread(target=_save_cleaned, args=(s["id"], data), daemon=True, name="vod-save").start()
+                good = True
             except Exception as e:
-                log.warning("%s: %s", f.name, e)
-        elif s.get("kind") == "xtream":  # added before films and series were read
+                log.warning("%s: %s: %s", _file(s["id"]).name, type(e).__name__, e)
+        if not good and s.get("kind") == "xtream":  # added before films and series were read, or what was kept is damaged
             threading.Thread(target=_safe_refresh, args=(s,), daemon=True).start()
     threading.Thread(target=_upkeep, daemon=True, name="vod-upkeep").start()
     _shelf_start()
@@ -593,20 +626,12 @@ def _too_old(key: str) -> bool:
 
 
 def _ages_load() -> None:
-    try:
-        _ages.update(json.loads(AGES_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    _ages.update({k: v for k, v in loose.rows(disk.read(AGES_FILE), float).items() if len(v) > 1 and (v[1] is None or type(v[1]) is int)})
 
 
 def _ages_save() -> None:
-    try:
-        with _ages_lock:
-            tmp = AGES_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(_ages), encoding="utf-8")
-            tmp.replace(AGES_FILE)
-    except OSError as e:
-        log.info("age ratings: could not save: %s", e)
+    with _ages_lock:
+        disk.keep(AGES_FILE, dict(_ages))
 
 
 _ages_busy = threading.Lock()
@@ -692,7 +717,7 @@ def _poster(key: str, v: dict) -> tuple[str, str]:
 def tmdb_id(kind: str, v: dict) -> str:
     """The title's TMDB id: its own, else that of another copy in the list with the same name (a category's copy
     can come without one), when the name is only ever that one title, else the one found by its title (find_id)."""
-    if v["t"].isdigit() and int(v["t"]):
+    if v["t"].isdecimal() and int(v["t"]):
         return v["t"]
     y = v.get("y")
     for tid in (by_name.get((kind, v["n"].casefold())), (_found.get(_found_key(kind, v["n"], y)) or (0, ""))[1],
@@ -758,7 +783,7 @@ def remember_id(kind: str, v: dict, tid: str, key: str = "") -> None:
     the same film as its others in search and rows, and not only on its own page. (With its key it joins its
     others at once: all the copies are grouped again only every ten minutes or so.)"""
     tid = str(tid or "")
-    if not tid.isdigit() or not int(tid) or (v["t"].isdigit() and int(v["t"])) or tmdb_id(kind, v) == tid:
+    if not tid.isdecimal() or not int(tid) or (v["t"].isdecimal() and int(v["t"])) or tmdb_id(kind, v) == tid:
         return
     with _found_lock:
         _found[_found_key(kind, v["n"], v.get("y"))] = [int(time.time()), str(tid)]
@@ -786,20 +811,12 @@ def _found_key(kind: str, name: str, year) -> str:
 
 
 def _found_load() -> None:
-    try:
-        _found.update(json.loads(FOUND_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    _found.update({k: v for k, v in loose.rows(disk.read(FOUND_FILE), float, str).items() if not v[1] or v[1].isdecimal()})
 
 
 def _found_save() -> None:
-    try:
-        with _found_lock:  # (one save at a time: a page and the background can both have found something)
-            tmp = FOUND_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(_found), encoding="utf-8")
-            tmp.replace(FOUND_FILE)
-    except OSError as e:
-        log.info("found ids: could not save: %s", e)
+    with _found_lock:  # (one save at a time: a page and the background can both have found something)
+        disk.keep(FOUND_FILE, dict(_found))
 
 
 def _plain_title(s: str) -> str:
@@ -875,7 +892,7 @@ def _card_movie(vid: str, m: dict) -> dict:
     return _svt_first({"id": vid, "title": shown(m["n"]), "sub": str(m["y"] or ""), "year": m["y"], "portrait": pic, "alt": alt,
                        "img": pic, "href": f"#/iptv/film/{vid}", "rating": _rating(m["r"]), "kind": "film", "src": "iptv",
                        "k": f"movie:{int(t)}" if t else f"iptv:{_core(m['n'])}:{m['y']}",
-                       "preview": f"/api/iptv/preview/{vid}" if m["t"].isdigit() else ""})
+                       "preview": f"/api/iptv/preview/{vid}" if m["t"].isdecimal() else ""})
 
 
 def _card_series(serid: str, v: dict) -> dict:
@@ -884,7 +901,7 @@ def _card_series(serid: str, v: dict) -> dict:
     return _svt_first({"id": serid, "title": shown(v["n"]), "sub": str(v["y"] or ""), "year": v["y"], "portrait": pic, "alt": alt,
                        "img": pic, "href": f"#/iptv/serie/{serid}", "rating": _rating(v["r"]), "kind": "serie", "src": "iptv",
                        "k": f"tv:{int(t)}" if t else f"iptv:{_core(v['n'])}:{v['y']}",
-                       "preview": f"/api/iptv/preview/{serid}" if v["t"].isdigit() else ""})
+                       "preview": f"/api/iptv/preview/{serid}" if v["t"].isdecimal() else ""})
 
 
 def _svt_first(c: dict) -> dict:
@@ -962,7 +979,7 @@ def _more(kind: str, own: str, t: dict, cat: str) -> list[dict]:
 def _details(kind: str, tid: str) -> dict:
     """Everything shown about a title in one TMDB request (kept a day): text, pictures, related, trailer."""
     return _sv(f"/{kind}/{tid}", append_to_response="recommendations,similar,videos",
-               include_video_language="sv,en,null") if str(tid).isdigit() else {}
+               include_video_language="sv,en,null") if str(tid).isdecimal() else {}
 
 
 def _tmdb_poster(t: dict) -> str:
@@ -1329,7 +1346,7 @@ def film_info(vid: str) -> dict:
         elif not asked:
             raise RuntimeError("its list isn't answering")  # (not half a minute's wait for it)
         else:
-            i = (_api(_src(m["src"]), "get_vod_info", timeout=30, vod_id=m["s"]) or {}).get("info") or {}
+            i = (loose.fit(_api(_src(m["src"]), "get_vod_info", timeout=30, vod_id=m["s"]), {"info": _SAYS}) or {}).get("info") or {}
             kept.put("vod:" + vid, {k: i[k] for k in _LIST_SAYS if i.get(k)})
     except Exception as e:  # the details are a nicety: the film plays without them
         log.info("film details %s: %s", vid, e)
@@ -1341,7 +1358,8 @@ def film_info(vid: str) -> dict:
     remember_id("m", m, tid, vid)
     t = early.result() if early and tid == m["t"] else _details("movie", tid)
     cat = shown_cat("m", m, [g["id"] for g in t.get("genres") or [] if g.get("id")] or None)
-    back = (back[0] if isinstance(back, list) and back else back) or ""
+    back = back[0] if isinstance(back, list) and back else back
+    back = back if isinstance(back, str) else ""
     if t.get("backdrop_path"):
         back = f"https://image.tmdb.org/t/p/w1280{t['backdrop_path']}"
     out = {"id": vid, "title": shown(m["n"]), "year": m["y"] or _year(i.get("releasedate")) or _year(t.get("release_date")),
@@ -1441,22 +1459,33 @@ def series_info(serid: str) -> dict:
         return had[1]
     if v.get("t"):
         _leaf.submit(_details, "tv", v["t"])  # TMDB while the list is asked (kept, so asked once)
-    d = _api(_src(v["src"]), "get_series_info", timeout=60, series_id=v["s"]) or {}
+    d = _api(_src(v["src"]), "get_series_info", timeout=60, series_id=v["s"])
+    if isinstance(d, dict) and isinstance(d.get("episodes"), list):  # (some lists: a list of seasons, each a list, or of all episodes)
+        rows = d["episodes"]
+        by: dict[str, list] = {}
+        for n, x in enumerate(rows):
+            for e in x if isinstance(x, list) else [x]:
+                by.setdefault(str((loose.whole(e.get("season")) if isinstance(e, dict) else None) or (n if isinstance(x, list) else 1)), []).append(e)
+        d["episodes"] = by
+    d = loose.fit(d, {"info": _SAYS, "episodes": {}}) or {}
     i = d.get("info") or {}
     back = i.get("backdrop_path")
     if isinstance(back, list):
         back = back[0] if back else ""
+    back = back if isinstance(back, str) else ""
     seasons = []
-    eps = d.get("episodes") or {}
-    for sn in sorted(eps, key=lambda x: int(x) if str(x).isdigit() else 999):
+    eps = {sn: loose.fit(x, [_EPISODE]) or [] for sn, x in (d.get("episodes") or {}).items()}
+    for sn in sorted(eps, key=lambda x: int(x) if str(x).isdecimal() else 999):
         items = []
-        for e in eps[sn] or []:
+        for e in eps[sn]:
+            if not e.get("id"):
+                continue
             ei = e.get("info") or {}
             title = str(e.get("title") or "")
             m = _SE.search(title)
             n = int(_num(e.get("episode_num"))) or (int(m.group(2)) if m else 0)
-            loose = not n  # no number: the copy number in "Klovn S1EP00 (2)", else its place in the list (see _sort_out)
-            if loose:
+            unnumbered = not n  # no number: the copy number in "Klovn S1EP00 (2)", else its place in the list (see _sort_out)
+            if unnumbered:
                 k = re.search(r"\((\d{1,2})\)\s*$", title)
                 copies = any(re.search(r"\(\d{1,2}\)\s*$", str(x.get("title") or "")) for x in eps[sn] if not int(_num(x.get("episode_num"))))
                 n = int(k.group(1)) if k else 1 if copies else len(items) + 1
@@ -1465,9 +1494,9 @@ def series_info(serid: str) -> dict:
                 title = f"Avsnitt {n}"
             if re.fullmatch(r"(?i)episode\s*\d+", title):
                 title = f"Avsnitt {n}"
-            items.append({"video": f"vod-{v['src']}-e{e['id']}-s{v['s']}", "title": title, "sn": int(e.get("season") or sn), "en": n,
+            items.append({"video": f"vod-{v['src']}-e{e['id']}-s{v['s']}", "title": title, "sn": e.get("season") or loose.whole(sn, 1), "en": n,
                           "img": ei.get("movie_image") or "", "plot": ei.get("plot") or "", "duration": _num(ei.get("duration_secs")) or None,
-                          "exact": _num(ei.get("duration_secs")) or None, "x": e.get("container_extension") or "mkv"} | ({"loose": True} if loose else {}))
+                          "exact": _num(ei.get("duration_secs")) or None, "x": e.get("container_extension") or "mkv"} | ({"loose": True} if unnumbered else {}))
         items.sort(key=lambda x: x["en"])
         if items:
             seasons.append({"n": items[0]["sn"], "name": f"Säsong {items[0]['sn']}", "episodes": items})
@@ -1617,10 +1646,11 @@ def local_url(vid: str) -> str:
 
 
 def _idx_meta(vid: str) -> dict:
-    try:
-        return json.loads((IDX_DIR / f"{vid}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    got = disk.read(IDX_DIR / f"{vid}.json") or {}
+    parts = got.get("parts")
+    if isinstance(got.get("size"), int) and isinstance(parts, list) and all(isinstance(p, list) and len(p) == 2 and all(isinstance(x, int) for x in p) for p in parts):
+        return got
+    return {}
 
 
 def _idx_part(vid: str, start: int) -> Path:
@@ -1641,7 +1671,7 @@ def _idx_keep(vid: str, size: int, start: int, data: bytes, head: bool) -> None:
             _idx_part(vid, p[0]).unlink(missing_ok=True)
         _idx_part(vid, start).write_bytes(data)
         parts.append([start, start + len(data)])
-        (IDX_DIR / f"{vid}.json").write_text(json.dumps({"size": size, "parts": sorted(parts)}), encoding="utf-8")
+        disk.write(IDX_DIR / f"{vid}.json", {"size": size, "parts": sorted(parts)})
         files = sorted(IDX_DIR.glob("*.bin"), key=lambda f: f.stat().st_atime)
         total = sum(f.stat().st_size for f in files)
         for f in files:  # over the limit: forget the least lately used films (both parts)
@@ -2096,10 +2126,7 @@ def _shape(duration: float | None, st: list[dict]) -> dict:
 def _keep(vid: str, out: dict) -> dict:
     with _probe_lock:  # (reads ahead run in several threads)
         _probe_cache[vid] = out
-        try:
-            PROBES_FILE.write_text(json.dumps(_probe_cache), encoding="utf-8")
-        except OSError:
-            pass
+        disk.keep(PROBES_FILE, _probe_cache)
     return out
 
 
@@ -2853,10 +2880,7 @@ def wish(items: list[dict]) -> None:
                 out.append(w[i])
     out = out[:8]
     _wishes[:] = out
-    try:
-        SHELF_FILE.write_text(json.dumps(out), encoding="utf-8")
-    except OSError:
-        pass
+    disk.keep(SHELF_FILE, out)
 
 
 def _next_episode(vid: str) -> str | None:
@@ -2985,10 +3009,7 @@ def _shelf_trim(keep: set) -> None:
 
 
 def _shelf_start() -> None:
-    try:
-        _wishes[:] = json.loads(SHELF_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
+    _wishes[:] = [w for w in disk.read(SHELF_FILE, list) or [] if isinstance(w, list) and len(w) == 2 and isinstance(w[0], str) and isinstance(w[1], int)]
     for x in SHELF_DIR.glob("*.part"):  # left by a server that was stopped meanwhile
         shutil.rmtree(x, ignore_errors=True)
     iptv.claims.append(shelf_yield)
@@ -3000,15 +3021,22 @@ def _shelf_start() -> None:
 def _upkeep() -> None:
     while True:
         time.sleep(30)
-        with _runs_lock:
-            for vid, r in list(_runs.items()):
-                idle = time.time() - r.seen
-                if r.running() and idle > 60:  # the player stopped asking: stop making pieces
-                    r.halt()
-                    _pool.submit(_shelve, r)  # (left without a word: the TV turned off)
-                if idle > 30 * 60:
-                    shutil.rmtree(r.dir, ignore_errors=True)
-                    del _runs[vid]
+        try:
+            _stop_unwatched()
+        except Exception:  # (and on with it: films nobody watches must not be made for ever)
+            log.exception("films nobody watches")
+
+
+def _stop_unwatched() -> None:
+    with _runs_lock:
+        for vid, r in list(_runs.items()):
+            idle = time.time() - r.seen
+            if r.running() and idle > 60:  # the player stopped asking: stop making pieces
+                r.halt()
+                _pool.submit(_shelve, r)  # (left without a word: the TV turned off)
+            if idle > 30 * 60:
+                shutil.rmtree(r.dir, ignore_errors=True)
+                del _runs[vid]
 
 
 def stop_all() -> None:
@@ -3038,22 +3066,14 @@ _posters_read: list = []  # (set once the posters kept on disk have been read)
 
 
 def _posters_load() -> None:
-    try:
-        _posters.update(json.loads(POSTERS_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    _posters.update(loose.rows(disk.read(POSTERS_FILE), float, str))
     _posters_read.append(True)
 
 
 def _posters_save() -> None:
     if not _posters_read:
         return  # (a stop in the middle of a start: what is on disk was never read, and isn't written over)
-    try:
-        tmp = POSTERS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_posters), encoding="utf-8")
-        tmp.replace(POSTERS_FILE)
-    except OSError as e:
-        log.info("posters: could not save: %s", e)
+    disk.keep(POSTERS_FILE, dict(_posters))
 
 
 def find_poster(key: str) -> str:
@@ -3070,7 +3090,7 @@ def find_poster(key: str) -> str:
     kind = "movie" if key in movies else "tv"
     url = ""
     try:
-        if str(v.get("t") or "").isdigit():
+        if str(v.get("t") or "").isdecimal():
             p = _details(kind, v["t"]).get("poster_path")
             url = f"https://image.tmdb.org/t/p/w342{p}" if p else ""
         if not url:
@@ -3095,7 +3115,7 @@ def _search_poster(kind: str, name: str, year: int | None) -> str:
     "Best of" prefix, and as the other kind (lists file some films as series and the other way)."""
     def yr(r):
         d = (r.get("release_date") or r.get("first_air_date") or "")[:4]
-        return int(d) if d.isdigit() else None
+        return int(d) if d.isdecimal() else None
     names = [name]
     bare = re.sub(r"\s{2,}", " ", _JUNK.sub(" ", name)).strip(" -:")
     bare = re.sub(r"^(?:Skavlan )?Best of\s+", "", bare, flags=re.I)
@@ -3656,7 +3676,7 @@ def _featured_make(n: int) -> list[dict]:
         for c in _items(ck)[:12]:
             with _lock:
                 v = movies.get(c["id"]) or series.get(c["id"])
-            if not v or not str(v.get("t") or "").isdigit():
+            if not v or not str(v.get("t") or "").isdecimal():
                 continue
             t = _details("movie" if c["id"] in movies else "tv", v["t"])
             if not t.get("backdrop_path") or not (t.get("overview") or "").strip():

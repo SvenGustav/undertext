@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import gzip
+import zlib
 import hashlib
 import json
 import logging
@@ -43,7 +44,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import config, iptv_repeats, kept, lock, quick
+from . import config, disk, iptv_repeats, kept, lock, loose, quick
 
 log = logging.getLogger("iptv")
 
@@ -239,6 +240,21 @@ def _language(value: str) -> str | None:
     return LANGS.get(v) or (v if re.fullmatch(r"[a-z]{2}", v) else None)
 
 
+_PLAIN_URL = re.compile(r"https?://[\w.-]+(?::\d{1,5})?(?:[/?#][!-~]*)?", re.A)
+
+
+def _good_url(url: str) -> bool:
+    """An address that can be asked for (one that can't would fail in the middle of something else)."""
+    if _PLAIN_URL.fullmatch(url):
+        return True
+    if not url.startswith(("http://", "https://")):
+        return False
+    try:
+        return bool(httpx.URL(url).host)
+    except (httpx.InvalidURL, ValueError, TypeError):
+        return False
+
+
 def parse_m3u(text: str) -> tuple[list[str], list[dict]]:
     """(programme guide links from the header, channels) from an M3U playlist."""
     guides: list[str] = []
@@ -246,7 +262,7 @@ def parse_m3u(text: str) -> tuple[list[str], list[dict]]:
     info: dict | None = None
     headers: dict[str, str] = {}
     group = ""
-    for raw in text.splitlines():
+    for raw in loose.text(text).splitlines():
         line = raw.strip().lstrip("﻿")
         if not line:
             continue
@@ -283,7 +299,7 @@ def parse_m3u(text: str) -> tuple[list[str], list[dict]]:
                 k, _, v = part.partition("=")
                 if k.lower() in ("user-agent", "referer", "referrer", "origin"):
                     headers[{"user-agent": "User-Agent", "origin": "Origin"}.get(k.lower(), "Referer")] = v
-            if url.startswith(("http://", "https://")):
+            if _good_url(url):
                 out.append(info | {"url": url, "headers": dict(headers), "group": info["group"] or group or "Övrigt"})
             info = None
     return guides, out
@@ -293,6 +309,19 @@ def _get(url: str, **kw) -> httpx.Response:
     r = net.get(url, headers={"User-Agent": UA}, follow_redirects=True, timeout=kw.pop("timeout", 60), **kw)
     r.raise_for_status()
     return r
+
+
+def _json(url: str, shape, **kw):
+    """A list's answer (see loose.py); httpx.DecodingError when it isn't one: an error page, half an answer."""
+    r = _get(url, **kw)
+    try:
+        return loose.read(r.content, shape)
+    except ValueError as e:
+        raise httpx.DecodingError(f"The list's answer couldn't be read ({str(e)[:60]}).") from None
+
+
+def _names(cats) -> dict[str, str]:
+    return {str(c.get("category_id")): loose.text(c.get("category_name")) or "Övrigt" for c in cats or [] if isinstance(c, dict)}
 
 
 def _cid(source_id: str, key: str) -> str:
@@ -307,7 +336,7 @@ def _load_m3u(src: dict) -> tuple[list[str], list[dict]]:
     guides, items = parse_m3u(text)
     for i, c in enumerate(items):
         c["id"] = _cid(src["id"], c["url"])
-        c["num"] = int(c["chno"]) if str(c.get("chno", "")).isdigit() else i + 1
+        c["num"] = loose.whole(c.get("chno")) or i + 1
     return guides, items
 
 
@@ -316,17 +345,19 @@ def _xtream_base(src: dict) -> str:
     return s if s.startswith(("http://", "https://")) else "http://" + s
 
 
+_LIVE = {"stream_id": loose.ID, "name": str, "stream_icon": str, "epg_channel_id": str, "num": int}
+
+
 def _load_xtream(src: dict) -> tuple[list[str], list[dict]]:
     base, cred = _xtream_base(src), {"username": src["username"], "password": src["password"]}
-    me = _get(f"{base}/player_api.php", params=cred).json()
-    if not isinstance(me, dict) or str((me.get("user_info") or {}).get("auth")) != "1":
+    me = _json(f"{base}/player_api.php", loose.ANY, params=cred)
+    if str(((loose.fit(me, {"user_info": {"auth": loose.ANY}}) or {}).get("user_info") or {}).get("auth")) not in ("1", "True"):
         raise RuntimeError("The Xtream account was not accepted (wrong server, username or password?).")
-    cats = {str(c.get("category_id")): c.get("category_name") or "Övrigt"
-            for c in _get(f"{base}/player_api.php", params=cred | {"action": "get_live_categories"}).json() or []}
+    cats = _names(_json(f"{base}/player_api.php", [{}], params=cred | {"action": "get_live_categories"}))
     items = []
-    for i, s in enumerate(_get(f"{base}/player_api.php", params=cred | {"action": "get_live_streams"}, timeout=180).json() or []):
+    for i, s in enumerate(_json(f"{base}/player_api.php", [_LIVE], params=cred | {"action": "get_live_streams"}, timeout=180)):
         sid = s.get("stream_id")
-        if sid is None:
+        if sid is None or sid == "":
             continue
         items.append({"id": _cid(src["id"], f"xtream:{sid}"), "name": s.get("name") or "?", "logo": s.get("stream_icon") or "",
                       "group": cats.get(str(s.get("category_id")), "Övrigt"), "tvg_id": s.get("epg_channel_id") or "",
@@ -336,10 +367,7 @@ def _load_xtream(src: dict) -> tuple[list[str], list[dict]]:
 
 
 def _save_sources() -> None:
-    DIR.mkdir(parents=True, exist_ok=True)
-    tmp = SOURCES_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sources, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(SOURCES_FILE)
+    disk.write(SOURCES_FILE, sources, indent=1)
 
 
 def _source(sid: str) -> dict:
@@ -367,6 +395,11 @@ def refresh(src: dict, guide_too: bool = True, names_only: bool = False) -> None
     try:
         loader = _load_xtream if src["kind"] == "xtream" else _load_m3u
         guides, items = loader(src)
+        had = [c for c in list(channels.values()) if c["source"] == src["id"]]
+        if had and not items:  # (a list that is being changed, or has lost its head for an hour)
+            raise RuntimeError("The list came without channels: the ones from before are kept.")
+        if had and all(c["group"] == "Övrigt" for c in items) and len({c.get("group") for c in had}) > 1:
+            raise RuntimeError("The list came without its groups: the channels from before are kept.")
         with _fam_making:  # (who asks for the families meanwhile gets them as they were)
             with _lock:
                 items = _tidy(items, src["id"])
@@ -379,7 +412,7 @@ def refresh(src: dict, guide_too: bool = True, names_only: bool = False) -> None
                 src.update(count=len(items), error=None, guide_urls=guides, names_at=time.time())
                 if not names_only:
                     src["refreshed"] = time.time()
-                (DIR / f"{src['id']}.channels.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+                disk.keep(DIR / f"{src['id']}.channels.json", items)
                 _save_sources()
             _make_families()
         log.info("playlist %s: %d channels", src["name"], len(items))
@@ -416,16 +449,13 @@ def _scrub(text: str, src: dict) -> str:
 # ---------------------------------------------------------------- programme guide
 
 def _xmltv_time(s: str) -> float | None:
-    s = (s or "").strip()
-    m = re.match(r"(\d{14})\s*([+-]\d{4})?", s)
+    m = re.match(r"(\d{12})(\d{2})?\d*\s*([+-]\d{2}:?\d{2})?", (s or "").strip(), re.A)  # (the seconds may be left out)
     if not m:
         return None
-    dt = datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
-    if m.group(2):
-        dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S%z")
-    else:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    try:
+        return datetime.strptime(m.group(1) + (m.group(2) or "00") + (m.group(3) or "+0000"), "%Y%m%d%H%M%S%z").timestamp()
+    except (ValueError, OverflowError, OSError):  # (the 31st of February)
+        return None
 
 
 def _norm(name: str) -> str:
@@ -448,12 +478,17 @@ def parse_xmltv(f, wanted: list[dict], now: float | None = None) -> dict[str, li
     out: dict[str, list[list]] = {}
     try:
         _read_xmltv(f, by_id, by_name, xml_to_ours, out, now)
-    except ET.ParseError as e:  # a broken file: keep what was read before the fault
+    except LookupError as e:  # (in letters of a kind nobody knows)
+        raise ValueError(f"The guide can't be read: {e}") from None
+    except (ET.ParseError, ValueError, EOFError, zlib.error) as e:  # a broken file: keep what was read before the fault
         if not out:
             raise
         log.warning("guide: stopped reading at a fault (%s); keeping %d channels", e, len(out))
     for v in out.values():
         v.sort(key=lambda p: p[0])
+        for p, after in zip(v, v[1:] + [None]):  # (without an end, which the format allows: until the next begins)
+            if p[1] is None:
+                p[1] = after[0] if after and p[0] < after[0] < p[0] + 6 * 3600 else p[0] + 3600
     return out
 
 
@@ -473,7 +508,7 @@ def _read_xmltv(f, by_id, by_name, xml_to_ours, out, now) -> None:
             ours = xml_to_ours.get(xid) or by_id.get(xid)
             if ours:
                 a, b = _xmltv_time(el.get("start")), _xmltv_time(el.get("stop"))
-                if a and b and b > now - GUIDE_BACK and a < now + GUIDE_AHEAD:
+                if a and (b is None or b > a) and (b or a + 3600) > now - GUIDE_BACK and a < now + GUIDE_AHEAD:
                     title = (el.findtext("title") or "").strip()
                     desc = (el.findtext("desc") or "").strip()[:400]
                     # What says which film or episode it is (for finding its subtitles, live_subs.py)
@@ -495,6 +530,7 @@ def refresh_guide(src: dict) -> None:
         return
     wanted = [c for c in channels.values() if c["source"] == src["id"]]
     got: dict[str, list[list]] = {}
+    failed = False
     for url in urls[:3]:
         path = DIR / f"{src['id']}.guide"
         try:
@@ -512,16 +548,20 @@ def refresh_guide(src: dict) -> None:
         except Exception as e:
             log.warning("guide for %s failed: %s", src["name"], _scrub(str(e), src))
             src["guide_error"] = _scrub(str(e), src)
+            failed = True
         finally:
             path.unlink(missing_ok=True)
     with _lock:
-        for cid in [c["id"] for c in wanted]:
-            guide.pop(cid, None)
+        if got and not failed:  # (a guide that couldn't be read, or was empty: the one from before stays)
+            for cid in [c["id"] for c in wanted]:
+                guide.pop(cid, None)
         guide.update(got)
         src.update(guide_count=len(got), guide_refreshed=time.time())
         if got:
             src.pop("guide_error", None)
-        (DIR / f"{src['id']}.guide.json").write_text(json.dumps(got), encoding="utf-8")
+        if got:
+            mine = {c["id"] for c in wanted}
+            disk.keep(DIR / f"{src['id']}.guide.json", {cid: v for cid, v in guide.items() if cid in mine})
         _save_sources()
     log.info("guide for %s: %d of %d channels", src["name"], len(got), len(wanted))
 
@@ -539,23 +579,41 @@ def now_next(cid: str, now: float | None = None) -> tuple[list | None, list | No
 
 # ---------------------------------------------------------------- startup and upkeep
 
+_VOD_CAT = re.compile(r"[ms]:.")  # "m:Movies: Swedish": a category of films (or series)
+_KEPT = {"id": str, "name": str, "url": str, "group": str, "logo": str, "tvg_id": str, "tvg_name": str, "num": int, "headers": {}}
+
+
 def start_background() -> None:
     DIR.mkdir(parents=True, exist_ok=True)
-    if SOURCES_FILE.exists():
-        sources[:] = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
-    if PREFS_FILE.exists():
-        prefs.update(json.loads(PREFS_FILE.read_text(encoding="utf-8")))
+    sources[:] = [s for s in loose.fit(disk.read(SOURCES_FILE, list), [{"id": str, "name": str, "kind": str, "url": str, "server": str, "username": str,
+                                                                        "password": str, "epg_url": str, "guide_urls": [str], "refreshed": float,
+                                                                        "guide_refreshed": float, "names_at": float}]) or []
+                  if s.get("id") and (s.get("kind") == "file" or s.get("url") or (s.get("server") and s.get("username") and s.get("password")))]
+    prefs.update(loose.fit(disk.read(PREFS_FILE) or {}, {k: [str] for k in ("groups", "kinds", "skip", "vod")} | {"sport": {}}))
+    if "vod" in prefs:
+        prefs["vod"] = [k for k in prefs["vod"] if _VOD_CAT.match(k)]
     for s in sources:
-        f = DIR / f"{s['id']}.channels.json"
-        if f.exists():
-            for c in _tidy(json.loads(f.read_text(encoding="utf-8")), s["id"]):
+        s.setdefault("name", "Spellista")
+        try:  # (one list's damaged file: that list is read again, and the others start as usual)
+            got = [c for c in loose.fit(disk.read(DIR / f"{s['id']}.channels.json", list), [_KEPT]) or [] if all(k in c for k in ("id", "name", "url", "group"))]
+            for c in _tidy(got, s["id"]):
                 c["source"] = s["id"]
                 channels[c["id"]] = c
+            if not got:
+                s["refreshed"] = 0
             _changed()
-        g = DIR / f"{s['id']}.guide.json"
-        if g.exists():
-            guide.update(json.loads(g.read_text(encoding="utf-8")))
-    _chosen_renamed()
+            for cid, progs in (disk.read(DIR / f"{s['id']}.guide.json") or {}).items():
+                if not isinstance(progs, list):
+                    continue
+                guide[cid] = [p for p in progs if isinstance(p, list) and len(p) >= 4 and isinstance(p[0], (int, float)) and isinstance(p[1], (int, float)) and isinstance(p[2], str)
+                              and isinstance(p[3] or "", str)]
+        except Exception:
+            log.exception("playlist %s: what was kept of it couldn't be read", s["name"])
+            s["refreshed"] = 0
+    try:
+        _chosen_renamed()
+    except Exception:
+        log.exception("the chosen groups weren't renamed")
     threading.Thread(target=_upkeep, daemon=True, name="iptv-upkeep").start()
 
 
@@ -567,8 +625,8 @@ def _has_events(src: dict) -> bool:
 
 
 def _upkeep() -> None:
-    families()  # (made before the first page asks)
-    try:  # and the chosen channels once, as a page asks for them: the first to open Kanaler after a start doesn't wait
+    try:  # (made before the first page asks) and the chosen channels once, as a page asks for them: the first to open Kanaler after a start doesn't wait
+        families()
         if channels:
             api_channels(pick=1)
             _seek_again("x", time.time())
@@ -585,7 +643,10 @@ def _upkeep() -> None:
                     refresh(s, names_only=True)
             except Exception:
                 log.exception("iptv upkeep")
-        _stop_idle_remux()
+        try:
+            _stop_idle_remux()
+        except Exception:
+            log.exception("iptv upkeep")
         time.sleep(60)
 
 
@@ -646,6 +707,13 @@ def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _joined(base: str, uri: str) -> str:
+    try:
+        return urljoin(base, uri)
+    except ValueError:  # (not an address: asked for as it stands, and answered with an error, that one piece only)
+        return base
+
+
 def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = None, playlist: str = "index",
             mp4: int = 0) -> str:
     """A playlist with every address pointing back here; a media playlist also gets wall-clock times.
@@ -662,7 +730,7 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
     mp4 = int(mp4) if mp4 and mp4_wanted(cid) else 0
 
     def local(uri: str, kind: str, key: str | None = None) -> str:
-        full = urljoin(base, uri)
+        full = _joined(base, uri)
         path = urlparse(full).path
         ext = ".m3u8" if kind == "m" else (re.search(r"\.(ts|aac|mp4|m4s|m4a|m4v|vtt|webvtt|key|cmf[av]?)$", path) or [""])[0] or ".ts"
         return f"/iptv/{cid}/{kind}/{_token(full, headers, key)}{ext}"
@@ -684,9 +752,9 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
     segs: list[tuple[int, float]] = []  # (line index of #EXTINF, duration)
     for i, l in enumerate(lines):
         if l.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            seq = int(l.split(":", 1)[1].strip() or 0)
+            seq = max(0, loose.whole(l.split(":", 1)[1].strip(), 0))
         elif l.startswith("#EXTINF:"):
-            segs.append((i, float(l[8:].split(",")[0] or 0)))
+            segs.append((i, max(0.0, float(loose.number(l[8:].split(",")[0], 0)))))
     starts: dict[int, float] = {}
     if not has_pdt and segs:
         now = now or time.time()
@@ -710,19 +778,27 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
     uris = [l.strip() for l in lines if l and not l.startswith("#")]
     mp4 = bool(mp4 and segs and uris and not any(l.startswith(("#EXT-X-MAP:", "#EXT-X-BYTERANGE:")) or
                                                   (l.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in l) for l in lines)
-               and all(re.search(r"\.(m4s|mp4|m4v|m4a|cmf[av]?|aac|vtt|webvtt)$", urlparse(urljoin(base, u)).path) is None for u in uris))
-    target = next((float(l.split(":", 1)[1] or 10) for l in lines if l.startswith("#EXT-X-TARGETDURATION:")), 10.0)
+               and all(re.search(r"\.(m4s|mp4|m4v|m4a|cmf[av]?|aac|vtt|webvtt)$", urlparse(_joined(base, u)).path) is None for u in uris))
+    target = next((float(loose.number(l.split(":", 1)[1]) or 10) for l in lines if l.startswith("#EXT-X-TARGETDURATION:")), 10.0)
     first = start_piece([d for _, d in segs][:len(uris)], target)
     live = bool(segs) and not any(l.startswith(("#EXT-X-ENDLIST", "#EXT-X-START", "#EXT-X-PLAYLIST-TYPE:VOD")) for l in lines)
     cut = [0.0]
     if mp4:  # the piece the player starts with gives the header all the pieces share
-        seed = urljoin(base, uris[first])
+        seed = _joined(base, uris[first])
         st = _mp4_state(cid, playlist)
         st["seed"] = (seed, lambda: _piece_bytes(seed, headers))
         if parts:  # (as many for every piece, and as many as last time: the pieces are numbered by it)
             cut = st.setdefault("cut", part_cuts(target))
     if live and playlist != "audio" and not re.search(r"\.(vtt|webvtt|aac|m4a)(\?|$)", uris[0] if uris else ""):
-        _pieces_of[cid] = (playlist, [(seq + n, urljoin(base, u)) for n, u in enumerate(uris)])
+        _pieces_of[cid] = (playlist, [(seq + n, _joined(base, u)) for n, u in enumerate(uris)])
+    def long_said(before: list[str]) -> bool:  # (a piece without its length can't be cut in parts)
+        for x in reversed(before):
+            if x.startswith("#EXTINF:"):
+                return True
+            if x and not x.startswith("#"):
+                return False
+        return False
+
     k = 0
     for i, l in enumerate(lines):
         if live and i == segs[0][0]:
@@ -737,8 +813,8 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
         if l.startswith(("#EXT-X-MAP:", "#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")) and 'URI="' in l:
             l = _URI_ATTR.sub(lambda m: f'URI="{local(m.group(1), "s")}"', l)
         elif l and not l.startswith("#"):
-            if mp4 and len(cut) > 1 and k < len(segs):
-                name = f"/iptv/{cid}/f/{_token(urljoin(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
+            if mp4 and len(cut) > 1 and k < len(segs) and long_said(out):
+                name = f"/iptv/{cid}/f/{_token(_joined(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
                 long, tags = segs[k][1], []
                 while out and not out[-1].startswith("#EXTINF:"):
                     tags.append(out.pop())  # (what stood between its length and its address)
@@ -750,7 +826,7 @@ def rewrite(cid: str, text: str, base: str, headers: dict, now: float | None = N
                 k += 1
                 continue
             if mp4:
-                l = f"/iptv/{cid}/f/{_token(urljoin(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
+                l = f"/iptv/{cid}/f/{_token(_joined(base, l), headers, f'{cid}|{playlist}|{seq + k}')}.mp4?p={playlist}"
             else:
                 l = local(l, "s", f"{cid}|{playlist}|{seq + k}")
             k += 1
@@ -1710,7 +1786,7 @@ _SHORT = set("PPV UK USA EFL EPL TNT NBC NFL NBA NHL MLB UFC WWE DAZN ESPN UEFA 
 
 def _words_case(words: list[str]) -> str:
     """"SVENSK HOCKEY PPV" -> "Svensk Hockey PPV": what a list shouts is written as a name, short forms kept."""
-    return " ".join(w if w in _SHORT or any(x.isdigit() for x in w) or not w.isupper() else w.capitalize() for w in words)
+    return " ".join(w if w in _SHORT or any(x.isdecimal() for x in w) or not w.isupper() else w.capitalize() for w in words)
 
 
 def tidy_group(group: str, names: dict | None = None) -> str:
@@ -1802,7 +1878,7 @@ def _words(base: str, land: str) -> list[str]:
     plain = "".join(ch for ch in unicodedata.normalize("NFKD", base.lower().translate(_PLAIN)) if not unicodedata.combining(ch))
     words = [_WORD_AS.get(w, w) for w in re.findall(r"[^\W_]+", plain.replace("&", " and ").replace("+", " plus "))]
     while len(words) > 1 and (words[-1] in ("tv", "channel") or (land and _LAND_OF.get(words[-1]) == land)):  # "Eurosport 1 SE", "Axess TV"
-        if "".join(words[:-1]).isdigit():
+        if "".join(words[:-1]).isdecimal():
             break  # "24 TV"
         words.pop()
     return words
@@ -1814,7 +1890,7 @@ def _tight(base: str, land: str) -> str:
     for lands, rx, to in _KEY_AS:
         if lands is None or land in lands:
             key = rx.sub(to, key)
-    return key if len(key) >= (2 if land else 3) and not key.isdigit() else ""
+    return key if len(key) >= (2 if land else 3) and not key.isdecimal() else ""
 
 
 @functools.lru_cache(maxsize=200_000)
@@ -1831,10 +1907,10 @@ def _says(a: list[str], b: list[str]) -> bool:
     """Whether the shorter name says nothing the longer doesn't ("Sjuan" and "Sjuan 7", "SVT Barn" and "SVT
     Barnkanalen"), numbers agreeing where both have them ("TV4 Live 1" isn't "TV4 Sport Live 2")."""
     small, big = sorted((a, b), key=len)
-    na, nb = {w for w in a if w.isdigit()}, {w for w in b if w.isdigit()}
+    na, nb = {w for w in a if w.isdecimal()}, {w for w in b if w.isdecimal()}
     if not small or (na and nb and na != nb):
         return False
-    return all(any(x == y or (min(len(x), len(y)) >= 3 and not x.isdigit() and (x.startswith(y) or y.startswith(x))) for y in big) for x in small)
+    return all(any(x == y or (min(len(x), len(y)) >= 3 and not x.isdecimal() and (x.startswith(y) or y.startswith(x))) for y in big) for x in small)
 
 
 def _across(fams: list[dict], order: dict, chs: dict) -> list[dict]:
@@ -2065,10 +2141,7 @@ def chosen_groups() -> set[str]:
 
 
 def save_prefs() -> None:
-    DIR.mkdir(parents=True, exist_ok=True)
-    tmp = PREFS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(PREFS_FILE)
+    disk.write(PREFS_FILE, prefs, indent=1)
 
 
 # ---------------------------------------------------------------- API
@@ -2127,8 +2200,7 @@ def api_add_source(body: SourceIn):
     elif body.kind == "file":
         if "#EXTINF" not in body.content:
             raise HTTPException(400, "Filen ser inte ut som en M3U-spellista.")
-        DIR.mkdir(parents=True, exist_ok=True)
-        (DIR / f"{src['id']}.m3u").write_text(body.content, encoding="utf-8")
+        disk.write_text(DIR / f"{src['id']}.m3u", body.content)
         name = "Spellista"
     elif body.kind == "xtream":
         if not (body.server.strip() and body.username.strip() and body.password):
@@ -2512,7 +2584,7 @@ def api_set_prefs(body: PrefsIn):
         prefs["skip"] = sorted(set(body.skip))
     if body.vod is not None:
         kept = [k for k in prefs.get("vod") or [] if lock.hidden(lock.adult_group(k))]
-        prefs["vod"] = list(dict.fromkeys(body.vod + kept))
+        prefs["vod"] = list(dict.fromkeys([k for k in body.vod if _VOD_CAT.match(k)] + kept))
     if body.reset_groups:
         for k in ("groups", "kinds", "skip"):
             prefs.pop(k, None)

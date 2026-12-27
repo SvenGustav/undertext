@@ -882,7 +882,8 @@ def test_a_stop_in_the_middle_of_a_start_writes_nothing_over_what_was_not_read(t
     posters were read: writing the (empty) ones in memory would wipe months of answers from TMDB."""
     from app import genres
     facts, posters = tmp_path / "genre_facts.json", tmp_path / "posters.json"
-    facts.write_text('{"movie:1": {"v": 9}}', encoding="utf-8")
+    one = {"t": 1.0, "r": 7.5, "v": 900, "g": [18], "c": ["SE"], "k": ["noir"], "y": 1994}
+    facts.write_text(json.dumps({"movie:1": one}), encoding="utf-8")
     posters.write_text('{"k": "/p.jpg"}', encoding="utf-8")
     monkeypatch.setattr(genres, "FACTS_FILE", facts)
     monkeypatch.setattr(genres, "_facts", {})
@@ -892,11 +893,11 @@ def test_a_stop_in_the_middle_of_a_start_writes_nothing_over_what_was_not_read(t
     monkeypatch.setattr(iptv_vod, "_posters_read", [])
     genres.stop()
     iptv_vod._posters_save()
-    assert json.loads(facts.read_text(encoding="utf-8")) == {"movie:1": {"v": 9}}
+    assert json.loads(facts.read_text(encoding="utf-8")) == {"movie:1": one}
     assert json.loads(posters.read_text(encoding="utf-8")) == {"k": "/p.jpg"}
     genres._load()
     iptv_vod._posters_load()
-    genres._facts["movie:2"] = {"v": 1}
+    genres._facts["movie:2"] = one
     genres.stop()
     iptv_vod._posters_save()
     assert set(json.loads(facts.read_text(encoding="utf-8"))) == {"movie:1", "movie:2"}

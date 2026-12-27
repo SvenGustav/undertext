@@ -5,14 +5,13 @@ have the teams of the leagues shown most, so only the others are asked about the
 """
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
 
 import httpx
 
-from . import config, net
+from . import config, disk, loose, net
 
 log = logging.getLogger("iptv.sport")
 URL = "https://site.api.espn.com/apis/site/v2/sports/{path}/teams?limit=1000"
@@ -46,10 +45,8 @@ def _load() -> None:
     with _lock:
         if not _state["loaded"]:
             _state["loaded"] = True
-            try:
-                _lists.update(json.loads(FILE.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                pass
+            for k, v in loose.entries(disk.read(FILE), {"at": float, "teams": {}}, "at", "teams").items():
+                _lists[k] = v | {"teams": {t: u for t, u in v["teams"].items() if isinstance(u, str)}}
 
 
 def small(url: str) -> str:
@@ -60,6 +57,8 @@ def small(url: str) -> str:
 
 def parse(raw: dict) -> dict[str, str]:
     out: dict[str, str] = {}
+    raw = loose.fit(raw, {"sports": [{"leagues": [{"teams": [{"team": {
+        "displayName": str, "shortDisplayName": str, "name": str, "location": str, "logos": [{"href": str}]}}]}]}]}) or {}
     for league in (raw.get("sports") or [{}])[0].get("leagues") or []:
         for t in league.get("teams") or []:
             t = t.get("team") or {}
@@ -102,15 +101,13 @@ def refresh() -> None:
                 try:
                     r = net.get(URL.format(path=p), timeout=25)
                     r.raise_for_status()
-                    e = {"at": time.time(), "teams": parse(r.json())}
+                    e = {"at": time.time(), "teams": parse(loose.read(r.content, {}))}
                 except (httpx.HTTPError, ValueError, AttributeError) as x:
                     log.info("no team list for %s: %s", p, type(x).__name__)
                     e = {"at": time.time() - KEEP + RETRY, "teams": (_lists.get(p) or {}).get("teams") or {}}
                 with _lock:
                     _lists[p] = e
-                    tmp = FILE.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(_lists, ensure_ascii=False), encoding="utf-8")
-                    tmp.replace(FILE)
+                    disk.keep(FILE, _lists)
                 time.sleep(PAUSE)
         except OSError:
             log.exception("couldn't keep the team lists")

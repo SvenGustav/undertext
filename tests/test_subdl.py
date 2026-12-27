@@ -1,5 +1,6 @@
 """SubDL client: search results to candidates, and picking one episode out of a season pack."""
 import io
+from json import dumps
 import zipfile
 
 import pytest
@@ -9,7 +10,8 @@ from app import subdl as D
 
 class FakeResp:
     def __init__(self, status=200, json=None, content=b""):
-        self.status_code, self._json, self.content, self.text = status, json, content, ""
+        self.status_code, self._json, self.text = status, json, ""
+        self.content = content if json is None else dumps(json).encode()
 
     def json(self):
         return self._json

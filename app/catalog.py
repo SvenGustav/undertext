@@ -7,7 +7,6 @@ can't be told apart gets no rating rather than a wrong one. The results are kept
 data/catalog.json and refreshed in the background: new programmes daily, ratings weekly.
 Themed rows are rules over TMDB's genres, countries and keywords plus SVT's own categories.
 """
-import json
 import logging
 import math
 import os
@@ -16,7 +15,7 @@ import threading
 import time
 from datetime import date
 
-from . import browse, config, kept, match
+from . import browse, config, disk, kept, loose, match
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("app.catalog")
@@ -79,7 +78,7 @@ def pick(cands: list[dict], kind: str, title: str, years: tuple, countries: set)
         if sim < 0.8:
             continue
         y = (c.get("first_air_date") or c.get("release_date") or "")[:4]
-        y = int(y) if y.isdigit() else None
+        y = int(y) if y.isdecimal() else None
         s = sim
         if y and first:
             if kind == "movie":  # a film's year is exact (±1 for release dates)
@@ -121,10 +120,10 @@ def lookup(svt: dict) -> dict | None:
         return {
             "id": d.get("id"), "kind": kind,
             "rating": round(float(d.get("vote_average") or 0), 1), "votes": int(d.get("vote_count") or 0),
-            "genres": [g["id"] for g in d.get("genres") or []],
+            "genres": [g["id"] for g in d.get("genres") or [] if g.get("id")],
             "countries": sorted(set(d.get("origin_country") or []) | set(prod)),
             "keywords": sorted({k["name"].lower() for k in kw if k.get("name")}),
-            "year": int(when) if when.isdigit() else None,
+            "year": int(when) if when.isdecimal() else None,
             "language": d.get("original_language") or "",
         }
     return None
@@ -137,21 +136,33 @@ _items: dict[str, dict] = {}   # SVT path -> {"svt": {...}, "tmdb": {...} | None
 _status = {"running": False, "done": 0, "total": 0, "error": ""}
 
 
+_FACTS = {"id": int, "kind": str, "rating": float, "votes": int, "genres": [int], "countries": [str], "keywords": [str], "language": str}
+_ENTRY = {"svt": {"title": str, "svt_type": str, "byline": str, "year": str, "categories": [str], "id": str, "description": str}, "svt_at": float,
+          "tmdb": _FACTS, "tmdb_at": float}
+
+
+def _whole(e) -> dict | None:
+    """An entry as the rules below read it; without what TMDB said (it is asked again) when that isn't all there."""
+    e = loose.fit(e, _ENTRY)
+    if not e or not (e.get("svt") or {}).get("title"):
+        return None
+    if e.get("tmdb") and not all(k in e["tmdb"] for k in _FACTS):
+        e.pop("tmdb"), e.pop("tmdb_at", None)
+    if e.get("tmdb"):
+        e["tmdb"]["year"] = loose.whole(e["tmdb"].get("year"))
+    return e
+
+
 def _load() -> None:
     global _items
-    try:
-        data = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-        _items = data.get("items") or {}
-    except (OSError, ValueError):
-        _items = {}
+    got = (disk.read(INDEX_FILE) or {}).get("items")
+    _items = {k: e for k, e in ((k, _whole(e)) for k, e in got.items()) if e} if isinstance(got, dict) else {}
 
 
 def _save() -> None:
     with _lock:
-        data = json.dumps({"saved": time.time(), "items": _items}, ensure_ascii=False)
-    tmp = INDEX_FILE.with_suffix(".tmp")
-    tmp.write_text(data, encoding="utf-8")
-    os.replace(tmp, INDEX_FILE)
+        data = {"saved": time.time(), "items": dict(_items)}
+    disk.keep(INDEX_FILE, data)
 
 
 def refresh(limit: int | None = None) -> None:
@@ -163,8 +174,12 @@ def refresh(limit: int | None = None) -> None:
         listed = [x for g in browse.programs() for x in g["items"]]
         paths = {x["path"] for x in listed}
         with _lock:
-            for gone in [p for p in _items if p not in paths]:
-                del _items[gone]
+            gone = [p for p in _items if p not in paths]
+            if len(gone) > max(200, len(_items) // 3):  # (half a list, not a third of SVT Play taken down in a day)
+                log.warning("catalog: SVT's list lacks %d of %d programmes: none is forgotten", len(gone), len(_items))
+                gone = []
+            for p in gone:
+                del _items[p]
         now = time.time()
         todo = [x for x in listed if now - (_items.get(x["path"]) or {}).get("tmdb_at", 0) > RECHECK_TMDB]
         todo.sort(key=lambda x: x["path"] in _items)  # new programmes first
@@ -191,6 +206,9 @@ def refresh(limit: int | None = None) -> None:
                 continue
             except browse.SvtError as e:  # a programme SVT no longer shows
                 log.info("catalog: %s: %s", x["path"], e)
+                continue
+            except Exception as e:  # (one programme's page made no sense: the rest are still looked up)
+                log.warning("catalog: %s: %s: %s", x["path"], type(e).__name__, e)
                 continue
             with _lock:
                 _items[x["path"]] = entry

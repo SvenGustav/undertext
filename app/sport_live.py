@@ -14,7 +14,6 @@ the page every minute.
 from __future__ import annotations
 
 import functools
-import json
 import logging
 import re
 import threading
@@ -23,7 +22,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter
 
-from . import iptv, iptv_sport as sp, quick, sport_pics, sport_results, sport_teams, sport_tv, sport_world
+from . import disk, iptv, iptv_sport as sp, loose, quick, sport_pics, sport_results, sport_teams, sport_tv, sport_world
 
 log = logging.getLogger("iptv.sport")
 router = APIRouter()
@@ -175,11 +174,8 @@ def _silent(events: list[dict], now: float) -> set[str]:
     """The ids of the channels made for one event that are known to send nothing."""
     f = iptv.DIR / "silent.json"
     if _told["file"] != f:
-        try:
-            got = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            got = {}
-        _told.update(file=f, by=got if isinstance(got, dict) else {})
+        got = disk.read(f) or {}
+        _told.update(file=f, by={k: v for k, v in got.items() if isinstance(v, list) and len(v) == 3 and loose.number(v[0]) is not None})
     by, before = _told["by"], len(_told["by"])
     new = False
     for c in events:
@@ -190,10 +186,7 @@ def _silent(events: list[dict], now: float) -> set[str]:
     for k in [k for k, v in by.items() if now - v[0] > SERVICE_SILENT]:
         del by[k]
     if new or len(by) != before:
-        try:
-            f.write_text(json.dumps(by, ensure_ascii=False), encoding="utf-8")
-        except OSError as e:
-            log.info("couldn't keep which channels are silent: %s", e)
+        disk.keep(f, by)
     count: dict[str, list[int]] = {}
     for _, ok, service in by.values():
         count.setdefault(service, [0, 0])[bool(ok)] += 1
@@ -296,11 +289,8 @@ def _shown_titles() -> dict[str, float]:
     """Title -> when it was first on, of the last day and a half."""
     f = iptv.DIR / "shown.json"
     if _shown["titles"] is None or _shown["file"] != f:
-        try:
-            got = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            got = {}
-        _shown.update(titles=got if isinstance(got, dict) else {}, file=f, saved=0.0)
+        got = disk.read(f) or {}
+        _shown.update(titles={k: v for k, v in got.items() if loose.number(v) is not None}, file=f, saved=0.0)
     return _shown["titles"]
 
 
@@ -309,10 +299,7 @@ def _remember(titles: dict[str, float], now: float) -> None:
         del titles[t]
     if now - _shown["saved"] > 600:
         _shown["saved"] = now
-        try:
-            _shown["file"].write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
-        except OSError as e:
-            log.info("couldn't keep what has been shown: %s", e)
+        disk.keep(_shown["file"], titles)
 
 
 def _seen_earlier(found: list[dict], now: float) -> set[int]:

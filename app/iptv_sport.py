@@ -11,7 +11,6 @@ chosen) what has been watched. That is worked out on this PC from the lists. The
 """
 from __future__ import annotations
 
-import json
 import logging
 import functools
 import re
@@ -23,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from . import iptv, quick, sport_pics, sport_world
+from . import disk, iptv, loose, quick, sport_pics, sport_world
 
 log = logging.getLogger("iptv.sport")
 router = APIRouter()
@@ -527,21 +526,14 @@ def _load() -> None:
     if _loaded[0]:
         return
     with _watch_lock:
-        if WATCHED_FILE.exists():
-            try:
-                old = json.loads(WATCHED_FILE.read_text(encoding="utf-8"))
-                for k in watched:
-                    watched[k].update(old.get(k) or {})
-            except (ValueError, AttributeError):
-                log.warning("what was watched couldn't be read; starting over")
+        old = disk.read(WATCHED_FILE) or {}
+        for k in watched:
+            watched[k].update(loose.entries(old.get(k), {"name": str, "min": int, "last": float, "times": [float], "cid": str}, "name", "min", "last", "times"))
         _loaded[0] = True
 
 
 def _store() -> None:
-    iptv.DIR.mkdir(parents=True, exist_ok=True)
-    tmp = WATCHED_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(watched, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(WATCHED_FILE)
+    disk.keep(WATCHED_FILE, watched, indent=1)
 
 
 def _note(kind: str, key: str, name: str, start: float, now: float, **more) -> None:

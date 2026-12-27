@@ -8,18 +8,19 @@ stays ahead of the viewer. If the viewer seeks outside what has been
 transcribed, the transcriber restarts at the new position.
 """
 import glob
-import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from urllib.parse import urljoin
 
 import numpy as np
 
-from . import config
+from . import config, disk, loose, net
 
 log = logging.getLogger("whisper")
 SR = 16000
@@ -27,6 +28,13 @@ AHEAD_LIMIT = 600   # stay at most 10 minutes ahead of the viewer
 IDLE_STOP = 300     # stop when no player has asked for 5 minutes
 SAVE_EVERY = 20     # what was heard is written to disk this often while listening
 RETRY_AFTER = 20.0  # seconds before a failed transcriber is started again
+
+# Whisper works through 30 s at a time however short the piece it is given. On a weak computer (config.LIGHT) that is
+# most of the work, so it gets pieces that nearly fill it, searches less widely and reads each once. That took 1.4 to
+# 2.5 times less work on four minutes from two places in a programme, and the English was no worse (chrF 61.1 against
+# 60.1, and 46.3 against 42.7).
+PIECES = (22, 29) if config.LIGHT else (12, 24)  # seconds: cut at the quietest place between these
+BEAM = 2 if config.LIGHT else 5
 
 # Make the pip-installed CUDA/cuDNN DLLs visible to CTranslate2 on Windows.
 for _d in glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin")):
@@ -156,19 +164,21 @@ def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", qui
             chunk,
             language=language,
             task="translate",
-            beam_size=5,
+            beam_size=BEAM,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
             condition_on_previous_text=False,
-            **({"temperature": 0.0} if quick else {}),
+            **({"temperature": 0.0} if quick or config.LIGHT else {}),
         )
         new = []
         for seg in segments:
             text = seg.text.strip()
             if not text or _HALLUCINATION.search(text):
                 continue
-            if quick and (getattr(seg, "compression_ratio", 0) > 2.4 or getattr(seg, "avg_logprob", 0) < -1.2):
-                continue  # (what a second reading would have been asked for: the same words over and over, or a guess)
+            if (quick or config.LIGHT) and getattr(seg, "compression_ratio", 0) > 2.4:
+                continue  # (the same words over and over: a second reading would have been asked for)
+            if quick and getattr(seg, "avg_logprob", 0) < -1.2:
+                continue  # (a guess)
             new += _split_long(offset + seg.start, offset + min(seg.end, len(chunk) / SR), text)
     return new
 
@@ -195,13 +205,84 @@ def seek(audio_url: str, start: float) -> list[str]:
     return ["-ss", f"{max(0.0, start):.2f}"]
 
 
+def cut_playlist(text: str, base: str, start: float) -> tuple[str, float] | None:
+    """An HLS playlist that begins at the piece playing at `start` s, and how far into that piece `start` is.
+    None if it can't be cut safely (a live or master playlist, or pieces given as byte ranges).
+    The pieces keep their numbers: without an IV of its own, an encrypted piece is unlocked by its number."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if "#EXT-X-ENDLIST" not in lines or any(ln.startswith(("#EXT-X-BYTERANGE", "#EXT-X-STREAM-INF")) for ln in lines):
+        return None
+    head, pieces, tags = [], [], []
+    number, at, length = 0, 0.0, 0.0
+    held: list[str] = []  # the key and the file header in force, in the order they came
+    for ln in lines:
+        if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            number = int(ln.split(":", 1)[1])
+        elif ln.startswith(("#EXT-X-KEY:", "#EXT-X-MAP:")):
+            ln = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{urljoin(base, m.group(1))}"', ln)
+            held = [h for h in held if h[:11] != ln[:11]] + [ln]
+            tags.append(ln)
+        elif ln.startswith("#EXTINF:"):
+            length = float(ln[8:].split(",", 1)[0])
+            tags.append(ln)
+        elif ln.startswith(("#EXT-X-VERSION:", "#EXT-X-TARGETDURATION:", "#EXT-X-PLAYLIST-TYPE:")):
+            head.append(ln)
+        elif ln.startswith("#EXT-X-DISCONTINUITY") and not ln.startswith("#EXT-X-DISCONTINUITY-SEQUENCE"):
+            tags.append(ln)
+        elif not ln.startswith("#"):
+            pieces.append((at, length, list(held), tags + [urljoin(base, ln)]))
+            at, tags = at + length, []
+    if not pieces:
+        return None
+    first = next((i for i, (a, n, _, _) in enumerate(pieces) if start < a + n), len(pieces) - 1)
+    a, _, before, own = pieces[first]
+    out = ["#EXTM3U"] + head + [f"#EXT-X-MEDIA-SEQUENCE:{number + first}"] + before
+    out += [ln for ln in own if ln not in before]
+    for _, _, _, own in pieces[first + 1:]:
+        out += own
+    return "\n".join(out + ["#EXT-X-ENDLIST", ""]), max(0.0, start - a)
+
+
+def source(audio_url: str, start: float) -> tuple[list[str], str | None]:
+    """ffmpeg's arguments to read the programme from `start` s, and a file to delete afterwards (or None).
+    Some ffmpeg versions (7.1.5 in Debian 13) never find the place when told to seek in SVT's audio: they read
+    piece after piece and give nothing, so a programme started partway in had no English. They are given a
+    playlist that begins there instead."""
+    if start > 0 and "/iptv/v/" not in audio_url:
+        try:
+            r = net.get(audio_url, timeout=20, follow_redirects=True)
+            r.raise_for_status()
+            cut = cut_playlist(r.text, str(r.url), start)
+        except Exception as e:  # (ffmpeg's own seek is still worth a try)
+            log.info("couldn't cut the playlist (%s): ffmpeg seeks by itself", type(e).__name__)
+            cut = None
+        if cut:
+            fd, path = tempfile.mkstemp(prefix="undertext-", suffix=".m3u8")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(cut[0])
+            return ["-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-i", path, "-ss", f"{cut[1]:.3f}"], path
+    return seek(audio_url, start) + ["-i", audio_url], None
+
+
+def _forget(path: str | None) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def listen(audio_url: str, start: float, seconds: float) -> dict:
     """For the eval page: what Whisper hears in a stretch of the programme (Swedish, written down)
     and what it makes of it in English, timed from the programme's start."""
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"] + seek(audio_url, start) + ["-t", f"{seconds:.2f}",
-           "-i", audio_url, "-vn", "-ac", "1", "-ar", str(SR)] + keep_time(audio_url) + ["-f", "f32le", "-"]
-    raw = subprocess.run(cmd, capture_output=True, timeout=90,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    read, made = source(audio_url, start)
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"] + read + ["-t", f"{seconds:.2f}",
+           "-vn", "-ac", "1", "-ar", str(SR)] + keep_time(audio_url) + ["-f", "f32le", "-"]
+    try:
+        raw = subprocess.run(cmd, capture_output=True, timeout=90,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    finally:
+        _forget(made)
     audio = np.frombuffer(raw[: len(raw) // 4 * 4], dtype=np.float32)
     if len(audio) < SR:
         raise RuntimeError("No audio in that stretch.")
@@ -243,12 +324,12 @@ class LiveTranscriber:
 
     # ---- cache ----
     def _load_cache(self) -> None:
-        if self.cache_file.exists():
-            try:
-                d = json.loads(self.cache_file.read_text(encoding="utf-8"))
-                d["cues"], d["covered"]
-            except (OSError, ValueError, KeyError, TypeError) as e:  # (a damaged file is heard again, not a job that fails)
-                log.info("what was heard before couldn't be read (%s): listening again", type(e).__name__)
+        d = disk.read(self.cache_file)  # (a damaged file is heard again, not a job that fails)
+        if d:
+            cues, covered = (loose.fit(d.get("cues"), [{"s": float, "e": float, "t": str}]), d.get("covered"))
+            if cues is None or not all("s" in c and "e" in c and "t" in c for c in cues) or not isinstance(covered, list) or \
+                    not all(isinstance(x, list) and len(x) == 2 and all(loose.number(y) is not None for y in x) for x in covered):
+                log.info("what was heard before couldn't be read: listening again")
                 return
             if "/iptv/v/" in self.audio_url and d.get("format", 1) < CACHE_FORMAT:
                 log.info("English for %s made before the clock fix: making it again", self.audio_url.split("/")[-2])
@@ -258,10 +339,7 @@ class LiveTranscriber:
 
     def _save_cache(self) -> None:
         self._saved = time.time()
-        # (never half a file, if the server stops now; a name of its own, as two listeners can share a file)
-        tmp = self.cache_file.with_name(f"{self.cache_file.name}.{id(self):x}.tmp")
-        tmp.write_text(json.dumps({"cues": self.cues, "covered": self.covered, "format": CACHE_FORMAT}), encoding="utf-8")
-        tmp.replace(self.cache_file)
+        disk.keep(self.cache_file, {"cues": self.cues, "covered": self.covered, "format": CACHE_FORMAT})  # (a full disk is no reason to stop listening)
 
     # ---- coverage ----
     def _is_covered(self, pos: float) -> bool:
@@ -379,12 +457,15 @@ class LiveTranscriber:
                     log.info("what was heard wasn't kept: %s", e)
 
     def _run(self, start: float, stop: threading.Event) -> None:
-        proc = None
+        proc = made = None
         skipped: list[int] = []  # pieces ffmpeg couldn't get (an IPTV film's): silence, so not done
         try:
             get_model()
-            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"] + seek(self.audio_url, start) + [
-                   "-i", self.audio_url, "-vn", "-ac", "1", "-ar", str(SR)] + keep_time(self.audio_url) + ["-f", "f32le", "-"]
+            read, made = source(self.audio_url, start)
+            if stop.is_set():
+                return
+            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"] + read + [
+                   "-vn", "-ac", "1", "-ar", str(SR)] + keep_time(self.audio_url) + ["-f", "f32le", "-"]
             self._proc = proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self._skipped = skipped
@@ -411,7 +492,7 @@ class LiveTranscriber:
                 if data:
                     buf = np.concatenate([buf, np.frombuffer(data[: len(data) // 4 * 4], dtype=np.float32)])
                 # Short first chunk so subtitles appear quickly, longer ones afterwards.
-                lo, hi = (3, 8) if first else (12, 24)
+                lo, hi = (3, 8) if first else PIECES
                 while not stop.is_set() and (len(buf) >= hi * SR or (eof and len(buf) > SR * 0.5)):
                     cut = len(buf) if (eof and len(buf) < hi * SR) else _quietest_cut(buf, lo, hi)
                     self._transcribe(buf[:cut], buf_start, stop, skipped)
@@ -428,6 +509,8 @@ class LiveTranscriber:
         finally:
             if proc and proc.poll() is None:
                 proc.kill()
+                proc.wait()  # (Windows can't delete a file that is still open)
+            _forget(made)
             with self._lock:
                 if proc:
                     self._uncover_skipped(list(skipped))
