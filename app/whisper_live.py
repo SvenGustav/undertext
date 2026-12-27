@@ -35,6 +35,11 @@ RETRY_AFTER = 20.0  # seconds before a failed transcriber is started again
 # 60.1, and 46.3 against 42.7).
 PIECES = (22, 29) if config.LIGHT else (12, 24)  # seconds: cut at the quietest place between these
 BEAM = 2 if config.LIGHT else 5
+# A live channel can't wait for that much sound: its pieces are 4-9 s, and each cost as much as 30. On a 2012 laptop a
+# football match took 16 s of work for every 6 s of talk, so no line was ever there in time. There Whisper is given
+# the piece and this much silence after it instead of the whole 30 s: 60 s of talk then took 17 s, and the English was
+# as good (chrF 59.6 against 58.1, and 43.5 against 41.2). With 1 s it lost its place and wrote the same words over and over (49.4).
+ROOM = 3.0  # seconds
 
 # Make the pip-installed CUDA/cuDNN DLLs visible to CTranslate2 on Windows.
 for _d in glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin")):
@@ -54,6 +59,17 @@ _gpu_lock = threading.Lock()
 model_status = {"state": "not loaded", "error": None}
 
 
+def only_the_sound(model) -> None:
+    """Have `model` read the sound there is and ROOM after it, not the silence that fills it up to 30 s."""
+    whole = model.encode
+
+    def encode(features):
+        used = np.flatnonzero(features.reshape(-1, features.shape[-1]).any(axis=0))  # (what is filled up is all zeros)
+        frames = (int(used[-1]) + 1 if len(used) else 0) + int(ROOM * 100)
+        return whole(np.ascontiguousarray(features[..., : frames + frames % 2]))
+    model.encode = encode
+
+
 def get_model():
     global _model
     with _model_lock:
@@ -69,6 +85,8 @@ def get_model():
                 log.warning("GPU model load failed (%s); falling back to CPU 'small'", e)
                 _model = WhisperModel("small", device="cpu", compute_type="int8")
                 model_status["error"] = f"GPU unavailable, using CPU small model: {e}"
+            if config.LIGHT or model_status["error"]:
+                only_the_sound(_model)
             # Warm-up: the first call loads the voice-activity model and GPU kernels (~20 s).
             try:
                 list(_model.transcribe(np.zeros(SR, dtype=np.float32), language="sv", task="translate", vad_filter=True)[0])
@@ -169,6 +187,8 @@ def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", qui
             vad_parameters={"min_silence_duration_ms": 300},
             condition_on_previous_text=False,
             **({"temperature": 0.0} if quick or config.LIGHT else {}),
+            # (nobody says more than some 8 word pieces a second: what goes on longer is the same words over and over)
+            **({"max_new_tokens": 20 + int(len(chunk) / SR * 8)} if quick and config.LIGHT else {}),
         )
         new = []
         for seg in segments:

@@ -44,10 +44,12 @@ class FakeResp:
         self.text, self.content, self.status_code = text, content, 200
 
 
-@pytest.mark.parametrize("breaks", [(), ("105", "107")])  # (pieces that break off once: asked for again)
-def test_live_cues_are_wall_clock(monkeypatch, breaks):
-    """Cues come out in Unix seconds, matching the segments' PROGRAM-DATE-TIME."""
+@pytest.mark.parametrize("breaks, slow", [((), 0), (("105", "107"), 0), ((), 16)])
+def test_live_cues_are_wall_clock(monkeypatch, breaks, slow):
+    """Cues come out in Unix seconds, matching the segments' PROGRAM-DATE-TIME.
+    breaks: pieces that break off once (asked for again). slow: s the picture moves on while a chunk is worked on."""
     state = {"first": 100}
+    early = []  # how long before the picture each chunk that was worked on ends
 
     broken = []
 
@@ -76,6 +78,8 @@ def test_live_cues_are_wall_clock(monkeypatch, breaks):
         return np.random.default_rng(0).normal(0, 0.1, int(n * 3.2 * SR)).astype(np.float32)
 
     def fake_translate(chunk, offset, language="sv", quick=False):
+        early.append(offset + len(chunk) / SR - ch.last_pos)
+        ch.last_pos += slow
         return [{"s": offset + 0.5, "e": offset + 2.0, "t": "hello"}]
 
     monkeypatch.setattr(lc.httpx, "Client", FakeClient)
@@ -97,6 +101,10 @@ def test_live_cues_are_wall_clock(monkeypatch, breaks):
     a, b = snap["covered"][0]
     # Starts at the segment the viewer is in, and is one unbroken stretch.
     assert abs(a - (T0 + 4 * 3.2)) < 0.01
+    assert early and min(early) > 0  # nothing the picture has already passed is worked on
+    if slow:
+        assert len(snap["covered"]) > 1  # it left some out, and went on with what is still to come
+        return
     assert len(snap["covered"]) == 1 and b > viewer + 20
     # Every cue sits 0.5 s into a chunk, and chunks tile the stretch without gaps.
     starts = [c["s"] - 0.5 for c in snap["cues"]]

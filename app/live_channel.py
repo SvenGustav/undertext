@@ -24,7 +24,7 @@ import httpx
 from . import net
 import numpy as np
 
-from . import loose, svt
+from . import config, loose, svt
 from .live_captions import Captions
 from .whisper_live import SR, LanguageGuess, _quietest_cut, detect, get_model, model_status, translate
 
@@ -35,6 +35,7 @@ IDLE_STOP = 60     # stop a minute after the last player asked
 KEEP = 20 * 60     # keep the last 20 minutes of cues
 BROKE_MAX = 60     # s of pieces that break off, one after another, before it gives up for a while
 LO, HI = 4.0, 9.0  # chunk length range in seconds
+SURE, AGAIN = 3, 5  # a weak computer: once this many chunks have said which language it is, only every fifth is asked
 
 
 @dataclass
@@ -131,6 +132,7 @@ class LiveChannel:
         # Swedish (SVT) until the channel clearly speaks something else. None: not known (an IPTV
         # channel without tvg-language), so the first speech heard decides.
         self.language: LanguageGuess | None = LanguageGuess(language) if language else None
+        self._told = self._since = 0         # chunks that said which language it is, and chunks since one was asked
         self.run_from: float | None = None   # where the current run was asked to start
         self.run_cov: list[float] | None = None  # the stretch the current run has covered so far
         self.last_pos = 0.0
@@ -205,7 +207,12 @@ class LiveChannel:
             self.version += 1
 
     def _heard(self, chunk: np.ndarray, start: float) -> list[dict]:
-        probs = detect(chunk)
+        probs = {}
+        if not config.LIGHT or self._told < SURE or self._since >= AGAIN - 1:  # (it costs as much as reading the chunk)
+            probs = detect(chunk)
+            self._told, self._since = self._told + bool(probs), 0
+        else:
+            self._since += 1
         if self.language is None and probs:
             self.language = LanguageGuess(max(probs, key=probs.get))
             log.info("%s: speaking %s", self.channel, self.language.default)
@@ -299,7 +306,10 @@ class LiveChannel:
                     buf = np.concatenate([buf, pcm])
                     while not stop.is_set() and len(buf) >= (LO + 2) * SR:
                         cut = _quietest_cut(buf, LO, min(HI, len(buf) / SR))
-                        self._add(buf[:cut], buf_start, stop)
+                        # (A chunk the picture has already passed is no use to anyone: a computer that has fallen
+                        #  behind leaves it, or it would be late with every line from then on.)
+                        if buf_start + cut / SR > self.last_pos:
+                            self._add(buf[:cut], buf_start, stop)
                         buf_start += cut / SR
                         buf = buf[cut:]
         except Exception as e:  # surfaced to the player
