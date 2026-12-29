@@ -17,6 +17,7 @@ log = logging.getLogger("link")
 MOST = 40  # lines at a time: more than a home has
 screens: dict[WebSocket, dict] = {}  # its line -> {"id", "name", "state"}
 phones: set[WebSocket] = set()
+_telling: set[asyncio.Future] = set()
 
 
 async def _send(ws: WebSocket, what: dict) -> None:
@@ -38,6 +39,13 @@ def _list() -> dict:
 async def _watched() -> None:
     """A screen says more, and more often, only while a phone listens: an old TV has better things to do."""
     await asyncio.gather(*(_send(s, {"phones": len(phones)}) for s in list(screens)))
+
+
+def _tell(what) -> None:
+    """The others are told on a task of its own: a line that ends may be stopped before it has got round to it."""
+    t = asyncio.ensure_future(what)
+    _telling.add(t)  # (or it could be thrown away half done)
+    t.add_done_callback(_telling.discard)
 
 
 def _from_here(ws: WebSocket) -> bool:
@@ -72,9 +80,9 @@ async def line(ws: WebSocket):
     finally:
         if ws in phones:
             phones.discard(ws)
-            await _watched()
+            _tell(_watched())
         if screens.pop(ws, None):
-            await _to_phones(_list())
+            _tell(_to_phones(_list()))
 
 
 async def _take(ws: WebSocket, m: dict) -> None:
