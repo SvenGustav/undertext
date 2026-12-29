@@ -323,4 +323,109 @@
       }
     };
   }());
+  /* ---------------------------------------------------------------- films that come locked (HLS AES-128)
+     SVT's bought-in films are encrypted piece by piece, with a key its server gives any web player. A browser has its
+     own code for that (WebCrypto), but this one keeps it from pages that don't come over https, so the video library
+     did it in script on the page's own thread: 2-5.6 s for each 3.8 s of film (27 Dec 2026). The picture stood still
+     while the sound went on, and no key was answered. Here a small worker does it, in whole numbers only (the
+     library's way goes through numbers over 2^31, which this engine is slow with), and the bytes are never turned
+     round: they are read as the processor has them. The library asks for it in its Decrypter.decrypt. */
+  function unlocker() {
+    var S = new Uint8Array(256), V = new Uint8Array(256), T0 = new Int32Array(256), T1 = new Int32Array(256), T2 = new Int32Array(256), T3 = new Int32Array(256);
+    (function () {
+      var pow = new Uint8Array(256), log = new Uint8Array(256), i, x = 1, a, b, w;
+      for (i = 0; i < 255; i++) { pow[i] = x; log[x] = i; x ^= (x << 1) ^ (x & 128 ? 0x11b : 0); x &= 255; }
+      function mul(p, q) { return p && q ? pow[(log[p] + log[q]) % 255] : 0; }
+      for (i = 0; i < 256; i++) {
+        a = i ? pow[(255 - log[i]) % 255] : 0;
+        b = a ^ (a << 1) ^ (a << 2) ^ (a << 3) ^ (a << 4);
+        b = ((b >>> 8) ^ (b & 255) ^ 0x63) & 255;
+        S[i] = b; V[b] = i;
+      }
+      for (i = 0; i < 256; i++) {
+        a = V[i]; w = mul(a, 14) | (mul(a, 9) << 8) | (mul(a, 13) << 16) | (mul(a, 11) << 24);
+        T0[i] = w; T1[i] = (w << 8) | (w >>> 24); T2[i] = (w << 16) | (w >>> 16); T3[i] = (w << 24) | (w >>> 8);
+      }
+    }());
+    // (on its own, with all it reads handed to it: the engine makes that much faster than what it has to look for outside)
+    function run(from, to, D, v, n, A, B, C, E, V) {
+      var p0 = v[0] | 0, p1 = v[1] | 0, p2 = v[2] | 0, p3 = v[3] | 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, r = 0, at = 0;
+      var k0 = D[0] | 0, k1 = D[1] | 0, k2 = D[2] | 0, k3 = D[3] | 0, z0 = D[40] | 0, z1 = D[41] | 0, z2 = D[42] | 0, z3 = D[43] | 0;
+      for (at = 0; at < n; at = (at + 4) | 0) {
+        c0 = from[at] | 0; c1 = from[at + 1] | 0; c2 = from[at + 2] | 0; c3 = from[at + 3] | 0;
+        a = c0 ^ k0; b = c1 ^ k1; c = c2 ^ k2; d = c3 ^ k3;
+        for (r = 4; r < 40; r = (r + 4) | 0) {
+          e = A[a & 255] ^ B[(d >> 8) & 255] ^ C[(c >> 16) & 255] ^ E[(b >> 24) & 255] ^ D[r];
+          f = A[b & 255] ^ B[(a >> 8) & 255] ^ C[(d >> 16) & 255] ^ E[(c >> 24) & 255] ^ D[r + 1];
+          g = A[c & 255] ^ B[(b >> 8) & 255] ^ C[(a >> 16) & 255] ^ E[(d >> 24) & 255] ^ D[r + 2];
+          d = A[d & 255] ^ B[(c >> 8) & 255] ^ C[(b >> 16) & 255] ^ E[(a >> 24) & 255] ^ D[r + 3];
+          a = e; b = f; c = g;
+        }
+        to[at] = p0 ^ z0 ^ (V[a & 255] | (V[(d >> 8) & 255] << 8) | (V[(c >> 16) & 255] << 16) | (V[(b >> 24) & 255] << 24));
+        to[at + 1] = p1 ^ z1 ^ (V[b & 255] | (V[(a >> 8) & 255] << 8) | (V[(d >> 16) & 255] << 16) | (V[(c >> 24) & 255] << 24));
+        to[at + 2] = p2 ^ z2 ^ (V[c & 255] | (V[(b >> 8) & 255] << 8) | (V[(a >> 16) & 255] << 16) | (V[(d >> 24) & 255] << 24));
+        to[at + 3] = p3 ^ z3 ^ (V[d & 255] | (V[(c >> 8) & 255] << 8) | (V[(b >> 16) & 255] << 16) | (V[(a >> 24) & 255] << 24));
+        p0 = c0; p1 = c1; p2 = c2; p3 = c3;
+      }
+    }
+    return function (data, key, iv) {  // (Uint8Array, ArrayBuffer of 16, ArrayBuffer of 16) -> ArrayBuffer, without the filling at the end
+      var K = new Int32Array(44), D = new Int32Array(44), k = new Int32Array(key.slice(0)), v = new Int32Array(iv.slice(0)), i, t, rcon = 1;
+      for (i = 0; i < 4; i++) { K[i] = k[i]; }
+      for (; i < 44; i++) {
+        t = K[i - 1];
+        if (i % 4 === 0) {
+          t = (t >>> 8) | (t << 24);
+          t = S[t & 255] | (S[(t >>> 8) & 255] << 8) | (S[(t >>> 16) & 255] << 16) | (S[t >>> 24] << 24);
+          t ^= rcon; rcon = (rcon << 1) ^ (rcon & 128 ? 0x11b : 0);
+        }
+        K[i] = K[i - 4] ^ t;
+      }
+      for (i = 0; i < 44; i++) {
+        t = K[40 - (i & ~3) + (i & 3)];
+        D[i] = i < 4 || i >= 40 ? t : T0[S[t & 255]] ^ T1[S[(t >>> 8) & 255]] ^ T2[S[(t >>> 16) & 255]] ^ T3[S[t >>> 24]];
+      }
+      var whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+      var n = data.byteLength >> 4 << 2, from = new Int32Array(whole ? data.buffer : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), 0, n), to = new Int32Array(n);
+      run(from, to, D, v, n, T0, T1, T2, T3, V);
+      var fill = n ? (to[n - 1] >>> 24) & 255 : 0;
+      return fill > 0 && fill <= 16 ? to.buffer.slice(0, n * 4 - fill) : to.buffer;
+    };
+  }
+  (function () {
+    var worker = null, broken = false, here = null, asked = {}, count = 0;
+    function now() { return Date.now(); }
+    function onPage(q) {
+      try { here = here || unlocker(); q.ok(here(q.data, q.key, q.iv)); } catch (e) { q.no(e); }
+    }
+    function failed() {  // (the worker can't be had: slower, but the film plays)
+      var left = asked;
+      broken = true; asked = {};
+      if (W.TV_AES) { W.TV_AES[3] = 'page'; }
+      if (worker) { worker.terminate(); worker = null; }
+      Object.keys(left).forEach(function (n) { onPage(left[n]); });
+    }
+    function start() {
+      var text = 'var u=(' + unlocker + ')();onmessage=function(e){var q=e.data,t=Date.now(),b=u(new Uint8Array(q.data),q.key,q.iv);postMessage({n:q.n,data:b,ms:Date.now()-t},[b]);};';
+      worker = new W.Worker(W.URL.createObjectURL(new W.Blob([text], { type: 'application/javascript' })));
+      worker.onerror = function (e) { if (e && e.preventDefault) { e.preventDefault(); } failed(); };
+      worker.onmessage = function (e) {
+        var q = asked[e.data.n];
+        delete asked[e.data.n];
+        if (!q) { return; }
+        W.TV_AES = [Math.round(q.data.byteLength / 1024), e.data.ms, now() - q.t, 'worker'];  // kB, ms of work, ms until it was back (in the TV's report)
+        q.ok(e.data.data);
+      };
+    }
+    W.LG_AES = function (data, key, iv) {
+      return new Promise(function (ok, no) {
+        var q = { data: data, key: key, iv: iv, ok: ok, no: no, t: now() }, n = ++count;
+        if (broken) { onPage(q); return; }
+        asked[n] = q;
+        try {
+          if (!worker) { start(); }
+          worker.postMessage({ n: n, key: key, iv: iv, data: data.byteLength === data.buffer.byteLength ? data.buffer : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) });
+        } catch (e) { failed(); }
+      });
+    };
+  }());
 }());

@@ -141,7 +141,7 @@ fi
 if [ "$MODELS" = 1 ]; then
   step "Models"
   WANT=()
-  ask "Get the translation model for SVT's Swedish subtitles (opus-mt, ~300 MB)?" && WANT+=(opus)
+  ask "Get the translation models, Swedish to English and back (opus-mt, ~600 MB)?" && WANT+=(opus)
   command -v llama-server >/dev/null 2>&1 && ask "Get Hy-MT3, the better translator (1.9 GB, runs under your llama-server)?" && WANT+=(hymt)
   ask "Get the Whisper model now rather than at the first programme that needs it ($([ -n "$GPU" ] && [ "$OS" = Linux ] && echo "~3 GB" || echo "~500 MB"))?" && WANT+=(whisper)
   [ ${#WANT[@]} -gt 0 ] && { .venv/bin/python tools/setup_models.py "${WANT[@]}" || warn "Some models failed; run .venv/bin/python tools/setup_models.py later."; }

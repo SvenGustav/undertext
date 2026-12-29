@@ -7,6 +7,7 @@ On the GPU this runs several times faster than playback, so the transcriber
 stays ahead of the viewer. If the viewer seeks outside what has been
 transcribed, the transcriber restarts at the new position.
 """
+import contextlib
 import glob
 import logging
 import os
@@ -49,13 +50,50 @@ for _d in glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "
 # Phrases Whisper tends to invent over silence or music (learned from subtitle credits on YouTube etc.).
 _HALLUCINATION = re.compile(
     r"amara\.org|subtitles? (by|made by|created by)|translated by|thanks? (you )?for watching|"
-    r"please subscribe|svensktextning|textning|undertexter|^(\.\.\.|you)$",
+    r"please subscribe|svensktextning|textning|undertexter|tack för att (?:du|ni) (?:har )?titta|^(\.\.\.|you)$",
     re.IGNORECASE,
 )
 
+
+class _Turns:
+    """Whisper and the translators use the graphics card (or processor) one at a time. Text goes before sound: it takes a
+    moment, and a piece of sound up to 25 s on a weak computer. With an ordinary lock Whisper, which asks for the next
+    piece at once, kept nearly every turn: on 27 Dec 2026 an episode got 48 lines of English in three minutes, beside
+    Whisper that went on hearing the film left before it."""
+
+    def __init__(self) -> None:
+        self._free, self._busy, self._texts = threading.Condition(), False, 0
+
+    def _take(self, text: bool) -> None:
+        with self._free:
+            self._texts += text
+            try:
+                while self._busy or (self._texts and not text):
+                    self._free.wait()
+                self._busy = True
+            finally:
+                self._texts -= text
+
+    def __enter__(self) -> None:
+        self._take(False)
+
+    def __exit__(self, *_) -> None:
+        with self._free:
+            self._busy = False
+            self._free.notify_all()
+
+    @contextlib.contextmanager
+    def text(self):
+        self._take(True)
+        try:
+            yield
+        finally:
+            self.__exit__()
+
+
 _model = None
 _model_lock = threading.Lock()
-_gpu_lock = threading.Lock()
+_gpu_lock = _Turns()
 model_status = {"state": "not loaded", "error": None}
 
 
@@ -170,8 +208,9 @@ class LanguageGuess:
         return lang if lang == self.default or self.avg[lang] >= self.switch else self.default
 
 
-def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", quick: bool = False) -> list[dict]:
+def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", quick: bool = False, task: str = "translate") -> list[dict]:
     """Speech in `chunk` (Swedish unless told otherwise) -> English cues, timed from `offset`.
+    task "transcribe": the words as they are said, in their own language.
     quick: for a live channel, where the lines have to be there before the picture is. Whisper reads a stretch it
     is unsure of again and again, up to six times (song is the usual case: 7 s of a Christmas concert took 19.5 s,
     the lines ran out and the TV stopped the picture to wait for them). Live it reads once, and what it was
@@ -181,7 +220,7 @@ def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", qui
         segments, _ = model.transcribe(
             chunk,
             language=language,
-            task="translate",
+            task=task,
             beam_size=BEAM,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
@@ -201,6 +240,17 @@ def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", qui
                 continue  # (a guess)
             new += _split_long(offset + seg.start, offset + min(seg.end, len(chunk) / SR), text)
     return new
+
+
+def lines(chunk: np.ndarray, offset: float, language: str | None, to: str = "en", quick: bool = False) -> list[dict]:
+    """Speech in `chunk` as cues in English, or in Swedish: Swedish speech in the words that are said, any other put into
+    English by Whisper and from there into Swedish."""
+    if to != "sv":
+        return translate(chunk, offset, language, quick=quick)
+    if language == "sv":
+        return translate(chunk, offset, language, quick=quick, task="transcribe")
+    from . import in_swedish
+    return in_swedish.at_once(translate(chunk, offset, language, quick=quick)) if in_swedish.available() else []
 
 
 PIECE = 6.0  # an IPTV film's pieces are 6 s long (iptv_vod.SEG)
@@ -319,9 +369,12 @@ def listen(audio_url: str, start: float, seconds: float) -> dict:
 
 
 class LiveTranscriber:
-    def __init__(self, audio_url: str, cache_file, duration: float | None, language: str = "sv") -> None:
+    def __init__(self, audio_url: str, cache_file, duration: float | None, language: str | None = "sv", to: str = "en") -> None:
         self.audio_url = audio_url
         self.language = language  # what is spoken (an IPTV film can be Norwegian or English)
+        self.to = to              # the language of the lines. In Swedish it matters what is spoken, so the first pieces are asked
+        self._guess: LanguageGuess | None = None
+        self._told = 0
         self.cache_file = cache_file
         self.duration = duration or 0
         self.cues: list[dict] = []
@@ -457,8 +510,24 @@ class LiveTranscriber:
         self._thread.start()
 
     # ---- worker ----
+    @property
+    def foreign(self) -> bool:
+        """Another language than Swedish is spoken, by what was heard."""
+        return self._told >= 2 and self._guess is not None and self._guess.current != "sv"
+
+    def _spoken(self, chunk: np.ndarray) -> str | None:
+        """The language, from what a list says and the first few pieces with speech in them."""
+        if self._told < 4:
+            probs = detect(chunk)
+            if probs:
+                self._told += 1
+                if self._guess is None:
+                    self._guess = LanguageGuess(self.language or max(probs, key=probs.get))
+                self._guess.add(probs)
+        return self._guess.current if self._guess else self.language
+
     def _transcribe(self, chunk: np.ndarray, offset: float, stop: threading.Event, skipped: list[int] | None = None) -> None:
-        new = translate(chunk, offset, self.language)
+        new = lines(chunk, offset, self._spoken(chunk), self.to) if self.to != "en" else translate(chunk, offset, self.language)
         end = offset + len(chunk) / SR
         with self._lock:
             self.cues = [c for c in self.cues if not (offset <= c["s"] < end)] + new

@@ -1,0 +1,65 @@
+/* From one screen to the next (link.js): the bar at the bottom, what the screen plays (#/fjarr), where to watch, and the home screen's offer. */
+#lkTop { width: 44px; height: 44px; flex: 0 0 44px; display: inline-flex; align-items: center; justify-content: center; }
+#lkTop svg { width: 26px; height: 26px; fill: currentColor; }
+.lk svg, #lkBar svg, #lkInstall svg { fill: currentColor; }
+
+#lkBar { position: fixed; left: 0; right: 0; bottom: var(--nav-h, 0px); z-index: 40; display: flex; align-items: center; gap: 8px; min-height: 64px;
+  padding: 6px 12px max(6px, env(safe-area-inset-bottom)) 16px; background: #202327; border-top: 1px solid var(--line); }
+#lkBar > svg { width: 22px; height: 22px; flex: 0 0 auto; margin-right: 4px; color: var(--accent); }
+#lkBar > i { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); }
+@media (max-width: 820px) { #lkBar { padding-bottom: 6px; } }  /* (the menu is below it) */
+#lkBar .btn { flex: 0 0 auto; min-height: 44px; }
+#lkTo { margin-left: auto; flex: 0 0 auto; min-height: 44px; }
+.lk-bar-text { flex: 1; min-width: 0; min-height: 52px; text-align: left; }
+#lkTop.on { color: var(--accent); }
+.lk-bar-text b, .lk-bar-text small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lk-bar-text b { font-size: 16px; font-weight: 650; }
+.lk-bar-text small { font-size: 13px; color: var(--dim); margin-top: 2px; }
+.lk-has-bar #view { padding-bottom: calc(var(--nav-h, 0px) + 90px); }
+.lk-has-bar #toast { bottom: calc(var(--nav-h, 0px) + 80px); }
+
+.lk-round { width: 52px; height: 52px; flex: 0 0 auto; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
+.lk-round svg { width: 32px; height: 32px; display: block; }
+.lk-round:active, .lk-wide:active { background: rgba(255,255,255,.14); }
+.lk { max-width: 520px; margin: 0 auto; -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+.lk .page-title { font-size: 26px; margin-bottom: 14px; }
+.lk-empty { margin: 0 var(--pad); color: var(--dim); font-size: 17px; line-height: 1.5; }
+.lk-empty .btn { margin-top: 18px; }
+.lk-all { padding: 0 var(--pad); }
+.lk h2 { font-size: 15px; font-weight: 600; color: var(--dim); margin: 22px 0 8px; }
+.lk .seg { align-items: center; }
+.lk .seg span { flex: 1; text-align: center; font-variant-numeric: tabular-nums; }
+.lk .lk-tracks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.lk .seg button { height: 44px; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lk-now img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); background: var(--card); margin-bottom: 16px; }
+.lk-now b { display: block; font-size: 21px; line-height: 1.25; }
+.lk-now span { display: block; color: var(--dim); font-size: 15px; margin-top: 3px; min-height: 22px; }
+.lk-here { width: 100%; justify-content: center; margin-top: 26px; }
+.lk input[type=range] { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 36px; margin: 0; background: none; }
+.lk input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--accent) var(--at, 0%), rgba(255,255,255,.25) var(--at, 0%)); }
+.lk input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; background: #fff; }
+.lk-time { margin-top: 14px; }
+.lk-time > div { display: flex; justify-content: space-between; font-size: 13px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.lk-vol input[type=range]::-webkit-slider-runnable-track { background: rgba(255,255,255,.25); }
+.lk-keys { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 10px; }
+.lk-play { width: 68px; height: 68px; border-radius: 50%; background: #fff; color: #000; display: inline-flex; align-items: center; justify-content: center; }
+.lk-play svg { width: 38px; height: 38px; display: block; }
+.lk-round text { fill: currentColor; }
+.lk-sheet { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 90; display: flex; align-items: flex-end; background: rgba(0,0,0,.6); }
+.lk-sheet > div { width: 100%; padding: 20px var(--pad) max(20px, env(safe-area-inset-bottom)); background: #202327; display: flex; flex-direction: column; gap: 10px; }
+.lk-sheet b { font-size: 18px; margin-bottom: 6px; }
+.lk-sheet .btn { width: 100%; justify-content: center; }
+
+.lk-choice { width: 100%; min-height: 52px; padding: 0 16px; border-radius: var(--radius); text-align: left; font-size: 17px; background: #2f343a; }
+.lk-choice.on { background: #fff; color: #000; font-weight: 700; }
+.lk-sheet p { color: var(--dim); font-size: 15px; line-height: 1.45; }
+
+#lkInstall { position: fixed; left: 12px; right: 12px; bottom: calc(var(--nav-h, 0px) + 12px); z-index: 45; display: flex; gap: 14px; padding: 16px;
+  max-width: 480px; margin: 0 auto; border-radius: var(--radius); background: #2a2e34; }
+.lk-has-bar #lkInstall { bottom: calc(var(--nav-h, 0px) + 78px); }
+#lkInstall > img { flex: 0 0 auto; width: 52px; height: 52px; border-radius: 12px; }
+#lkInstall b { font-size: 16px; }
+#lkInstall p { margin: 5px 0 12px; font-size: 15px; line-height: 1.45; color: #dfe2e5; }
+#lkInstall p b { font-size: 15px; }
+#lkInstall i svg { width: 20px; height: 20px; vertical-align: -4px; }
+.lk-btns { display: flex; gap: 8px; }

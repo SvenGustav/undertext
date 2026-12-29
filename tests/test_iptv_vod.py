@@ -1,4 +1,6 @@
 import json
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -533,3 +535,127 @@ def test_a_file_too_broken_to_tell_its_length_is_measured_by_the_lists(monkeypat
     monkeypatch.setattr(iptv_vod, "_raw_size", {})  # (its index is kept from before: the size is there)
     monkeypatch.setattr(iptv_vod, "_idx_meta", lambda v: {"size": 20_700_000})
     assert iptv_vod._is_stub(vid, listed=True)
+
+
+SRT = "WEBVTT\n\n" + "\n\n".join(f"{m:02d}:{s:02d}.000 --> {m:02d}:{s + 2:02d}.000\nDet är inte jag som har sagt att vi ska gå {m * 60 + s}" for m in range(20) for s in (5, 25, 45))
+
+
+def test_a_films_own_swedish_text_is_chosen(monkeypatch):
+    t = lambda index, codec="subrip", lang="sv", title="": {"index": index, "codec": codec, "lang": lang, "title": title}
+    pick = lambda *texts: iptv_vod.text_tracks("vod-x", {"texts": list(texts)})
+    assert pick(t(2, lang="en"), t(3, title="Swedish [SDH]"), t(4), t(5, title="Forced")) == [4, 3]  # (all the speech, before the one with the sounds)
+    assert pick(t(3, "hdmv_pgs_subtitle"), t(4, "dvd_subtitle")) == []                              # (pictures of words)
+    assert pick(t(3, lang=None, title="Svenska")) == [3] and pick(t(3, lang=None)) == [] and pick() == []
+    # an MP4's text only when it lies beside its picture: ffmpeg would go back and forth in the file for it
+    monkeypatch.setattr(iptv_vod, "_idx_meta", lambda vid: {})
+    assert pick(t(3, "mov_text")) == []
+    monkeypatch.setattr(iptv_vod, "_text_near", lambda vid: True)
+    assert pick(t(3, "mov_text")) == [3]
+    cmd = iptv_vod._ffmpeg("vod-x", 3, {"audio": 1, "height": 720}, "libx264", iptv_vod.Path("o"), turn=2, texts=[4])
+    at = cmd.index("webvtt")
+    assert cmd[at - 3:at] == ["-map", "0:4", "-c:s"] and cmd[-1].endswith("text4.2.vtt") and "18.000" in cmd[at:] and iptv_vod.SEG == 6
+
+
+def test_the_text_read_with_the_pieces_is_kept_and_joined(tmp_path, monkeypatch):
+    monkeypatch.setattr(iptv_vod.config, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(iptv_vod, "_texts", {})
+    f, vid = tmp_path / "text.vtt", "vod-0a1b2c3d-m1"
+    assert iptv_vod.own_text(vid, 10.0) is None
+    f.write_text(SRT, encoding="utf-8")
+    t = iptv_vod._text(vid)
+    t.take([f], 0, 306)     # as far as the pieces are made: what comes after is there the next time
+    assert len(t.cues) == 16 and t.spans == [[0, 306]] and t.version == 1 and not t.bad
+    t.take([f], 0, 306)
+    assert t.version == 1   # (the same again is no news)
+    t.take([f], 900, 1200)  # the viewer jumped
+    assert t.spans == [[0, 306], [900, 1200]] and len(t.cues) == 31
+    t.keep()
+    monkeypatch.setattr(iptv_vod, "_texts", {})  # another day
+    assert len(iptv_vod.own_text(vid, 1000.0)["cues"]) == 31 and iptv_vod.own_text(vid, 600.0) is None  # (not read there)
+    t = iptv_vod._Text("vod-0a1b2c3d-m2")
+    f.write_text(SRT.replace("Det är inte jag som har sagt att vi ska gå", "It is not what you and I have said that they will"), encoding="utf-8")
+    t.take([f], 0, 1200)
+    assert t.bad            # labelled Swedish, but it isn't
+    signs = iptv_vod._Text("vod-0a1b2c3d-m3")
+    f.write_text("\n\n".join(SRT.split("\n\n")[:5]), encoding="utf-8")
+    signs.take([f], 0, 1200)
+    assert signs.bad        # four lines in twenty minutes: only the signs
+
+
+def test_how_far_an_mp4s_text_is_from_its_picture(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg isn't here")
+    from app import film_holes
+    (tmp_path / "a.vtt").write_text(SRT, encoding="utf-8")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=5:d=300", "-i", str(tmp_path / "a.vtt"), "-map", "0:v", "-map", "1:s", "-t", "300",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-c:s", "mov_text", str(tmp_path / "f.mp4")], check=True, timeout=60)
+    d = (tmp_path / "f.mp4").read_bytes()
+    assert film_holes.text_far(d) is not None and film_holes.text_far(d) < 1 << 20
+    assert film_holes.text_far(d[:1000]) is None and film_holes.text_far(d[-400:]) is None
+
+
+def test_a_film_begun_without_its_text_has_it_from_where_that_is_read(tmp_path, monkeypatch):
+    """Its tracks weren't known when it was opened: it is read on with the text, and before that place there is none."""
+    monkeypatch.setattr(iptv_vod.config, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(iptv_vod, "_texts", {})
+
+    class R:
+        first, texts, wanted = 5, [3], []
+        running = lambda self: True
+        read_text = lambda self: None
+        want_text = lambda self, pos: self.wanted.append(pos)
+    r = R()
+    monkeypatch.setattr(iptv_vod, "_runs", {"vod-0a1b2c3d-m1": r})
+    assert iptv_vod.own_text("vod-0a1b2c3d-m1", 8.0) is None and r.wanted == [8.0]
+    assert iptv_vod.own_text("vod-0a1b2c3d-m1", 31.0)["cues"] == []  # (on its way: nothing else is looked for)
+    r.texts = []
+    assert iptv_vod.own_text("vod-0a1b2c3d-m1", 31.0) is None
+
+
+def test_an_episode_a_list_has_twice_is_shown_once_and_the_next_one_follows(monkeypatch):
+    from app import iptv_vod
+
+    def ep(e, n, title, exact=1200.0):
+        return {"video": f"vod-aaaaaaaa-e{e}-s1", "title": title, "sn": 1, "en": n, "exact": exact}
+    two = [ep(1, 1, "Avsnitt 1", 1112.0), ep(11, 1, "Avsnitt 1", 1140.0), ep(2, 2, "Avsnitt 2"), ep(12, 2, "Tvåan", 1500.0),
+           ep(3, 3, "Del ett", 1200.0), ep(13, 3, "En helt annan", 2700.0)]  # (one number given to two different episodes: both stay)
+    seasons, also = iptv_vod._sort_out([{"n": 1, "name": "Säsong 1", "episodes": two}], "", {})
+    assert [e["video"].split("-")[2] for e in seasons[0]["episodes"]] == ["e1", "e2", "e3", "e13"]
+    assert {e["video"].split("-")[2]: e["as"].split("-")[2] for e in also} == {"e11": "e1", "e12": "e2"}
+    d = {"seasons": seasons, "also": also}
+    monkeypatch.setattr(iptv_vod, "_episode", lambda vid: (d, next(e for e in seasons[0]["episodes"] + also if e["video"] == vid)))
+    assert iptv_vod._next_episode("vod-aaaaaaaa-e1-s1") == iptv_vod._next_episode("vod-aaaaaaaa-e11-s1") == "vod-aaaaaaaa-e2-s1"  # (from either copy)
+
+
+def test_a_list_in_use_in_another_home_is_said_and_not_asked_over_and_over(monkeypatch):
+    vid, starts = "vod-0a0a0a0a-m9", []
+
+    class Run:
+        stolen, namer, asked, made, at, first, encoder, reopened = False, None, 0, 0, None, 0, "libx264", 0.0
+        lock = threading.RLock()
+        def running(self): return False
+        def edge(self): return -1
+        def path(self, n): return Path("not there")
+        def start(self, n): starts.append(n)
+        def flow(self, n): return None
+        def failed(self): return "Error opening input: Server returned 4XX Client Error, but not one of 40{0,1,3,4}"
+    monkeypatch.setattr(iptv_vod, "_full", {})
+    monkeypatch.setattr(iptv_vod, "_runs", {vid: Run()})
+    monkeypatch.setattr(iptv_vod.iptv, "using", lambda v: None)
+    monkeypatch.setattr(iptv_vod.time, "sleep", lambda s: None)
+    for name in ("_other_version", "_instead", "_taken"):
+        monkeypatch.setattr(iptv_vod, name, lambda v: None)
+    for name in ("from_shelf", "_is_stub"):
+        monkeypatch.setattr(iptv_vod, name, lambda *a, **k: None)
+    for _ in range(4):
+        with pytest.raises(iptv_vod.HTTPException) as e:
+            iptv_vod.piece(vid, 0)
+        assert e.value.status_code == 429
+    assert len(starts) == 3                                   # (the player's next asks cost the list nothing)
+    monkeypatch.setattr(iptv_vod, "twin", lambda v: None)
+    assert iptv_vod.api_play(vid) == {"full": True}
+    monkeypatch.setattr(iptv_vod, "twin", lambda v: "vod-0b0b0b0b-m9")
+    assert iptv_vod.api_play(vid) == {"instead": "vod-0b0b0b0b-m9"}
+    assert not iptv_vod._TAKEN_AWAY.search("Server returned 403 Forbidden") and not iptv_vod._TAKEN_AWAY.search("Server returned 404 Not Found")

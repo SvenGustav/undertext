@@ -9,9 +9,14 @@
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#0f1012">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="undertext">
 <script>/* the start page's data, asked for while the styles and app.js load */
 if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/home': fetch('/api/browse/home'), '/api/iptv/vod/rows': fetch('/api/iptv/vod/rows') }; }</script>
-<link rel="stylesheet" href="app.css?v=20261231d">
+<link rel="stylesheet" href="app.css?v=20261231z">
+<link rel="stylesheet" href="start.css?v=20261231z3">
 <link rel="preconnect" href="https://www.youtube-nocookie.com">
 <link rel="preconnect" href="https://i.ytimg.com">
 <link rel="preconnect" href="https://image.tmdb.org">
@@ -21,14 +26,13 @@ if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/ho
 <header id="top">
   <a class="logo" href="#/"><img src="/brand/logo.png" alt="undertext – Start" width="471" height="160"></a>
   <nav id="nav">
-    <a href="#/" data-nav="home">Start</a>
-    <a href="#/kategorier" data-nav="categories">Kategorier</a>
-    <a href="#/a-o" data-nav="ao">A–Ö</a>
-    <a href="#/direkt" data-nav="live">Direkt</a>
-    <a href="#/sport" data-nav="sport">Sport</a>
-    <a href="#/kanaler" data-nav="iptv">Kanaler</a>
-    <a href="#/min-lista" data-nav="continue">Min lista</a>
+    <a href="#/" data-nav="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>Start</a>
+    <a href="#/sport" data-nav="sport"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5l4 3-1.5 4.5h-5L8 10.500z"/></svg>Sport</a>
+    <a href="#/kanaler" data-nav="iptv"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="1.5"/><path d="M8 20.500h8"/></svg>Kanaler</a>
+    <a href="#/kategorier" data-nav="categories"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6.500v6.500H4zM13.500 4H20v6.500h-6.500zM4 13.500h6.500V20H4zM13.500 13.500H20V20h-6.500z"/></svg>Bläddra</a>
+    <a href="#/min-lista" data-nav="continue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-4.500L6 20z"/></svg>Min lista</a>
   </nav>
+  <button id="findBtn" type="button" aria-label="Sök"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 0 1 6.32 12.9l5.39 5.4-1.41 1.4-5.4-5.39A8 8 0 1 1 10 2zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg></button>
   <form id="searchForm" role="search">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 0 1 6.32 12.9l5.39 5.4-1.41 1.4-5.4-5.39A8 8 0 1 1 10 2zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg>
     <input id="searchInput" type="search" placeholder="Sök program" autocomplete="off" aria-label="Sök">
@@ -77,6 +81,7 @@ if (!location.hash || location.hash === '#/') { window.EARLY = { '/api/browse/ho
 
 <div id="toast" class="hidden"></div>
 <script src="/tv/lib/hls.min.js"></script>
-<script src="app.js?v=20261231j"></script>
+<script src="app.js?v=20261231z2"></script>
+<script src="link.js?v=20261231z1"></script>
 </body>
 </html>

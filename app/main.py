@@ -32,12 +32,12 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import browse, config, disk, live_channel, loose, subtitles, svt, whisper_live
+from . import browse, config, disk, in_swedish, live_channel, loose, subtitles, svt, whisper_live
 from .opensubs import BadSubtitleFile, OpenSubsError, client as opensubs
 from .subdl import client as subdl
 from .subsource import client as subsource
 from . import genres, live_subs, people, progress, quick, searches, trailers, translate, youtube
-from . import hymt
+from . import hymt, link
 from . import match
 from . import catalog
 from . import evaluate
@@ -117,6 +117,9 @@ class Job:
         self.tr_lock = threading.Lock()        # one translation of SVT's lines at a time (a second waits, then reuses it)
         self.tr_first: list[dict] = []         # opus-mt's first lines, from where the player starts, while the rest is done
         self.swedish: dict | None = None       # Swedish from the subtitle sites, for what SVT has no lines for (see swedish_for)
+        self.made: in_swedish.Lines | None = None  # its English put into Swedish here
+        self.sv_ear: whisper_live.LiveTranscriber | None = None  # Whisper writing down Swedish speech
+        self.sv_at = 0.0                       # when a player last asked for Swedish
 
     @property
     def cache(self):
@@ -173,10 +176,10 @@ def gpu_for(job: "Job | None" = None, channel: str | None = None) -> None:
     their players asked, and neither got lines. (The device that asks has itself moved on from what it had; and
     no more than one other is left going.)"""
     me, now = lock.who.get(), time.time()
-    mine = job.transcriber if job is not None else live_channel.channels.get(channel or "")
-    if mine is not None and (me or not getattr(mine, "viewer", "")):
-        mine.viewer = me  # (asked from a thread of the server's own: whose it was stays)
-    others = [o.transcriber for o in list(jobs.values()) if o is not job and o.transcriber and o.transcriber.running]
+    for mine in (job.transcriber, job.sv_ear) if job is not None else (live_channel.channels.get(channel or ""),):
+        if mine is not None and (me or not getattr(mine, "viewer", "")):
+            mine.viewer = me  # (asked from a thread of the server's own: whose it was stays)
+    others = [t for o in list(jobs.values()) if o is not job for t in (o.transcriber, o.sv_ear) if t and t.running]
     others += [ch for name, ch in list(live_channel.channels.items()) if name != channel and ch.running]
     watched = [t for t in others if me and getattr(t, "viewer", "") not in ("", me) and now - getattr(t, "last_seen", 0) < STILL_THERE]
     keep = max(watched, key=lambda t: t.last_seen, default=None)
@@ -402,6 +405,7 @@ def listen_along(job: Job) -> None:
     if job.checking or not can_hear(job) or not _unsure(job):
         return
     job.checking = True
+    me = lock.who.get()
 
     def go() -> None:
         seen = None
@@ -411,6 +415,7 @@ def listen_along(job: Job) -> None:
                     if job.transcriber is None:
                         job.transcriber = _transcriber(job)
                     tr = job.transcriber
+                    tr.viewer = me  # (another device's programme doesn't stop it, see gpu_for)
                     if job.source in DOWNLOADED and job.view_pos is not None and not _gpu_wanted(job):  # (as the source, the player steers it)
                         tr.go_on(job.view_pos)
                     now = (tr.version, tr.error, job.selected_file, job.source, len(job.trial))
@@ -567,18 +572,21 @@ def _sv_file(job: Job):
     return job.cache / "swedish.json"
 
 
-def _sv_reference(job: Job) -> tuple[list[dict], tuple, bool] | None:
-    """English known to be what is said, at the right times: (the lines, what they were made from, nothing more
-    will be heard). None while there isn't enough yet."""
+def _sv_reference(job: Job) -> tuple[list[dict], tuple, bool, bool] | None:
+    """The English to compare a Swedish file with: (the lines, what they were made from, nothing more will be heard,
+    known to be what is said). None while there isn't enough yet. An English file that is shown but not yet heard to fit
+    is good enough to show Swedish by: it is as right as what is on the screen. (Waiting for Whisper took minutes, for a
+    film that began with music, and a weak computer.)"""
+    if job.source in DOWNLOADED and job.os_cues:
+        sure = bool((job.sync or {}).get("verified")) and not job.trial
+        return job.os_cues, ("file", str(job.selected_file), job.os_version, sure), sure and job.settled == job.selected_file, sure
     if job.trial:
         return None
-    if job.source in DOWNLOADED and job.os_cues and (job.sync or {}).get("verified"):
-        return job.os_cues, ("file", str(job.selected_file), job.os_version), job.settled == job.selected_file
     tr = job.transcriber
     if tr and job.source == "whisper":
         snap = tr.snapshot()
         if len(snap["cues"]) >= 25 and (snap["complete"] or sum(b - a for a, b in snap["covered"]) >= HEARD):
-            return snap["cues"], ("whisper", snap.get("version")), bool(snap["complete"])
+            return snap["cues"], ("whisper", snap.get("version")), bool(snap["complete"]), True
     return None
 
 
@@ -621,26 +629,38 @@ def _sv_candidates(job: Job) -> tuple[list[dict], bool]:
     return out, sure
 
 
-def _sv_english(job: Job, file_id) -> list[dict]:
-    """One Swedish file's lines in English, each with its Swedish as "sv" (kept on disk: translating takes a while).
-    Empty when the file isn't Swedish."""
-    prov = provider_of(file_id)
-    base = f"sv_{prov.name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}"
-    kept, srt = job.cache / (base + ".json"), job.cache / (base + ".srt")
-    had = disk.cues(kept)
-    if had is not None:
-        return had
+def _sv_kept(job: Job, file_id) -> tuple[Path, Path]:
+    """Where a Swedish file is kept: its lines in English, and the file itself."""
+    base = f"sv_{provider_of(file_id).name}_{hashlib.sha1(str(file_id).encode()).hexdigest()[:12]}"
+    return job.cache / (base + ".json"), job.cache / (base + ".srt")
+
+
+def _sv_lines(job: Job, file_id) -> list[dict]:
+    """One Swedish file's lines; none when the file isn't Swedish."""
+    kept, srt = _sv_kept(job, file_id)
     text = None
+    if not srt.exists() and disk.cues(kept) == []:
+        return []  # (looked at before)
     if not srt.exists():
         try:
-            text = prov.download(file_id)
+            text = provider_of(file_id).download(file_id)
             _keep_text(srt, text)
         except BadSubtitleFile as e:  # (a season's files without this episode, an empty file: not fetched again)
             log.info("job %s: Swedish file %s: %s", job.id, file_id, e)
             disk.keep(kept, [])
             return []
-    cues, out = subtitles.parse(text if text is not None else srt.read_text(encoding="utf-8", errors="replace")), []
-    if len(cues) >= 20 and subtitles.looks_swedish(cues):
+    cues = subtitles.parse(text if text is not None else srt.read_text(encoding="utf-8", errors="replace"))
+    return cues if len(cues) >= 20 and subtitles.looks_swedish(cues) else []
+
+
+def _sv_english(job: Job, file_id) -> list[dict]:
+    """The same lines in English, each with its Swedish as "sv" (kept on disk: translating takes a while)."""
+    kept, _ = _sv_kept(job, file_id)
+    had = disk.cues(kept)
+    if had is not None:
+        return had
+    cues, out = _sv_lines(job, file_id), []
+    if cues:
         english = translators.run("opus", cues)
         if len(english) == len(cues):
             out = [{"s": c["s"], "e": c["e"], "t": e["t"], "sv": c["t"]} for e, c in zip(english, cues)]
@@ -655,9 +675,6 @@ def _find_swedish(job: Job, st: dict) -> None:
             if time.time() - t0 > 90:
                 return
             time.sleep(0.5)
-        if not translators.available():  # nothing to compare a file with
-            st.update(state="nothing", again=time.time() + SV_LATER)
-            return
         saved, chosen, english = _sv_file(job), None, None
         kept = disk.read(saved)
         if kept and not (loose.number(kept.get("at")) is not None and isinstance(kept.get("cues"), list)):
@@ -682,15 +699,32 @@ def _find_swedish(job: Job, st: dict) -> None:
         elif kept and time.time() - kept.get("at", 0) < searches.NOTHING:
             st.update(state="nothing", again=kept.get("at", 0) + searches.NOTHING)
             return
-        files, sure = [chosen], True
+        files, searched = [chosen], True
         if chosen is None:
-            found, sure = _sv_candidates(job)
+            found, searched = _sv_candidates(job)
             files = [c["file_id"] for c in found]
             if not files:
-                log.info("job %s: the sites have no Swedish subtitles for it%s", job.id, "" if sure else " (not every site answered)")
-                return nothing() if sure else for_now()
-            st["state"] = "checking"
+                log.info("job %s: the sites have no Swedish subtitles for it%s", job.id, "" if searched else " (not every site answered)")
+                st["cues"] = []
+                return nothing() if searched else for_now()
+            if not st["cues"]:
+                st["state"] = "checking"
+        guess = None  # a file shown by its times, beside English that isn't known to be right yet
         seen = None
+
+        def show(cues: list[dict], f, done: bool, sure: bool) -> None:
+            old = st["cues"]
+            if len(cues) != len(old) or any(abs(a["s"] - b["s"]) > 0.3 or a["t"] != b["t"] for a, b in zip(cues, old)):
+                st["cues"] = cues
+                st["version"] += 1
+            st.update(state="ready", source=provider_of(f).name, final=done)
+            if sure:
+                disk.keep(saved, {"at": time.time(), "cues": st["cues"], "source": st["source"], "file": f, "final": done})
+
+        def drop() -> None:
+            st.update(state="checking", cues=[], source=None, final=False)
+            st["version"] += 1
+
         while _watched(job):
             ref = _sv_reference(job)
             if ref is None or ref[1] == seen:
@@ -700,33 +734,52 @@ def _find_swedish(job: Job, st: dict) -> None:
                     return
                 time.sleep(3)
                 continue
-            lines, seen, final = ref
-            moved, read = None, 0
-            for f in files:
-                try:
-                    english = english if english and f == chosen else _sv_english(job, f)
-                except (OpenSubsError, TranslateError, ValueError) as e:
-                    log.info("job %s: Swedish file %s: %s", job.id, f, e)
-                    continue
-                read += 1
-                moved = subtitles.follow(lines, english, keep=("sv",)) if english else None
-                if moved:
+            lines, seen, final, sure = ref
+            cues, by, read = None, None, 0
+            if seen[0] == "file":  # by when the lines are spoken: at once, and nothing has to be translated for it
+                for f in files:
+                    try:
+                        sv = _sv_lines(job, f)
+                    except (OpenSubsError, ValueError) as e:
+                        log.info("job %s: Swedish file %s: %s", job.id, f, e)
+                        continue
+                    at = subtitles.same_times(lines, sv)
+                    if at:
+                        cues, by = subtitles.refine(lines, subtitles.apply_alignment(sv, at["scale"], at["offset"])), f
+                        if f not in (chosen, guess):
+                            log.info("job %s: Swedish file %s is spoken when the English is (%+.1f s, x%.3f)%s", job.id, f, at["offset"], at["scale"],
+                                     "" if sure else "; the English is still being checked")
+                        break
+            if cues is None and sure and translators.available():  # by what the lines say
+                for f in files:
+                    try:
+                        english = english if english and f == chosen else _sv_english(job, f)
+                    except (OpenSubsError, TranslateError, ValueError) as e:
+                        log.info("job %s: Swedish file %s: %s", job.id, f, e)
+                        continue
+                    read += 1
+                    moved = subtitles.follow(lines, english, keep=("sv",)) if english else None
+                    if moved:
+                        if chosen is None:
+                            log.info("job %s: Swedish file %s says what the English does (%d lines)", job.id, f, len(moved))
+                        cues, by = [{"s": c["s"], "e": c["e"], "t": c["sv"]} for c in moved], f
+                        break
                     if chosen is None:
-                        log.info("job %s: Swedish file %s says what the English does (%d lines)", job.id, f, len(moved))
-                    chosen, files = f, [f]
-                    break
-                if chosen is None:
-                    log.info("job %s: Swedish file %s isn't this programme, or isn't Swedish", job.id, f)
-            if chosen is None:  # "there is none" only when every site answered and every file was read
-                return nothing() if sure and read == len(files) else for_now()
-            if moved:
-                cues = [{"s": round(c["s"], 2), "e": round(c["e"], 2), "t": c["sv"]} for c in moved]
-                old = st["cues"]
-                if len(cues) != len(old) or any(abs(a["s"] - b["s"]) > 0.3 for a, b in zip(cues, old)):
-                    st["cues"] = cues
-                    st["version"] += 1
-                st.update(state="ready", source=provider_of(chosen).name, final=final)
-                disk.keep(saved, {"at": time.time(), "cues": st["cues"], "source": st["source"], "file": chosen, "final": final})
+                        log.info("job %s: Swedish file %s isn't this programme, or isn't Swedish", job.id, f)
+            if cues is not None:
+                if sure:
+                    chosen, guess, files = by, None, [by]
+                else:
+                    guess = by
+                show([{"s": round(c["s"], 2), "e": round(c["e"], 2), "t": c["t"]} for c in cues], by, final, sure)
+            elif chosen is None:
+                if guess is not None:  # (it went with English that has been given up)
+                    log.info("job %s: Swedish file %s doesn't fit what is said after all", job.id, guess)
+                    guess = None
+                    drop()
+                if sure:  # "there is none" only when every site answered and every file was read
+                    st["cues"] = []
+                    return nothing() if searched and read == len(files) else for_now()
             if final and st["state"] == "ready":
                 break
             time.sleep(SV_AGAIN if st["state"] == "ready" else 3)
@@ -738,27 +791,101 @@ def _find_swedish(job: Job, st: dict) -> None:
             job.swedish = None  # nothing decided: asked again another time
 
 
-def swedish_for(job: Job, have: str = "") -> dict:
-    """Swedish for the player: {"state": "searching" | "checking" | "ready" | "nothing" | "svt", "version", "final",
-    "cues"?}. The search starts when a player first asks (someone chose Swedish), not for every programme. Until
-    "final" the player goes on telling where it is, as for English, so the file follows what is heard."""
+def swedish_for(job: Job, have: str = "", pos: float | None = None) -> dict:
+    """Swedish for the player, from the best there is:
+      SVT's own lines ("svt": the player mostly has them from SVT);
+      the text in an IPTV film's own file ("film");
+      a file from the subtitle sites (looked for when a player first asks: someone chose Swedish, not for every programme);
+      lines made here ("made": "heard" when Swedish is spoken and Whisper writes it down, else "translated" from the
+      English), at once and for as long as nothing better is found.
+    {"state": "searching" | "checking" | "ready" | "nothing", "has": are there lines now, "version", "final",
+    "cues"?, "made"?, "own"?}. Until "final" the player goes on asking, and goes on telling where it is as for English,
+    so the lines follow what is heard; not with "own" (they need no English: pos here is enough)."""
+    vod = iptv_vod.is_vod(job.svt_id)
+    if not vod and (job.info is None or job.status in ("queued", "resolving")):
+        return {"state": "searching", "version": "none", "final": False, "has": False}
+
+    def answer(cues: list[dict], version: str, **more) -> dict:
+        return {"version": version, "final": False, "has": True, **more} | ({"cues": cues} if version != have else {})
+
     if job.sv_cues:
-        return {"state": "svt", "version": "svt", "final": True}  # (SVT's own: the player has them from SVT)
-    if not iptv_vod.is_vod(job.svt_id):
-        return {"state": "nothing", "version": "none", "final": True}
-    with jobs_lock:
-        st = job.swedish
-        if st is None:
-            st = job.swedish = {"state": "searching", "cues": [], "source": None, "version": 0, "final": False, "running": False}
-        if st["state"] == "nothing" and not st["running"] and st.get("again") and time.time() > st["again"]:
-            st.update(state="searching", again=0)  # (what wasn't known then may be known now)
-        if not st["running"] and (st["state"] == "searching" or (st["state"] == "ready" and not st["final"])):
-            st["running"] = True
-            threading.Thread(target=_find_swedish, args=(job, st), daemon=True, name="swedish").start()
-    out = {"state": st["state"], "source": st["source"], "version": f"s{BOOT}{st['version']}", "final": st["final"]}
-    if st["state"] == "ready" and out["version"] != have:
-        out["cues"] = st["cues"]
-    return out
+        return answer([{"s": c["s"], "e": c["e"], "t": c["t"]} for c in job.sv_cues], f"svt{BOOT}", state="ready", source="svt", own=True, final=True)
+
+    own = iptv_vod.own_text(job.svt_id, pos) if vod else None
+    if own and not _only_signs(job, own):
+        return answer(own["cues"], f"f{BOOT}{own['version']}", state="ready", source="film", own=True)
+    st = None
+    if vod:
+        with jobs_lock:
+            st = job.swedish
+            if st is None:
+                st = job.swedish = {"state": "searching", "cues": [], "source": None, "version": 0, "final": False, "running": False}
+            if st["state"] == "nothing" and not st["running"] and st.get("again") and time.time() > st["again"]:
+                st.update(state="searching", again=0)  # (what wasn't known then may be known now)
+            if not st["running"] and (st["state"] == "searching" or (st["state"] == "ready" and not st["final"])):
+                st["running"] = True
+                threading.Thread(target=_find_swedish, args=(job, st), daemon=True, name="swedish").start()
+        if st["state"] == "ready":
+            return answer(st["cues"], f"s{BOOT}{st['version']}", state="ready", source=st["source"], final=st["final"])
+    state = st["state"] if st else "nothing"
+    made = _made_swedish(job, state != "nothing", pos)
+    if made and made.get("cues"):
+        return answer(made.pop("cues"), made.pop("version"), state=state, **made)
+    # (None: there is nothing to make it from, and won't be)
+    return {"state": state, "version": "none", "final": made is None and state == "nothing" and job.status in ("ready", "error"), "has": False} | (made or {})
+
+
+def _only_signs(job: Job, own: dict) -> bool:
+    """Is a film's own Swedish text only its signs and foreign lines? Told by the English: far fewer lines in the same
+    stretch of the film."""
+    whisper = job.source == "whisper" and job.transcriber
+    english = job.transcriber.snapshot()["cues"] if whisper else job.os_cues
+    n = sum(any(a <= c["s"] < b for a, b in own["spans"]) for c in english)
+    return n >= 12 and len(own["cues"]) < n * 0.3
+
+
+def _made_swedish(job: Job, looking: bool, pos: float | None) -> dict | None:
+    """Swedish made here, as far as it is made ("cues" only when there are any); None when it can't be made. looking: the
+    sites are still being asked. (Whisper isn't started for Swedish then: it is hearing the English a file is compared with.)"""
+    info = job.info or {}
+    spoken = iptv_vod.spoken(job.svt_id) if iptv_vod.is_vod(job.svt_id) else info.get("language") or "sv"
+    if not looking and info.get("audio_url") and not info.get("drm") and not info.get("no_audio") \
+            and (spoken == "sv" or (spoken is None and job.source == "whisper")) and not (job.sv_ear and job.sv_ear.foreign):
+        if job.sv_ear is None:
+            job.sv_ear = whisper_live.LiveTranscriber(info["audio_url"], job.cache / "whisper-sv.json", info.get("duration"), spoken, to="sv")
+        ear = job.sv_ear
+        if pos is not None:
+            job.view_pos = None  # (the English file isn't followed meanwhile)
+            gpu_for(job=job)
+            _rest(job.transcriber)
+            ear.ensure(pos)
+        snap = ear.snapshot()
+        if snap["cues"]:
+            return {"made": "heard", "own": True, "cues": snap["cues"], "version": f"h{BOOT}{snap['version']}", "final": snap["complete"]}
+        if not snap["error"]:
+            return {"made": "heard", "own": True}  # (the first lines are on their way)
+    if not in_swedish.available():
+        return None
+    if job.source in TEXT_SOURCES:
+        english, key = job.os_cues, f"o{BOOT}{job.os_version}-{job.selected_file}"
+    elif job.source == "whisper" and job.transcriber:
+        snap = job.transcriber.snapshot()
+        english, key = with_foreign(job, snap["cues"]), f"w{BOOT}{snap['version']}-f{job.foreign_version}"
+    else:  # (no English, and none on its way: nothing)
+        return None if job.status in ("ready", "error") else {}
+    if not english:
+        return {}
+    if job.made is None:
+        job.made = in_swedish.Lines(job.cache / "in_swedish.json")
+    cues, version, whole = job.made.of(english, key, pos, lambda: time.time() - job.sv_at < 30)
+    return {"made": "translated", "cues": cues, "version": "m" + version,
+            "final": whole and not looking and job.source in TEXT_SOURCES and not (can_hear(job) and _unsure(job))}
+
+
+def _rest(t: "whisper_live.LiveTranscriber | None") -> None:
+    """The other language's listening ends when nobody has asked for it for a while (two screens may differ)."""
+    if t is not None and t.running and time.time() - t.last_seen > 8:
+        threading.Thread(target=t.stop, daemon=True).start()
 
 
 def prepare_foreign(job: Job, open_cues: list[dict]) -> None:
@@ -833,6 +960,9 @@ def translate_soon(job: Job) -> None:
         threading.Thread(target=go, daemon=True, name="opus-ahead").start()
 
 
+BLOCK = 48  # of SVT's lines at a time, ~3 minutes of a programme
+
+
 def _translate_svt(job: Job, engine: str) -> list[dict]:
     got = svt_english(job, engine)
     if got is not None:
@@ -842,22 +972,27 @@ def _translate_svt(job: Job, engine: str) -> list[dict]:
     context = {"about": f"The programme: {about}. {i.get('description') or ''}".strip()}
     t = time.time()
     sv = job.sv_cues
-    pos = job.view_pos or job.warm_at or 0.0
-    first = [k for k, c in enumerate(sv) if c["e"] >= pos - 10][:48]  # ~3 minutes from where the player starts
-    if engine != "opus" or len(sv) < 2 * len(first) or not first:
+    if engine != "opus" or len(sv) < 2 * BLOCK:
         got = translators.run(engine, sv, context)
-    else:  # the lines being watched first, shown at once (use_translated), then all the rest
-        head = translators.run(engine, [sv[k] for k in first], context)
-        job.tr_first = head
-        _show_first(job)
-        chosen = set(first)
-        rest = [k for k in range(len(sv)) if k not in chosen]
-        tail = translators.run(engine, [sv[k] for k in rest], context)
+    else:  # block by block from where the viewer is (who may jump meanwhile), each shown at once
+        # (The first 48 lines and then all the rest: on a computer without a graphics card the rest took five minutes,
+        #  and whoever went past the first three minutes of the programme had no lines until then.)
         got = [None] * len(sv)
-        for k, c in zip(first, head):
-            got[k] = c
-        for k, c in zip(rest, tail):
-            got[k] = c
+        while None in got:
+            pos = job.view_pos or job.warm_at or 0.0
+            left = [k for k, c in enumerate(got) if c is None]
+            k = next((k for k in left if sv[k]["e"] >= pos - 10), left[0])
+            block = []
+            while k < len(sv) and got[k] is None and len(block) < BLOCK:
+                block.append(k)
+                k += 1
+            whole = max((n for n, i in enumerate(block, 1) if sv[i]["t"].rstrip(' "”’').endswith((".", "!", "?"))), default=0)
+            if whole > BLOCK // 2:
+                block = block[:whole]  # (not in the middle of a sentence)
+            for k, c in zip(block, translators.run(engine, [sv[k] for k in block], context), strict=True):
+                got[k] = c
+            job.tr_first = [c for c in got if c is not None]
+            _show_first(job)
     job.tr_first = []
     disk.keep(_svt_english_file(job, engine), got)
     log.info("job %s: %d of SVT's lines translated by %s in %.1f s", job.id, len(got), engine, time.time() - t)
@@ -1353,6 +1488,7 @@ app.include_router(sport_pics.router)
 app.include_router(brand.router)  # the page itself, with this server's name and logo
 app.include_router(lgtv.router)  # /lg/: the web app for old LG TVs
 app.include_router(lock.router)
+app.include_router(link.router)  # the phone as a remote
 app.include_router(progress.router)  # "Fortsätt titta", from one device to the next
 
 
@@ -1498,6 +1634,8 @@ def api_add(body: QueueIn):
     url = body.url.strip()
     if not body.svt_id and "svtplay.se" not in url:
         raise HTTPException(400, "Paste an svtplay.se link.")
+    if body.position is not None:
+        gpu_for(job=next((j for j in list(jobs.values()) if body.svt_id and j.svt_id == body.svt_id), None))  # (a player opens it: what it left is heard no more)
     hints = {"title": body.title, "season": body.season, "episode": body.episode}
     for j in list(jobs.values()):
         if (body.svt_id and j.svt_id == body.svt_id) or (not body.svt_id and url and j.url == url):
@@ -1509,6 +1647,11 @@ def api_add(body: QueueIn):
                 with jobs_lock:
                     j.prepared, j.warm_at = 0.0, body.position
                     jobs[j.id] = j  # (in case it was just being forgotten)
+                    if j.status == "prepared":
+                        j.status, j.message = "searching", ""
+                # What is made of its English is shown now, and the rest as it comes. (Opened while it was still being made
+                # ready, an episode had no lines until all of them were done: over a minute, on 27 Dec 2026.)
+                _show_early(j, j.tr_first or (svt_track_ok(j) and svt_english(j, "opus")) or [])
                 start(j)
             elif body.query and body.query != j.query:
                 j.query, j.source, j.selected_file = body.query, None, None
@@ -1552,8 +1695,9 @@ def api_prepare(body: QueueIn):
 @app.delete("/api/jobs/{job_id}")
 def api_delete(job_id: str):
     job = get_job(job_id)
-    if job.transcriber:
-        job.transcriber.stop()
+    for t in (job.transcriber, job.sv_ear):
+        if t:
+            t.stop()
     with jobs_lock:
         jobs.pop(job_id, None)
     save_jobs()
@@ -1574,12 +1718,13 @@ def api_cues(job_id: str, pos: float | None = None, have: str = ""):
     job.view_at = time.time()
     if pos is not None:
         job.view_pos = pos
+        gpu_for(job=job)  # (also with a file's lines: Whisper was left hearing the film before, for five minutes)
         listen_along(job)
     out = {"source": job.source, "status": job.status, "message": job.message,
            "engine": job.translated_by if job.source == "translated" else None}
     if job.source == "whisper" and job.transcriber:
         if pos is not None:
-            gpu_for(job=job)
+            _rest(job.sv_ear)
             job.transcriber.ensure(pos)
         snap = job.transcriber.snapshot()
         version = f"w{BOOT}{snap['version']}-f{job.foreign_version}"
@@ -1597,33 +1742,44 @@ def api_cues(job_id: str, pos: float | None = None, have: str = ""):
 
 
 @app.get("/api/jobs/{job_id}/swedish")
-def api_swedish(job_id: str, have: str = ""):
+def api_swedish(job_id: str, have: str = "", pos: float | None = None):
+    """Swedish cues for the player (swedish_for says from what)."""
     job = get_job(job_id)
-    job.view_at = time.time()
-    return swedish_for(job, have)
+    job.view_at = job.sv_at = time.time()
+    return swedish_for(job, have, pos)
 
 
 @app.post("/api/live/{channel}/leave")
 def api_live_leave(channel: str):
     """The player left the channel: stop following it now rather than a minute later (it frees the GPU and,
     for IPTV, the provider's connection). Another viewer's next question starts it again."""
-    ch = live_channel.channels.get(channel) if live_channel.CHANNEL_RE.match(channel) else None
-    if ch and ch.running:
-        threading.Thread(target=ch.stop, daemon=True).start()
+    for ch in (live_channel.channels.get(channel), live_channel.channels.get(channel + "/sv")) if live_channel.CHANNEL_RE.match(channel) else ():
+        if ch and ch.running:
+            threading.Thread(target=ch.stop, daemon=True).start()
     iptv.left(channel)  # reading ahead may use the connection again
     return {"ok": True}
 
 
 @app.get("/api/live/{channel}/cues")
-def api_live_cues(channel: str, pos: float | None = None, have: str = ""):
+def api_live_cues(channel: str, pos: float | None = None, have: str = "", to: str = "en"):
     """English cues for a live channel, in wall-clock Unix seconds. `pos` is the wall-clock
-    time of the frame the player shows (left out while English isn't the chosen track)."""
+    time of the frame the player shows (left out while English isn't the chosen track).
+    to=sv: Swedish, by ear: the words as they are said, or put into Swedish when another language is spoken."""
     if not live_channel.CHANNEL_RE.match(channel):
         raise HTTPException(404, "Unknown channel.")
     _not_for_this_device(channel)
-    ch = live_channel.get_channel(channel)
+    ch = live_channel.get_channel(channel, "sv" if to == "sv" else "en")
     if pos is not None and abs(pos - time.time()) > 3 * 3600:
         raise HTTPException(400, "pos must be wall-clock Unix seconds.")
+    if to == "sv":
+        if pos is not None:
+            gpu_for(channel=ch.key)
+            ch.ensure(pos)
+        out = ch.snapshot()
+        out["version"] = f"{BOOT}s{out['version']}"
+        if out["version"] == have:
+            del out["cues"]
+        return out
     # Real subtitles (or SVT's translated text) need a subtitle site or the translation model.
     real = live_subs.get(channel, live_job) if subs_enabled() or translate.available() else None
     found = real.output(pos) if real else None

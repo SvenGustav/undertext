@@ -303,8 +303,8 @@
     fetchIn('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }, 15000)
       .catch(function () { ids.forEach(function (k) { SYNC.dirty[k] = 1; }); });  // (sent with the next one)
   }
-  function pullProgress(then) {
-    if (!shares() || SYNC.pulling || Date.now() - SYNC.pulled < 60000) { return; }
+  function pullProgress(then, often) {
+    if (!shares() || SYNC.pulling || Date.now() - SYNC.pulled < (often || 60000)) { return; }
     SYNC.pulling = true; SYNC.pulled = Date.now();
     var since = numberOf('progSince', 0);
     if (!since) { Object.keys(progressAll()).forEach(function (k) { SYNC.dirty[k] = 1; }); pushNow(); }  // the first time: what this device has
@@ -314,6 +314,7 @@
       SYNC.pulling = false;
       if (!d || !d.items) { return; }
       var all = progressAll(), changed = 0, k, keys;
+      if (P.open && d.items[P.id]) { movedOn(d.items[P.id], all[P.id]); }
       for (k in d.items) {
         if (d.items[k].gone) {  // taken away on another device since it was watched here
           if (all[k] && d.items[k].at >= all[k].at && !(P.open && P.id === k)) { delete all[k]; changed++; }
@@ -328,7 +329,34 @@
       if (changed && then) { then(); }
     }).catch(function () { SYNC.pulling = false; });
   }
-  window.addEventListener('pagehide', function () { pushNow(true); });
+  /* Paused here and watched further on another device: the paused picture moves to where that one stopped, so Play
+     goes on from there. */
+  function movedOn(note, mine) {
+    var t = goesOn(P.id, note);
+    if (P.live || note.gone || !video.paused || (P.en && P.en.held) || P.savedId !== P.id || !(video.duration > 0)) { return; }
+    if (mine && note.at <= mine.at + 1000) { return; }
+    var all = progressAll(); all[P.id] = note; store('progress', all);
+    if (t && Math.abs(note.t - video.currentTime) > 10) {
+      video.currentTime = t; toast('Fortsätter där du slutade på din andra enhet', 5000);
+    }
+    P.theirs = true;  // (until Play is pressed this place is no news: leaving the player must not write over the other device's)
+  }
+  function handOver(leaving) {  // paused, or put away: the other devices are told at once where
+    if (P.open && P.savedId === P.id && !(P.en && P.en.held)) { saveNow(); }
+    pushNow(leaving);
+  }
+  window.addEventListener('pagehide', function () { handOver(true); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { handOver(true); } else { askOthers(2000); }
+  });
+  function askOthers(often) {
+    if (document.hidden || (P.open ? P.live || !video.paused : curKey !== '/' && curKey !== '/min-lista')) { return; }
+    pullProgress(function () {
+      var c = !P.open && cache[curKey];
+      if (c && c.node._onNotes) { c.node._onNotes(); }
+    }, often);
+  }
+  setInterval(function () { askOthers(14000); }, 15000);
   function watchedShows(n) {  // programmes watched most recently, newest first (finished ones too)
     var all = progressAll(), out = [];
     Object.keys(all).map(function (k) { return all[k]; }).sort(function (a, b) { return b.at - a.at; }).forEach(function (p) {
@@ -363,12 +391,14 @@
   }
   /* "Fortsätt titta": for each series the episode watched last decides. Half seen: that one. Seen to the end: the
      episode after it (a series left at the credits used to fall out of the row, and had to be searched for again). */
+  // The episode after a noted one. (Notes from when a list's second copy of the same episode came next have that one.)
+  function nextIn(p) { var n = p.next; return n && !(n.sn && n.sn === p.sn && n.en === p.en) ? n : null; }
   function continueItems() {
     var all = progressAll(), seen = {}, out = [], tw = twins();
     Object.keys(all).map(function (k) { all[k].video = k; return all[k]; })
       .sort(function (a, b) { return b.at - a.at; })
       .forEach(function (p) {
-        var key = p.showPath || p.video, n = p.next, q;
+        var key = p.showPath || p.video, n = nextIn(p), q;
         if (seen[key] || !p.d || (tw[p.video] && seen['v ' + tw[p.video]])) { return; }  // (the other list's copy of it is there already)
         seen[key] = true; seen['v ' + p.video] = true;
         if (p.done) {
@@ -389,6 +419,7 @@
     if (m) {
       return api('/api/iptv/serie/' + m[1]).then(function (d) {
         var eps = [], i, n;
+        (d.also || []).forEach(function (e) { if (e.video === id) { id = e['as']; } });  // (another copy of an episode)
         d.seasons.forEach(function (s) { s.episodes.forEach(function (e) { eps.push(e); }); });
         for (i = 0; i < eps.length && eps[i].video !== id; i++) {}
         n = eps[i + 1];
@@ -401,7 +432,7 @@
       (d.groups || []).forEach(function (g) { if (g.type !== 'related' && g.type !== 'upcoming') { eps = eps.concat(g.items); } });
       for (i = 0; i < eps.length && eps[i].video !== id; i++) {}
       n = eps[i + 1];
-      if (!n || !isPlayable(n)) { return null; }
+      if (!n || !isPlayable(n) || /^trailer\b/i.test(n.title || '')) { return null; }  // (the trailers come after the last episode)
       n = metaOf(n); n.show = d.show || d.title; n.showPath = d.path;
       return n;
     }).catch(function () { return null; });
@@ -413,11 +444,11 @@
       var p = all[k], key = p.showPath || k;
       if (seen[key]) { return; }
       seen[key] = true;
-      if (!p.done || p.next || !p.showPath || /^\/iptv\/film\//.test(p.showPath) || n >= 6 || Date.now() - (p.nextAt || 0) < 12 * 3600000) { return; }
+      if (!p.done || nextIn(p) || !p.showPath || /^\/iptv\/film\//.test(p.showPath) || n >= 6 || Date.now() - (p.nextAt || 0) < 12 * 3600000) { return; }
       n++;
       nextOf(k, p.showPath).then(function (nx) {
         var now = progressAll();
-        if (!now[k] || now[k].next) { return; }
+        if (!now[k] || nextIn(now[k])) { return; }
         now[k].nextAt = Date.now();
         if (nx) { now[k].next = nx; }
         store('progress', now);
@@ -518,7 +549,7 @@
     ]);
     if (/^vod-/.test(t.video || '') && !t.href) { restWarm(a, function () { warmVod(t.video); }, 500); }
     else if (t.resume || isPlayable(t) && !t.live) { restWarm(a, function () { prepEnglish(t.video, t.resume || metaOf(t)); aheadPlay(t.video); }, 500); }
-    if (CAN_HOVER && !t.live && (t.path || t.video || t.preview)) {
+    if (CAN_HOVER && !opts.still && !t.live && (t.path || t.video || t.preview)) {
       a.addEventListener('mouseenter', function () { hoverStart(a, t, list); });
       a.addEventListener('mouseleave', hoverEnd);
     }
@@ -1192,21 +1223,67 @@
     }).catch(function () { if (location.hash === from) { location.hash = '#/titel' + t.path; } });
   }
 
+  /* "Fortsätt titta" on the web app's start page: the latest one large, with its wide picture, and the others as
+     posters beside it. A film's note has its poster and an episode's a still: the other picture is asked for once. */
+  function artOf(t, then) {
+    var m = /^\/iptv\/(film|serie)\/([a-z0-9-]+)$/.exec((t.resume || {}).showPath || ''), kept = store('art') || {}, k = m && m[2];
+    if (!m) { return; }
+    if (kept[k]) { then(kept[k]); return; }
+    api('/api/iptv/' + m[1] + '/' + k).then(function (d) {
+      if (!d.backdrop && !d.poster) { return; }
+      var all = store('art') || {}, keys = Object.keys(all);
+      if (keys.length > 60) { delete all[keys[0]]; }
+      all[k] = { wide: d.backdrop || '', tall: d.poster || '' }; store('art', all);
+      then(all[k]);
+    }).catch(function () {});
+  }
+  function goCard(t, list, big, look) {
+    var p = t.resume, left = p && p.d && !p.done ? Math.round((p.d - p.t) / 60) : 0;
+    var a = card(t, { portrait: !big, big: big, still: true }, list), th = a.firstChild;
+    a.className += ' go' + (big ? ' go-big' : '');
+    th.insertBefore(h('div', { class: 'go-name' }, [h('b', { text: t.title }),
+      h('small', { text: [t.sub, left > 0 ? left + ' min kvar' : ''].filter(Boolean).join(' · ') })]), th.querySelector('.playicon'));
+    th.addEventListener('load', function (e) { a.classList.toggle('flat', e.target.naturalWidth > e.target.naturalHeight); }, true);  // (a wide picture in a poster's place: its name is written on it)
+    if (look) {
+      artOf(t, function (art) {
+        var u = big ? art.wide : art.tall, was = th.querySelector('img');
+        if (!u || was && was.getAttribute('src') === u) { return; }
+        if (was) { was.remove(); }
+        th.insertBefore(picture(u, big ? 960 : 400, big ? 'wide' : 'portrait', t.title), th.querySelector('.go-name'));
+      });
+    }
+    return a;
+  }
+  function goingRow(items) {
+    var others = items.slice(1), sec = row({ title: 'Fortsätt titta', style: 'portrait', items: others }, { more: '#/min-lista', card: function (t) { return goCard(t, others, false, others.indexOf(t) < 6); } });
+    var body = h('div', { class: 'go-body' }, [goCard(items[0], items, true, true)]);
+    if (others.length) { body.appendChild(sec.lastChild); } else { sec.lastChild.remove(); }
+    sec.appendChild(body);
+    return sec;
+  }
+
   function homePage(root) {
     root.appendChild(skeletonRows(4));
     // The TV reads 1 KB of an answer in about 15 ms: the whole page (350 KB) stopped it for five seconds. It asks
     // for the first rows only, and for the next ones two at a time as the page is moved towards them.
     return api(IS_TV ? '/api/browse/home?rows=3' : '/api/browse/home').then(function (d) {
       root.innerHTML = '';
-      var heroEl = null;
-      if (d.hero && d.hero.length) { root.appendChild(heroEl = heroCarousel(d.hero)); }
+      var heroEl = null, hero = d.hero && d.hero.length && (IS_TV || !continueItems().length);  // (the web app opens with what was being watched; with nothing begun, with the big pictures)
+      if (hero) { root.appendChild(heroEl = heroCarousel(d.hero)); }
       if (heroEl) { api('/api/iptv/vod/featured').then(function (f) { if (f && f.length && document.body.contains(heroEl)) { heroEl.addFeatured(f); } }).catch(function () {}); }
-      var rows = h('div', { class: d.hero && d.hero.length ? 'rows' : 'rows page-pad' });
+      var rows = h('div', { class: hero ? 'rows' : 'rows page-pad' });
+      topBar();
       var cont = h('div'), recs = h('div'), recsKey = null, vod = h('div'), vodVer = -1, sport = h('div'), mendDraw = 0;
       function dropped() { return !document.body.contains(root) && !(cache['/'] && cache['/'].node === root); }  // drawn anew since: this one's timers end
+      var going = h('div'), goingKey = '';
+      if (!IS_TV) { rows.appendChild(going); }
       rows.appendChild(sport);
-      rows.appendChild(cont);
+      if (IS_TV) { rows.appendChild(cont); }
       rows.appendChild(recs);
+      if (!IS_TV) {
+        rows.appendChild(cont);
+        if (!hero && d.hero && d.hero.length) { rows.appendChild(row({ title: 'Aktuellt på SVT Play', style: 'wide', items: d.hero })); }
+      }
       rows.appendChild(vod);
       var yt = h('div');
       rows.appendChild(yt);
@@ -1245,12 +1322,23 @@
         if (dropped()) { clearInterval(sportT); return; }
         if (document.body.contains(sport) && !P.open && !document.hidden) { sportRows(sport); }
       }, 60000);
+      function drawGoing(again) {
+        var c = continueItems(), key = JSON.stringify(c.slice(0, 20).map(function (t) { return [t.video, Math.round(100 * t.resume.t / t.resume.d)]; }));
+        if (again && key === goingKey) { return c; }
+        goingKey = key;
+        var at = [].indexOf.call(going.querySelectorAll('a, button'), document.activeElement), els;
+        going.innerHTML = '';
+        if (c.length) { going.appendChild(!IS_TV ? goingRow(c.slice(0, 20)) : row({ title: 'Fortsätt titta', style: 'wide', items: c.slice(0, 20) }, { more: '#/min-lista' })); }
+        if (at >= 0) { els = going.querySelectorAll('a, button'); if (els[at]) { if (IS_TV) { tvFocus(els[at]); } else { els[at].focus(); } } }  // (drawn again under the marker)
+        return c;
+      }
+      root._onNotes = function () { drawGoing(true); };  // (something was watched on another device meanwhile)
       root._onShow = function () {     // "Fortsätt titta" is local, so refresh it whenever the page shows
         sportRows(sport);
         if (vodVer !== IPTV.ver) { vodVer = IPTV.ver; vodRows(vod); }  // films and series: again when the choice changed
         cont.innerHTML = '';
-        var c = continueItems();
-        if (c.length) { cont.appendChild(row({ title: 'Fortsätt titta', style: 'wide', items: c.slice(0, 20) }, { more: '#/min-lista' })); }
+        if (IS_TV) { cont.appendChild(going); }
+        var c = drawGoing();
         var again = function () { if (!mendDraw) { mendDraw = setTimeout(function () { mendDraw = 0; if (curKey === '/' && !P.open) { root._onShow(); } }, 600); } };
         mendNext(again);
         pullProgress(again);  // what was watched on the other devices since
@@ -3037,7 +3125,8 @@
     var lead = h('p', { class: 'page-lead', text: 'Allt på SVT Play.' });
     root.appendChild(lead);
     var vod = api('/api/iptv/vod/ao').catch(function () { return []; });
-    return Promise.all([api('/api/browse/programs'), vod]).then(function (res) {
+    var shown = new Promise(function (r) { setTimeout(r, 30); });  // (the page's name and the menu are on the screen before the long list is drawn)
+    return Promise.all([api('/api/browse/programs'), vod, shown]).then(function (res) {
       var groups = res[0].map(function (g) { return { letter: g.letter, items: g.items.slice() }; }), extra = res[1] || [];  // copies: the answer is kept, and IPTV's titles were added to it once more at every opening
       groups.forEach(function (g) { g.items.forEach(function (t) { t.src = t.src || 'svt'; }); });
       if (extra.length) {  // the chosen IPTV categories' films and series that SVT doesn't have, under their letters
@@ -3144,6 +3233,11 @@
 
   /* ================================================================ router */
   var cache = {}, curKey = null;
+  function remotePage(root) {  // what plays on a screen, seen from the phone (link.js, which may not have arrived yet)
+    if (window.LINK) { window.LINK.page(root); }
+    else { window.LINK_PAGE = root; root.appendChild(h('div', { class: 'page-pad' }, [h('p', { class: 'empty', text: 'Det här finns när sidan öppnas på en telefon.' })])); }
+    return Promise.resolve();
+  }
   function parse() {
     var hsh = location.hash.replace(/^#/, '') || '/';
     try { hsh = decodeURIComponent(hsh); } catch (e) {}  // ("#/sok/100%", typed by hand)
@@ -3155,6 +3249,7 @@
     if ((m = /^\/smal\/([a-z0-9-]+)$/.exec(hsh))) { return { key: hsh, page: genrePage, arg: m[1], nav: 'categories' }; }
     if ((m = /^\/tema\/([a-z0-9-]+)$/.exec(hsh))) { return { key: hsh, page: themePage, arg: m[1], nav: 'categories' }; }
     if ((m = /^\/sok\/?(.*)$/.exec(hsh))) { return { key: hsh, page: searchPage, arg: m[1], nav: '' }; }
+    if (hsh === '/fjarr') { return { key: hsh, page: remotePage, nav: '' }; }
     if (hsh === '/direkt') { return { key: hsh, page: livePage, nav: 'live' }; }
     if ((m = /^\/sport(?:\/([a-z-]+))?$/.exec(hsh))) { return { key: hsh, page: sportPage, arg: m[1] || '', nav: 'sport' }; }
     if (hsh === '/kanaler') { return { key: hsh, page: iptvPage, nav: 'iptv' }; }
@@ -3182,6 +3277,7 @@
     if (force) { delete cache[r.key]; }
     if (r.key !== curKey || force) { showPage(r); }
   }
+  var PAIRS = [[['/kategorier', 'Kategorier'], ['/a-o', 'A–Ö']], [['/kanaler', 'IPTV-kanaler'], ['/direkt', 'SVT direkt']]];  // (pages that share a place in the web app's menu)
   function showPage(r) {
     var view = $('view'), old = curKey && cache[curKey];
     if (old) { old.scrollY = pageY(); cull(false); }  // (left tidy: what was far stays out of the layout when it is shown again)
@@ -3200,8 +3296,15 @@
       try { r.page(root, r.arg).then(function () { spent('page ready', tp); }).catch(failed); } catch (e) { failed(e); }
       document.title = BRAND;
     } else if (c.node._onShow) { c.node._onShow(); }
+    var pair = !IS_TV && PAIRS.filter(function (x) { return x.some(function (y) { return y[0] === r.key; }); })[0];
+    if (pair) {
+      view.appendChild(h('nav', { class: 'subtabs', 'aria-label': 'Välj sida' }, pair.map(function (x) {
+        return h('a', { href: '#' + x[0], class: x[0] === r.key ? 'on' : '', text: x[1] });
+      })));
+    }
     view.appendChild(c.node);
     curKey = r.key;
+    document.body.classList.toggle('searching', /^\/sok/.test(r.key));
     document.body.classList.toggle('home', r.key === '/');
     // Back (or forward) returns to where you were on the page; following a link starts at the top.
     var back = history.state && history.state.page === r.key;
@@ -3209,13 +3312,13 @@
     window.scrollTo(0, back ? c.scrollY || 0 : 0);
     cull(false);
     if (window.TVPAGE) { sideStay(); }  // (shown again where the page already was: no move tells it)
-    [].forEach.call(document.querySelectorAll('#nav a'), function (a) { a.classList.toggle('on', a.getAttribute('data-nav') === r.nav); });
+    [].forEach.call(document.querySelectorAll('#nav a'), function (a) { a.classList.toggle('on', a.getAttribute('data-nav') === (!IS_TV && { ao: 'categories', live: 'iptv' }[r.nav] || r.nav)); });
     var keys = Object.keys(cache);
     if (keys.length > (IS_TV ? 4 : 8)) { delete cache[keys[0] === curKey ? keys[1] : keys[0]]; }  // (pages kept for Back; the TV has room for fewer)
     topBar();
   }
   // Pages that open with a big picture keep a see-through bar until you scroll.
-  function topBar() { $('top').classList.toggle('solid', pageY() > 40 || !/^\/($|titel\/)/.test(curKey || '/')); }
+  function topBar() { $('top').classList.toggle('solid', pageY() > 40 || !/^\/($|titel\/)/.test(curKey || '/') || !IS_TV && curKey === '/' && !document.querySelector('#view .hero')); }
   window.addEventListener('scroll', topBar, { passive: true });
   window.addEventListener('hashchange', function () { route(false); });
   try { history.scrollRestoration = 'manual'; } catch (e) {}  // showPage puts each page back where it was
@@ -3280,6 +3383,10 @@
     clearTimeout(searchTimer);
     searchTimer = setTimeout(searchNow, IS_TV ? 350 : 40);  // (everything a search first shows is found on the server in a few ms; an old TV draws slowly)
   });
+  if ($('findBtn')) {  // a phone: the field takes the top bar's place while one searches
+    $('findBtn').onclick = function () { document.body.classList.add('searching'); $('searchInput').focus(); };
+    $('searchInput').addEventListener('blur', function () { if (!this.value.trim() && !/^#\/sok/.test(location.hash)) { document.body.classList.remove('searching'); } });
+  }
   $('searchForm').addEventListener('submit', function (e) { e.preventDefault(); this.querySelector('input').blur(); });
 
   /* ================================================================ player */
@@ -3290,11 +3397,15 @@
   var video = $('video'), playerEl = $('player');
   var metaStash = {};
 
-  function play(id, meta) {
+  function play(id, meta) {  // (a phone connected to a screen plays there: link.js)
+    if (window.LINK && window.LINK.play(id, meta || {}, zapIds)) { return; }
+    openHere(id, meta);
+  }
+  function openHere(id, meta) {
     metaStash[id] = meta || {};
     try { sessionStorage.setItem('sg.meta.' + id, JSON.stringify(meta || {})); } catch (e) {}
-    if (IS_XBOX) { fsEnter(playerEl); }
-    location.hash = '#/spela/' + id;
+    if (IS_XBOX) { fsEnter(document.documentElement); }
+    if (P.open) { location.replace('#/spela/' + id); } else { location.hash = '#/spela/' + id; }
   }
 
   function openPlayer(id) {
@@ -3304,13 +3415,22 @@
     var meta = metaStash[id];
     if (!meta) { try { meta = JSON.parse(sessionStorage.getItem('sg.meta.' + id)) || {}; } catch (e) { meta = {}; } }
     P.t0 = Date.now(); if (IS_TV) { window.TV_START = {}; needHls(); }  // (the library: read while the address is asked for)
+    P.savedId = null; P.theirs = false;
     P.open = true; P.id = id; P.meta = meta; P.live = !!meta.live || /^(ch|iptv)-/.test(id); P.iptv = /^iptv-/.test(id); P.over = null;
     if (IS_TV && noMp4 !== P.id) { window.TV_MP4 = ''; }
+    if (meta.next && !nextIn(meta)) { delete meta.next; }
     if (!P.live && !meta.next && meta.showPath) {  // the episode after this one: "Nästa avsnitt", and "Fortsätt titta" afterwards
       nextOf(id, meta.showPath).then(function (n) { if (n && P.id === id && P.meta === meta && !meta.next) { meta.next = n; } });
     }
+    // The next episode's English is made while this one plays: with the 8 s of the countdown alone it wasn't there in time.
+    P.timers.push(setTimeout(function () { var n = P.id === id && meta.next; if (n && !/^vod-/.test(n.video || '')) { prepEnglish(n.video, n); } }, 180000));
     P.tracks = []; P.cur = -1; P.subsLast = ''; P.shift = 0;
     playerEl.classList.remove('hidden'); playerEl.setAttribute('aria-hidden', 'false');
+    if (!IS_TV) {  // the page behind is out of reach: a link still marked there had its address shown in the picture's corner
+      var on = document.activeElement;
+      if (on && on !== document.body && !playerEl.contains(on)) { P.from = on; on.blur(); }
+      document.body.classList.add('watching');
+    }
     playerEl.classList.remove('playing');
     if (!IS_TV) { document.body.style.overflow = 'hidden'; }  // (the TV: never a box of its own, see tv.css)
     $('pShow').textContent = meta.show || meta.title || '';
@@ -3563,8 +3683,14 @@
     if (early) { startStream(forTv('/iptv/v/' + id + '/index.m3u8'), { subtitleReferences: [] }); }
     asked.then(function (v) {
       if (P.id !== id) { return; }
-      if (early && (v.busy || v.instead)) { early = false; letGo(); }
+      if (early && (v.busy || v.instead || v.full)) { early = false; letGo(); }
       if (v.busy) { askBusy(v.busy, function () { wait('Startar…'); openVod(id, meta, true); }); return; }
+      if (v.full) {
+        message('Listan används redan någon annanstans, och den tillåter bara en skärm i taget. Filmen går att spela när den är ledig.<div class="btns"><button class="btn btn-play" id="msgRetry">Försök igen</button><button class="btn btn-ghost" id="msgBack">Tillbaka</button></div>');
+        $('msgRetry').onclick = function () { $('pMsg').classList.add('hidden'); wait('Startar…'); openVod(id, meta, true); };
+        $('msgBack').onclick = function () { history.back(); };
+        return;
+      }
       if (v.instead) {  // its list isn't answering: the same film or episode from the other list
         carryProgress(id, v.instead); metaStash[v.instead] = meta;
         try { sessionStorage.setItem('sg.meta.' + v.instead, JSON.stringify(meta || {})); } catch (e) {}
@@ -3725,6 +3851,12 @@
           });
           return;
         }
+        // Its list is in use in another home: the server is asked for the other list's copy, or it is said (openVod).
+        if (P.hls === hls && d.type === 'networkError' && d.response && d.response.code === 429 && /^vod-/.test(P.id || '')) {
+          hls.destroy(); P.hls = null;
+          openVod(P.id, P.meta);
+          return;
+        }
         // A film whose copy its list won't give: the server says so at once (502), and another version is opened then,
         // not after the player's own tries of the same piece.
         if (P.hls === hls && d.type === 'networkError' && d.response && d.response.code === 502 && /^vod-/.test(P.id || '') && vodAgain()) { return; }
@@ -3766,7 +3898,8 @@
           var st = d && d.frag && d.frag.stats;
           if (!st || d.frag.type !== 'main' || d.frag.sn === 'initSegment' || !st.loading.end) { return; }
           unpack = Math.round(st.parsing.end - st.loading.end);
-          if (st.parsing.end > st.loading.end) { st.parsing.end = st.loading.end; }
+          // (not for a locked film: unlocking is real work for the TV, and a quality it can't unlock in time must give way to a lower one)
+          if (st.parsing.end > st.loading.end && !P.drm) { st.parsing.end = st.loading.end; }
         });
         hls.on(window.Hls.Events.LEVEL_LOADED, function () { startMark('list'); });
         hls.on(window.Hls.Events.FRAG_LOADED, function (ev, d) { if (d && d.frag && d.frag.sn !== 'initSegment') { startMark('piece'); } });
@@ -3876,7 +4009,8 @@
   function safePlay() {
     var pr = video.play();
     if (pr && pr.catch) {
-      pr.catch(function () {
+      pr.catch(function (e) {
+        if (e && e.name === 'NotAllowedError' && window.SG.onRefused) { window.SG.onRefused(); }
         if (P.en && P.en.held) { return; }  // paused on purpose, to wait for the English: keep saying so
         wait(''); playerEl.classList.remove('playing'); wake();
       });
@@ -3916,14 +4050,16 @@
     if (later) {
       var old = P.hls; P.hls = null;
       video.pause();
-      (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(function () {  // (after the page is drawn)
-        setTimeout(function () {
-          var tl = Date.now();
-          if (old) { try { old.destroy(); } catch (e) {} }
-          if (!P.open) { video.removeAttribute('src'); try { video.load(); } catch (e2) {} }
-          spent('stop after', tl);
-        }, 0);
-      });
+      var ended = false, end = function () {
+        if (ended) { return; }
+        ended = true;
+        var tl = Date.now();
+        if (old) { try { old.destroy(); } catch (e) {} }
+        if (!P.open) { video.removeAttribute('src'); try { video.load(); } catch (e2) {} }
+        spent('stop after', tl);
+      };
+      (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(function () { setTimeout(end, 0); });  // (after the page is drawn)
+      setTimeout(end, 700);  // (a hidden page is never drawn: a channel left there went on reading its list, and cut off the film opened next)
     } else {
       if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
       spent('stop hls', ts); ts = Date.now();
@@ -3963,7 +4099,10 @@
     playerEl.classList.add('hidden'); playerEl.setAttribute('aria-hidden', 'true');
     $('pMenu').classList.add('hidden');
     document.body.style.overflow = '';
-    fsExit();
+    document.body.classList.remove('watching');
+    if (!window.FS_KEEP) { fsExit(); }  // (asked for from the phone: it stays for the next film, the browser wouldn't give it again)
+    if (P.from && document.body.contains(P.from)) { try { P.from.focus({ preventScroll: true }); } catch (e) {} }
+    P.from = null;
     var c = cache[curKey];
     if (c && c.node._onShow) { c.node._onShow(); }
   }
@@ -3972,6 +4111,12 @@
   function saveNow() {
     if (!P.id || P.live || !isFinite(video.duration) || !video.duration || video.currentTime < 5) { return; }
     var m = P.meta, d = video.duration, t = video.currentTime;
+    /* The same place again is no news. Written every 5 s with a new time, a paused TV's old place wrote over what
+       the phone had watched since. */
+    if (P.theirs && video.paused) { return; }
+    P.theirs = false;
+    if (P.savedId === P.id && Math.abs(t - P.savedT) < 0.5) { return; }
+    P.savedId = P.id; P.savedT = t;
     saveProgress(P.id, { t: t, d: d, at: Date.now(), done: t > d - Math.min(90, d * 0.05), title: m.title, show: m.show, sub: m.sub,
                          img: m.img, path: m.path, showPath: m.showPath, sn: m.sn, en: m.en, next: m.next });
   }
@@ -4007,7 +4152,7 @@
   $('pBack').onclick = leave;
   $('pFull').onclick = toggleFull;
   function toggleFull() {
-    if (fsEl()) { fsExit(); } else { fsEnter(playerEl); }
+    if (fsEl()) { fsExit(); } else { fsEnter(document.documentElement); }
   }
   /* The sound, where there is a pointer (a computer): a phone and a TV have buttons of their own for it. */
   var volBtn = null, volBar = null;
@@ -4039,7 +4184,7 @@
     volShow();
   }
   video.addEventListener('playing', function () { wait(P.en && P.en.held ? $('pWaitText').textContent : ''); playerEl.classList.add('playing'); setIcons(); wake(); });
-  video.addEventListener('pause', function () { playerEl.classList.remove('playing'); setIcons(); wake(); });
+  video.addEventListener('pause', function () { playerEl.classList.remove('playing'); setIcons(); wake(); if (P.open && P.savedId === P.id) { handOver(); } });
   video.addEventListener('waiting', function () { if (!(P.en && P.en.held)) { wait('Laddar…'); } });
   video.addEventListener('canplay', function () { if (!(P.en && P.en.held) && $('pWaitText').textContent === 'Laddar…') { wait(''); } });
   video.addEventListener('ended', finished);
@@ -4169,12 +4314,12 @@
         var sdh = /sdh|hörsel|allt tal/i.test((r.type || '') + ' ' + (r.label || ''));
         P.tracks.push({ key: 'sv', label: r.label || (sdh ? 'Svenska (allt tal)' : 'Svenska'), url: r.url, cues: null });
       });
-      // A film or episode from an IPTV list has no Swedish of its own: the subtitle sites are asked when it is wanted.
-      if (/^vod-/.test(P.id)) { P.tracks.push({ key: 'sv', label: 'Svenska', note: '', cues: [], site: true }); }
-    }
+      // No Swedish from SVT (an IPTV film, or a programme without text): the server finds or makes it when it is wanted.
+      if (P.tracks.length < 2) { P.tracks.push({ key: 'sv', label: 'Svenska', note: '', cues: [], site: true }); }
+    } else if (P.iptv) { P.tracks.push({ key: 'sv', label: 'Svenska', note: '', cues: [], made: true }); }  // (what is said, written down in Swedish)
     // The language chosen last is the one wanted everywhere: Swedish where there is any, else English.
     var want = store('subs') || 'en', pick = 0;
-    P.svWant = false;
+    P.svWant = P.byHand = false;
     if (want === 'off') { pick = -1; }
     else { P.tracks.forEach(function (t, i) { if (t.key === want && pick === 0 && want !== 'en' && !t.site) { pick = i; } }); }
     selectTrack(pick, true);
@@ -4199,8 +4344,8 @@
       if (P.cur >= 0) { selectTrack(P.cur, true); return; }
     }
     var want = store('subs');
-    if ((want === 'sv' || want === 'ch') && P.cur <= 0) {
-      var k = P.tracks.findIndex(function (t) { return t.key === want; });
+    if ((want === 'sv' || want === 'ch') && !P.byHand && (P.cur <= 0 || P.tracks[P.cur].made)) {
+      var k = P.tracks.findIndex(function (t) { return t.key === want && !t.made; });
       // (Swedish wanted, on a channel with text of its own: its Swedish, if it has any)
       if (k < 0 && want === 'sv') { k = P.tracks.findIndex(function (t) { return t.key === 'ch' && /^(sv|swe)|svensk/i.test(t.label); }); }
       if (k > 0) { selectTrack(k, true); return; }
@@ -4217,6 +4362,7 @@
   }
   function selectTrack(i, quiet) {
     var t = i >= 0 ? P.tracks[i] : null;
+    if (!quiet) { P.byHand = true; }
     if (t && t.site && !t.ready) {  // not found yet: remembered and looked for, and English stays until it is there
       if (!quiet) { store('subs', 'sv'); }
       wantSwedish();
@@ -4232,42 +4378,56 @@
     if (t && t.url && !t.cues) {
       readText(t, 1);
     }
-    if (P.en) { P.en.selected = !!(t && t.key === 'en'); P.en.svShown = !!(t && t.site); }
+    if (P.en) {
+      P.en.selected = !!(t && (t.key === 'en' || t.made)); P.en.svShown = !!(t && t.site);
+      if (P.en.made !== !!(t && t.made)) {  // a live channel's other language: its lines come from the start again
+        P.en.made = !!(t && t.made); P.en.version = ''; P.en.covered = []; P.en.source = null; P.en.graceUntil = Date.now() + 30000; P.en.turn++;
+        if (P.live && P.en.again) { P.en.again(); }
+      }
+    }
     P.subsLast = null;
+    if (t && t.site) { wantSwedish(); }  // (more of its lines may come)
     menuTracks();
   }
-  /* Swedish from the subtitle sites (an IPTV film or episode). The server takes a file only when its words fit the
-     English, so English is shown, and heard, until then; the file then follows what is heard like the English one. */
+  /* Swedish for what has none from SVT: from the film's own file, a subtitle site, or made on the server (main.py,
+     swedish_for). English is shown until there are lines. The position is sent along: what is watched is made first. */
   function wantSwedish() {
     var en = P.en, t = P.tracks.filter(function (x) { return x.site; })[0];
     if (!en || !t) { return; }
-    P.svWant = true;
-    if (en.svOn) { return; }
+    P.svWant = !t.ready;
+    if (en.svOn || (t.ready && en.svFinal)) { return; }
     en.svOn = true;
-    var gen = en.gen, have = '';
+    var gen = en.gen, have = t.ready ? t.have : '';
+    t.state = '';
     function note(n) { if (n !== t.note) { t.note = n; if (!$('pMenu').classList.contains('hidden')) { menuTracks(); } } }
     function poll() {
       if (en.gen !== gen) { return; }
+      if (!P.svWant && !en.svShown) { en.svOn = false; return; }  // (another text was chosen: asked again when this one is)
       if (!en.jobId) { en.svTimer = setTimeout(poll, 500); return; }
-      api('/api/jobs/' + en.jobId + '/swedish?have=' + encodeURIComponent(have)).then(function (d) {
+      var pos = (P.svWant || en.svShown) && ready(2) && !seekingNow() ? '&pos=' + video.currentTime.toFixed(1) : '';
+      api('/api/jobs/' + en.jobId + '/swedish?have=' + encodeURIComponent(have) + pos).then(function (d) {
         if (en.gen !== gen) { return; }
         t.state = d.state;
-        if (d.cues) { t.cues = d.cues; have = d.version; t.ready = true; P.subsLast = null; }
-        en.svFinal = !!d.final;
-        note(d.state === 'ready' ? SUB_SITES[d.source] || '' : d.state === 'checking' ? 'jämförs med talet…' : d.state === 'nothing' ? 'hittades inte' : 'söks…');
+        if (d.cues) { t.cues = d.cues; have = t.have = d.version; t.ready = true; P.subsLast = null; }
+        else if (!d.has && t.ready) {  // (a file that turned out not to fit: English until there is another)
+          t.ready = false; t.cues = []; have = '';
+          if (P.tracks[P.cur] === t) { P.svWant = true; selectTrack(0, true); }
+        }
+        en.svFinal = !!d.final; en.svOwn = !!d.own;
+        note(t.ready ? d.made === 'heard' ? 'Whisper, direkt' : d.made ? 'översatt från engelska' : SUB_SITES[d.source] || '' : d.state === 'checking' ? 'jämförs med talet…' : d.final ? 'hittades inte' : 'hämtas…');
         if (t.ready && P.svWant) {
           P.svWant = false;
           var k = P.tracks.indexOf(t);
           if (k >= 0 && P.cur === 0) { selectTrack(k, true); }
         }
-        if (d.state === 'nothing') { en.svOn = false; if (P.svWant) { P.svWant = false; } return; }  // (asked again by choosing it)
-        if (!d.final) { en.svTimer = setTimeout(poll, d.state === 'ready' ? 10000 : 3000); }
+        if (!d.has && d.final) { en.svOn = false; if (P.svWant) { P.svWant = false; menuTracks(); } return; }  // (asked again by choosing it)
+        if (!d.final) { en.svTimer = setTimeout(poll, !t.ready ? 1500 : d.made || d.own ? 3000 : 10000); }
       }).catch(function () { if (en.gen === gen) { en.svTimer = setTimeout(poll, 5000); } });
     }
-    note('söks…');
+    if (!t.ready) { note('hämtas…'); }
     poll();
   }
-  var SUB_SITES = { opensubtitles: 'OpenSubtitles', subdl: 'SubDL', subsource: 'SubSource' };
+  var SUB_SITES = { opensubtitles: 'OpenSubtitles', subdl: 'SubDL', subsource: 'SubSource', film: 'filmens egen', svt: 'SVT' };
   function cycleTrack() {
     var n = P.tracks.length + 1, i = ((P.cur + 1 + 1) % n + n) % n - 1;
     selectTrack(i);
@@ -4307,7 +4467,7 @@
         if (tt.kind !== 'captions' && tt.mode !== 'disabled' && tt.activeCues) { for (i = 0; i < tt.activeCues.length; i++) { lines.push(tt.activeCues[i].text.replace(/<[^>]+>/g, '')); } }
       }
     } else if (t && t.cues) {
-      var shift = t.key === 'en' ? P.en && P.en.base || 0 : P.en && P.en.user || 0;  // (the remote's −0,5 / +0,5 s moves Swedish text too)
+      var shift = t.key === 'en' || t.made ? P.en && P.en.base || 0 : P.en && P.en.user || 0;  // (the remote's −0,5 / +0,5 s moves Swedish text too)
       for (i = 0; i < t.cues.length; i++) {
         c = t.cues[i];
         if (c.s + shift > now) { break; }
@@ -4325,16 +4485,17 @@
       box.appendChild(h('span', { text: line.trim() }));
     });
   }
-  function menuTracks() {
-    var box = $('pTracks');
+  function menuTracks() {  // (Swedish that is waited for is marked as chosen: a press that only showed English still marked looked dead)
+    var box = $('pTracks'), at = [].indexOf.call(box.children, document.activeElement);
     box.innerHTML = '';
     P.tracks.forEach(function (t, i) {
-      box.appendChild(h('button', { class: i === P.cur ? 'on' : '', onclick: function () { selectTrack(i); } }, [t.label, t.note ? h('small', { text: t.note }) : null]));
+      box.appendChild(h('button', { class: (P.svWant ? t.site : i === P.cur) ? 'on' : '', onclick: function () { selectTrack(i); } }, [t.label, t.note ? h('small', { text: t.note }) : null]));
     });
     box.appendChild(h('button', { class: P.cur < 0 ? 'on' : '', onclick: function () { selectTrack(-1); } }, ['Av']));
     if (P.en && P.en.jobId && CAN_HOVER) {  // with a mouse: a computer, where the comparison is readable
       box.appendChild(h('a', { class: 'menu-link', href: '#/granska/' + P.en.jobId, text: 'Granska texterna →' }));
     }
+    if (at >= 0 && box.children[at]) { if (window.TV_FOCUS) { window.TV_FOCUS(box.children[at]); } else { box.children[at].focus(); } }  // (the remote's marker stays where it was)
   }
   $('pSubsBtn').onclick = function (e) { e.stopPropagation(); menuTracks(); $('pMenu').classList.toggle('hidden'); wake(); };
   $('pMenu').addEventListener('mousemove', function (e) { e.stopPropagation(); playerEl.classList.remove('idle'); });
@@ -4380,11 +4541,12 @@
     kept = kept === null ? (IS_TV ? 1.5 : 0) : +kept || 0;
     var en = P.en = { gen: Math.random(), t0: Date.now(), version: '', source: null, covered: [], complete: false, held: false, user: kept, base: P.live ? 0 : kept, clock: null,
                       graceTo: P.live ? 0 : Math.max(0, resumeAt()) + 8, graceUntil: P.live ? Date.now() + 30000 : 0,
-                      selected: P.cur >= 0 && P.tracks[P.cur].key === 'en', job: null, status: 'pending' };
+                      selected: P.cur >= 0 && (P.tracks[P.cur].key === 'en' || !!P.tracks[P.cur].made), made: P.cur >= 0 && !!P.tracks[P.cur].made, turn: 0, job: null, status: 'pending' };
     $('pShift').textContent = (kept > 0 ? '+' : '') + kept.toFixed(1).replace('.', ',') + ' s';
-    var track = P.tracks[0], gen = en.gen;
+    var english = P.tracks[0], gen = en.gen;
     if (P.live) {
       en.path = '/api/live/' + P.id + '/cues';
+      en.again = function () { clearTimeout(en.timer); en.t0 = Date.now(); poll(); };
       poll();
     } else {
       ask(0);
@@ -4402,7 +4564,7 @@
         })
         .catch(function () {
           if (en.gen !== gen) { return; }
-          track.note = 'servern svarar inte – försöker igen'; if (!$('pMenu').classList.contains('hidden')) { menuTracks(); }
+          english.note = 'servern svarar inte – försöker igen'; if (!$('pMenu').classList.contains('hidden')) { menuTracks(); }
           en.timer = setTimeout(function () { ask(n + 1); }, Math.min(15000, 2000 * (n + 1)));
         });
     }
@@ -4412,7 +4574,7 @@
     }
     function poll() {
       if (en.gen !== gen) { return; }
-      var pos = video.currentTime;
+      var pos = video.currentTime, made = en.made, turn = en.turn, track = made ? P.tracks.filter(function (t) { return t.made; })[0] || english : english;
       if (P.live) {
         var c = ready(2) ? liveClock() : null;
         if (c !== null && (en.clock === null || Math.abs(c - en.clock) > 0.25)) { en.clock = c; en.base = en.user - c; P.subsLast = null; }
@@ -4421,10 +4583,17 @@
       // (Swedish from a site, still being placed by ear, or waited for: the server must hear along as for English)
       // (While the picture is held to wait for the English, the position is sent whatever state the video is in:
       //  the server follows a channel only while it is told where the viewer is, and without that the wait never ends.)
-      var steer = (en.selected || (en.svShown && !en.svFinal)) && isFinite(pos) && (en.held || (ready(2) && !seekingNow())), lost = false;
+      // (Swedish that needs no English, the film's own or heard: then only Swedish is made, see wantSwedish.)
+      var steer = ((en.selected && !(P.svWant && en.svOwn)) || (en.svShown && !en.svFinal && !en.svOwn)) && isFinite(pos) && (en.held || (ready(2) && !seekingNow())), lost = false;
       en.steered = steer;
-      api(en.path + '?have=' + encodeURIComponent(en.version) + (steer ? '&pos=' + pos.toFixed(1) : '')).then(function (d) {
-        if (en.gen !== gen) { return; }
+      api(en.path + '?have=' + encodeURIComponent(en.version) + (made ? '&to=sv' : '') + (steer ? '&pos=' + pos.toFixed(1) : '')).then(function (d) {
+        if (en.gen !== gen || en.turn !== turn) { return; }
+        if (made && d.no_model) {  // another language is spoken, and this server can't put it into Swedish
+          track.note = 'går inte för det språk som talas';
+          selectTrack(0, true);
+          toast('Kanalen talar inte svenska, och kan inte översättas till svenska här – engelska visas', 4000);
+          return;
+        }
         en.polled = Date.now();
         en.source = d.source; en.status = d.status; en.covered = d.covered || []; en.complete = !!d.complete; en.error = d.error || null;
         if (P.live && d.real && d.real.programme && P.meta.show) { $('pEp').textContent = d.real.programme; }  // keeps up when the programme changes
@@ -4436,7 +4605,7 @@
         if (e && e.status === 404 && !P.live) { lost = true; }  // the server restarted without it: ask again
       }).then(function () {  // often while nothing has come yet: it is usually there within a second
         var quick = !(track.cues && track.cues.length) && Date.now() - en.t0 < 20000;
-        if (en.gen !== gen) { return; }
+        if (en.gen !== gen || en.turn !== turn) { return; }
         if (lost) { en.timer = setTimeout(function () { ask(0); }, 1000); } else { en.timer = setTimeout(poll, quick ? 350 : 1500); }
       });
     }
@@ -4473,7 +4642,7 @@
     // (A live picture is held for its lines only while it starts. Stopped in the middle of a programme it is a
     //  hiccup, and worse than a line that comes late or not at all.)
     var may = !P.live || now - en.t0 < 30000;
-    if (may && !video.paused && !covered(t, 1) && !(en.noHoldUntil > now) && !(t < en.graceTo) && !(now < en.graceUntil)) { en.held = true; en.heldAt = now; video.pause(); wait('Översätter till engelska…'); }
+    if (may && !video.paused && !covered(t, 1) && !(en.noHoldUntil > now) && !(t < en.graceTo) && !(now < en.graceUntil)) { en.held = true; en.heldAt = now; video.pause(); wait(en.made ? 'Hämtar svensk text…' : 'Översätter till engelska…'); }
     else if (en.held && covered(t, 6)) { release(); }
     else if (en.held) {
       var ahead = P.live ? firstCoveredAfter(t) : null;
@@ -4481,6 +4650,19 @@
       else if (now - en.heldAt > (P.live ? 12000 : 45000)) { en.noHoldUntil = now + (P.live ? 180000 : 60000); release(); }  // never freeze the picture for long, least of all a live one
     }
   }, 250);
+
+  /* What link.js (from one screen to the next) needs of this. */
+  window.SG = {
+    P: P, video: video, CAN_HOVER: CAN_HOVER, h: h, img: img, fmt: fmt, store: store, toast: toast, progressOf: progressOf, saveProgress: saveProgress,
+    togglePlay: togglePlay, skip: skip, goNext: goNext, zap: zap, selectTrack: selectTrack, setVol: function (v) { if (volBtn) { setVol(v); } }, leave: leave, openHere: openHere, saveNow: saveNow, goesOn: goesOn,
+    zapList: function () { return zapIds; }, fsEl: fsEl, fsExit: fsExit,
+    subSize: function (s) { if (/^[sml]$/.test(s || '')) { store('subsize', s); applySubSize(); } return wordOf('subsize', 'm'); },
+    shiftSubs: shiftEnglish,
+    channels: function (ids) {  // what channel up and down go through, from the phone's list
+      zapFrom = null; zapIds = ids.filter(function (x) { return typeof x === 'string'; });
+      try { sessionStorage.setItem('sg.iptvList', JSON.stringify(zapIds)); } catch (e) {}
+    }
+  };
 
   /* ================================================================ start */
   route(false);

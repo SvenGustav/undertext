@@ -627,7 +627,7 @@
           tr.push(tk.kind + '|' + tk.label + '|' + tk.mode + '|' + (tk.activeCues ? tk.activeCues.length : '-'));
         }
         o.play = { id: (location.hash || '').slice(0, 40), t: v ? Math.round(v.currentTime) : -1, paused: v ? v.paused : null,
-                   size: v ? v.videoWidth + 'x' + v.videoHeight : '', hls: (window.TV_HLS || '') + (window.TV_MP4 ? ' / ' + window.TV_MP4 : ''), frag: window.TV_FRAG || null, en: window.TV_EN ? window.TV_EN() : null, tracks: tr, chosen: on ? (on.textContent || '').slice(0, 30) : '',
+                   size: v ? v.videoWidth + 'x' + v.videoHeight : '', hls: (window.TV_HLS || '') + (window.TV_MP4 ? ' / ' + window.TV_MP4 : ''), frag: window.TV_FRAG || null, aes: window.TV_AES || null, en: window.TV_EN ? window.TV_EN() : null, tracks: tr, chosen: on ? (on.textContent || '').slice(0, 30) : '',
                    ours: sb ? (sb.textContent || '').slice(0, 50) : '', first: firstPic, start: window.TV_START || null, buf: held(v), fed: window.TV_FED || null,
                    hic: hic, frames: frames(v) };
         hic = [0, 0, 0];

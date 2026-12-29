@@ -1,5 +1,10 @@
 """The LG TV version (/lg/): app.css converted for Chromium 38, and the page around app.js."""
-from app import lgtv
+import shutil
+import subprocess
+
+import pytest
+
+from app import config, lgtv
 
 APP_CSS = (lgtv.WEB / "app.css").read_text(encoding="utf-8")
 
@@ -107,3 +112,30 @@ def test_only_a_plain_file_name_is_served():
         with pytest.raises(HTTPException):
             lgtv.lg_file(name)
     assert str(lgtv.lg_file("app.js").path).endswith("app.js") and str(lgtv.lg_file("remote.js").path).endswith("remote.js")
+
+
+def test_locked_films_are_unlocked_beside_the_page(tmp_path):
+    """SVT's bought-in films are AES-128 encrypted; the TV's own code for that is kept from pages without https, and the
+    video library's took 2-5.6 s of the page's thread for each 3.8 s of film."""
+    lib = (config.STATIC_DIR / "tv" / "lib" / "hls.min.js").read_text(encoding="utf-8")
+    assert lib.count("if(self.LG_AES&&i===ui&&!n&&16===t.byteLength)return self.LG_AES(e,t,r);") == 1  # (kept when the library is renewed)
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node isn't here")
+    src = (config.STATIC_DIR / "lg" / "compat.js").read_text(encoding="utf-8")
+    part = src[src.index("  function unlocker() {"):src.index("  (function () {\n    var worker = null")]
+    test = tmp_path / "t.js"
+    test.write_text(part + """
+var c = require('crypto'), u = unlocker(), wrong = 0;
+[0, 1, 15, 16, 17, 32, 4096, 65537].forEach(function (len) {
+  for (var i = 0; i < 20; i++) {
+    var key = c.randomBytes(16), iv = c.randomBytes(16), p = c.randomBytes(len), x = c.createCipheriv('aes-128-cbc', key, iv);
+    var e = Buffer.concat([x.update(p), x.final()]), part = new Uint8Array(e.length + 7); part.set(e, 3);
+    [new Uint8Array(e), part.subarray(3, 3 + e.length)].forEach(function (d) {
+      if (Buffer.compare(Buffer.from(u(d, new Uint8Array(key).buffer, new Uint8Array(iv).buffer)), p)) { wrong++; }
+    });
+  }
+});
+console.log('wrong', wrong);
+""", encoding="utf-8")
+    assert subprocess.run([node, str(test)], capture_output=True, text=True, timeout=60).stdout.strip() == "wrong 0"

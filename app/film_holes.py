@@ -4,6 +4,7 @@ One film lacked 67 of its 95 minutes, in twelve holes: its file was made so. A h
 no data in it (an index with few entries has long steps too, but the data is there)."""
 from __future__ import annotations
 
+import bisect
 import statistics
 
 LONG = 30     # seconds: shorter steps are ordinary
@@ -127,3 +128,63 @@ def of(head: bytes, tail: bytes) -> list[tuple[float, float]]:
         return mp4(tail) or mp4(head)
     except (ValueError, IndexError):
         return []  # (a head cut off within the part that is needed)
+
+
+def _chunks(d: bytes, x: int, y: int) -> list[tuple[float, int]]:
+    """(time, place in the file) of each chunk of an MP4's track, from its tables."""
+    mdhd = _box(d, x, y, b"mdia", b"mdhd")
+    stbl = _box(d, x, y, b"mdia", b"minf", b"stbl")
+    if not mdhd or not stbl:
+        return []
+    m = mdhd[0] + (20 if d[mdhd[0]] else 12)
+    scale = _num(d, m, m + 4) or 1
+    stts, stsc, stco, co64 = (_box(d, *stbl, k) for k in (b"stts", b"stsc", b"stco", b"co64"))
+    where = stco or co64
+    if not stts or not stsc or not where:
+        return []
+    step = 4 if stco else 8
+    places = [_num(d, i, i + step) for i in range(where[0] + 8, min(where[1], where[0] + 8 + step * _num(d, where[0] + 4, where[0] + 8)), step)]
+    runs = [(_num(d, i, i + 4), _num(d, i + 4, i + 8)) for i in range(stsc[0] + 8, stsc[1] - 11, 12)]
+    times = [(_num(d, i, i + 4), _num(d, i + 4, i + 8)) for i in range(stts[0] + 8, stts[1] - 7, 8)]
+    out, t, at, left, long, run = [], 0, 0, 0, 0, 0
+    for c, place in enumerate(places, 1):
+        out.append((t / scale, place))
+        while run + 1 < len(runs) and runs[run + 1][0] <= c:
+            run += 1
+        n = runs[run][1] if runs else 1
+        while n > 0:
+            if not left:
+                if at >= len(times):
+                    return out
+                (left, long), at = times[at], at + 1
+                continue
+            k = min(n, left)
+            t, n, left = t + k * long, n - k, left - k
+    return out
+
+
+def text_far(d: bytes) -> int | None:
+    """How far an MP4's text lies from the picture of the same moment, in bytes (nearly all of it is nearer than that);
+    None when `d` has no index, or no text in it."""
+    at = d.find(b"moov")
+    try:
+        while at >= 4:
+            film, texts = [], []
+            for k, a, b in _boxes(d, at - 4, min(len(d), at - 4 + _num(d, at - 4, at))):
+                for k2, x, y in _boxes(d, a, b):
+                    hdlr = _box(d, x, y, b"mdia", b"hdlr") if k2 == b"trak" else None
+                    kind = d[hdlr[0] + 8:hdlr[0] + 12] if hdlr else b""
+                    if kind == b"vide" and not film:
+                        film = _chunks(d, x, y)
+                    elif kind in (b"sbtl", b"text", b"subt"):
+                        texts.append(_chunks(d, x, y))
+            if film and any(texts):
+                when, far = [t for t, _ in film], []
+                for t, place in (p for x in texts for p in x):
+                    i = min(max(bisect.bisect_right(when, t) - 1, 0), len(film) - 1)
+                    far.append(abs(place - film[i][1]))
+                return sorted(far)[len(far) * 98 // 100]
+            at = d.find(b"moov", at + 4)
+    except (ValueError, IndexError):
+        pass
+    return None

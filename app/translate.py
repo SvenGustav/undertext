@@ -1,9 +1,10 @@
-"""Swedish subtitle text -> English, on this PC.
+"""Swedish subtitle text -> English, and English -> Swedish, on this PC.
 
 Helsinki-NLP's opus-mt-sv-en, converted for CTranslate2 (the engine faster-whisper already uses),
 lives in data/models/opus-mt-sv-en (74 MB, int8). Used for SVT's own Swedish subtitles of
 programmes in a third language: SVT's lines are a careful translation with exact timing, so
 translating them on to English beats Whisper guessing from French or Danish audio.
+Its twin opus-mt-en-sv goes the other way, for what has no Swedish text of its own (in_swedish.py).
 """
 import logging
 import re
@@ -14,27 +15,32 @@ from . import config
 log = logging.getLogger("app.translate")
 
 MODEL_DIR = config.DATA_DIR / "models" / "opus-mt-sv-en"
+TO_SWEDISH = config.DATA_DIR / "models" / "opus-mt-en-sv"
 _lock = threading.Lock()
-_engine = None
+_engines: dict[str, tuple] = {}
 
 
-def available() -> bool:
-    return (MODEL_DIR / "model.bin").exists()
+def _dir(to: str):
+    return TO_SWEDISH if to == "sv" else MODEL_DIR
 
 
-def _load():
-    global _engine
+def available(to: str = "en") -> bool:
+    return (_dir(to) / "model.bin").exists()
+
+
+def _load(to: str = "en"):
     with _lock:
-        if _engine is None:
+        if to not in _engines:
             import ctranslate2
             import sentencepiece as spm
             device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
-            tr = ctranslate2.Translator(str(MODEL_DIR), device=device)
-            src = spm.SentencePieceProcessor(model_file=str(MODEL_DIR / "source.spm"))
-            tgt = spm.SentencePieceProcessor(model_file=str(MODEL_DIR / "target.spm"))
-            _engine = (tr, src, tgt)
-            log.info("Translation model loaded on %s", device)
-    return _engine
+            at = _dir(to)
+            tr = ctranslate2.Translator(str(at), device=device)
+            src = spm.SentencePieceProcessor(model_file=str(at / "source.spm"))
+            tgt = spm.SentencePieceProcessor(model_file=str(at / "target.spm"))
+            _engines[to] = (tr, src, tgt)
+            log.info("Translation model (to %s) loaded on %s", to, device)
+        return _engines[to]
 
 
 _SPLIT = re.compile(r"(?<=[.!?…])\s+(?=[A-ZÅÄÖ0-9–—\"'-])")
@@ -61,15 +67,15 @@ def sentences(texts: list[str]) -> list[str]:
 _OPTS = {"beam_size": 4, "max_decoding_length": 256, "repetition_penalty": 1.1}
 
 
-def _translate(texts: list[str]) -> list[str]:
+def _translate(texts: list[str], to: str = "en") -> list[str]:
     if not texts:
         return []
-    tr, src, tgt = _load()
+    tr, src, tgt = _load(to)
     from .whisper_live import _gpu_lock  # share the GPU politely with Whisper
     out: list[str] = []
     for i in range(0, len(texts), 64):
         batch = [src.encode(t, out_type=str) + ["</s>"] for t in texts[i:i + 64]]
-        with _gpu_lock:
+        with _gpu_lock.text():
             res = tr.translate_batch(batch, **_OPTS)
         out += [tgt.decode([p for p in r.hypotheses[0] if p != "</s>"]) for r in res]
     return out

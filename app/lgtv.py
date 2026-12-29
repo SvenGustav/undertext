@@ -551,12 +551,21 @@ def app_css() -> bytes:
         return data
 
 
+# The TV's own menu: seven words in a row, for the remote. (The web app's is five, with pictures: static/web/start.css.)
+_NAV = "".join(f'    <a href="#/{to}" data-nav="{key}">{name}</a>\n' for to, key, name in (
+    ("", "home", "Start"), ("kategorier", "categories", "Kategorier"), ("a-o", "ao", "A–Ö"), ("direkt", "live", "Direkt"),
+    ("sport", "sport", "Sport"), ("kanaler", "iptv", "Kanaler"), ("min-lista", "continue", "Min lista")))
+
+
 def index_html() -> str:
     """The web app's page with the TV's files around app.js. Every file carries a stamp of its own, so a
     change reaches the TV at its next start (or at once: app.js looks for updates itself)."""
     html = brand.page((WEB / "index.html").read_text(encoding="utf-8"))
+    html = re.sub(r'(<nav id="nav">\n).*?(  </nav>)', lambda m: m[1] + _NAV + m[2], html, count=1, flags=re.S)
+    html = re.sub(r'<link rel="stylesheet" href="start\.css[^"]*">\n?|  <button id="findBtn".*?</button>\n', "", html)
     v = {name: _stamp(LG / name) for name in ("compat.js", "remote.js", "tv.css")}
     v["app.js"] = _stamp(WEB / "app.js")
+    html = re.sub(r'link\.js\?v=\w+', f'link.js?v={_stamp(WEB / "link.js")}', html)
     v["app.css"] = hashlib.md5(app_css()).hexdigest()[:10]  # (of what the TV is given: a change in the conversion counts too)
     html = re.sub(r'<meta name="viewport"[^>]*>', '<meta name="viewport" content="width=1920, user-scalable=no">', html)
     html = re.sub(r'<link rel="stylesheet" href="app\.css[^"]*">',

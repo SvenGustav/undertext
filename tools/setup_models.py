@@ -5,8 +5,9 @@
 
 With no names it gets every model that fits this computer. Each is skipped if it is already there.
 
-  opus     Helsinki-NLP/opus-mt-sv-en, converted for CTranslate2 (~300 MB download, 74 MB kept) in
-           data/models/opus-mt-sv-en. Translates SVT's own Swedish subtitles; the quick first pass.
+  opus     Helsinki-NLP/opus-mt-sv-en and -en-sv, converted for CTranslate2 (~300 MB download, 75 MB kept
+           each) in data/models. The first translates SVT's own Swedish subtitles, as the quick first pass;
+           the other makes Swedish for what has none.
            The conversion needs PyTorch, so it runs in a throwaway environment that is removed afterwards.
   hymt     Tencent Hy-MT3 1.8B (Apache-2.0, 1.9 GB) in data/models/hy-mt3-1.8b: the better translation
            that replaces opus-mt's line by line. It runs under llama.cpp's server: on Windows with an
@@ -72,9 +73,9 @@ def download(url: str, dest: Path) -> None:
 
 
 def opus() -> None:
-    out = MODELS / "opus-mt-sv-en"
-    if (out / "model.bin").exists():
-        print(f"opus-mt: already there ({out})")
+    missing = [pair for pair in ("sv-en", "en-sv") if not (MODELS / f"opus-mt-{pair}" / "model.bin").exists()]
+    if not missing:
+        print(f"opus-mt: already there ({MODELS})")
         return
     print("opus-mt: downloading and converting (a few minutes; PyTorch is fetched into a temporary folder)...")
     with scratch("opus-") as tmp:
@@ -87,8 +88,9 @@ def opus() -> None:
             torch += ["--index-url", "https://download.pytorch.org/whl/cpu"]
         subprocess.run(pip + torch, check=True)
         subprocess.run(pip + ["transformers<5", "ctranslate2", "sentencepiece", "huggingface_hub"], check=True)
-        subprocess.run([str(py), str(ROOT / "tools" / "convert_opus.py"), str(Path(tmp) / "src"), str(out)], check=True)
-    print(f"opus-mt: ready ({out})")
+        for pair in missing:
+            subprocess.run([str(py), str(ROOT / "tools" / "convert_opus.py"), pair, str(Path(tmp) / f"src-{pair}"), str(MODELS / f"opus-mt-{pair}")], check=True)
+    print(f"opus-mt: ready ({MODELS})")
 
 
 def hymt() -> None:

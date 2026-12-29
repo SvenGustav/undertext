@@ -80,9 +80,11 @@ def plan(cues: list[dict]) -> tuple[list[str], list[list[tuple[int, int, int]]],
 # English words a new clause or phrase starts with: good places to cut a sentence between two cues.
 _CLAUSE = set("""and but or so because if when where while which who whom whose that once since until unless
 although though as after before then to for with without from in on at by of about into than like""".split())
+_CLAUSE_SV = set("""och men eller så för eftersom om när medan där som vars att sedan tills förrän fast även innan efter
+till med utan från i på av vid åt genom mot under över mellan än hos""".split())
 
 
-def _share(text: str, weights: list[int]) -> list[str]:
+def _share(text: str, weights: list[int], clause: set[str] = _CLAUSE) -> list[str]:
     """Split `text` into len(weights) parts at word boundaries, sized like the Swedish pieces,
     preferring cuts after punctuation."""
     if len(weights) == 1:
@@ -103,7 +105,7 @@ def _share(text: str, weights: list[int]) -> list[str]:
             cost = abs(acc - target)
             if re.search(r"[,.;:!?]$", words[n - 1]):
                 cost -= total * 0.15
-            elif words[n].lower().strip("\"'") in _CLAUSE:
+            elif words[n].lower().strip("\"'") in clause:
                 cost -= total * 0.10
             if best_cost is None or cost < best_cost:
                 best, best_cost = n, cost
@@ -113,10 +115,10 @@ def _share(text: str, weights: list[int]) -> list[str]:
     return [" ".join(words[a:b]) for a, b in zip(bounds, bounds[1:])]
 
 
-def rebuild(cues: list[dict], spans, shape, english: list[str]) -> list[dict]:
+def rebuild(cues: list[dict], spans, shape, english: list[str], to: str = "en") -> list[dict]:
     parts: dict[tuple[int, int], str] = {}
     for unit, en in zip(spans, english):
-        for (i, j, _), piece in zip(unit, _share(en.strip(), [w for _, _, w in unit])):
+        for (i, j, _), piece in zip(unit, _share(en.strip(), [w for _, _, w in unit], _CLAUSE_SV if to == "sv" else _CLAUSE)):
             parts[(i, j)] = piece
     out = []
     for i, (c, (dialogue, n)) in enumerate(zip(cues, shape)):
@@ -124,7 +126,7 @@ def rebuild(cues: list[dict], spans, shape, english: list[str]) -> list[dict]:
         if c.get("k") == "sound":
             text = "[" + got[0].strip(" .!") + "]"
         elif dialogue:
-            text = "\n".join("- " + g for g in got)
+            text = "\n".join(("–" if to == "sv" else "- ") + g for g in got)
         else:
             text = translate._wrap(got[0])
             if c.get("k") == "song":
@@ -143,14 +145,14 @@ def available() -> bool:
     return translate.available()
 
 
-def _sentences(texts: list[str]) -> list[str]:
+def _sentences(texts: list[str], to: str = "en") -> list[str]:
     """One sentence at a time: given two, the model sometimes drops the second."""
     parts, counts = [], []
     for t in texts:
         ss = [x for x in translate._SPLIT.split(t.strip()) if x] or [t]
         parts += ss
         counts.append(len(ss))
-    done = translate._translate(parts)
+    done = translate._translate(parts, to) if to != "en" else translate._translate(parts)
     out, k = [], 0
     for n in counts:
         out.append(" ".join(done[k:k + n]))

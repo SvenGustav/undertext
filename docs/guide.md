@@ -18,7 +18,7 @@ For each programme undertext uses the first of these that works:
 The search and translation start as soon as you open a programme's page or rest the pointer on it, so the
 English is usually ready before you press **Spela**.
 
-**Live channels** (Direkt): where the broadcast carries the programme's prepared Swedish subtitles, those are
+**Live channels** (Kanaler → SVT direkt): where the broadcast carries the programme's prepared Swedish subtitles, those are
 translated as they come. Where it has none, or only captions typed as it goes, Whisper listens and translates; the picture runs about 20 s behind live so the
 English keeps up. If the programme on air is also on SVT Play with subtitles, those are lined up with the
 broadcast and used instead.
@@ -41,10 +41,18 @@ Without any subtitle key, everything uses SVT's subtitles or Whisper.
 ## Using it
 
 - **Subtitle menu** (the CC button, or C): English, Swedish or off, three sizes, and the English 0.5 s
-  earlier or later. The language chosen is remembered on that device: with Swedish chosen, Swedish is shown wherever there is any (for an IPTV film or episode it is looked for on the subtitle sites and taken only when its words fit the English), and English otherwise.
+  earlier or later. The language chosen is remembered on that device: with Swedish
+  chosen, what has no Swedish from SVT gets the text in the film's own file, a subtitle site's, what Whisper
+  hears when Swedish is spoken, or its English translated. English is shown until it is there.
 - **Keyboard:** space pause/play, ← → 10 s, F full screen, C subtitles, M sound off, ↑ ↓ volume, Esc close, / search.
-- **Phone:** add the page to the home screen (the browser's menu) and it opens like an app, without the address bar.
+- **Phone:** the page offers to be saved on the home screen, where it opens like an app, without the address bar.
+  (Android's own install question needs https; without it the page shows where in the browser's menu to do it.)
   The lock screen and a headset's buttons show what is playing and can pause it.
+- **From one screen to the next:** pause on one device and go on from the same place on another, under "Fortsätt titta".
+  The icon at the top of the phone's page chooses where to watch: the phone itself, or a TV, an Xbox or a computer where
+  undertext is open. What is then played in the app on the phone plays on that screen, and the phone has pause, the place in
+  the film, the subtitles (language, size, timing) and full screen (a browser wants one press on that screen the first time). "Fortsätt här" takes what a screen plays to the phone, and "Fortsätt på …" in the phone's
+  player sends it back. (`app/progress.py`, `app/link.py`, `static/web/link.js`)
 - **Granska** (`#/granska`, or "Granska texterna" in the subtitle menu) shows SVT's Swedish lines beside
   the English and flags lines that look missing, made up or different.
 - If the connection drops or undertext restarts, the player reconnects and goes on where it was.
@@ -67,7 +75,7 @@ A forgotten code: delete `data/lock.json`.
 The start page shows big matches that are on or start soon, read from the channels' own names and the
 guide. With nothing set up it goes by the largest leagues and what you watch; **Kanaler → Välj kanaler →
 Sport** picks leagues and teams. What was watched is kept in `data/iptv/watched.json` on your computer.
-**Sport** in the top bar lists everything that is on now in every sport and league, from all channels of all lists
+**Sport** in the menu lists everything that is on now in every sport and league, from all channels of all lists
 (not only the chosen groups): Formula 1, MotoGP, football from the world's leagues, NFL, tennis, golf, cycling and
 so on, the same match on several channels as one card. It reads the channels' names and the guide, leaves out repeats
 and summaries, and says "Pågår" instead of "Direkt" where the guide doesn't say that it is live. The words for the
@@ -138,6 +146,7 @@ app/main.py         the server (FastAPI): pages, player API, subtitle jobs
 app/svt.py          SVT Play: streams and subtitles; app/browse.py: the catalogue
 app/opensubs.py, subdl.py, subsource.py, match.py, subtitles.py   subtitle sites, matching and syncing
 app/translate.py, hymt.py, translators.py                         opus-mt and Hy-MT3
+app/in_swedish.py                                                 Swedish made from the English
 app/whisper_live.py, live_channel.py, live_subs.py                Whisper and live channels
 app/live_captions.py                                              SVT's live captions, translated
 app/iptv.py, iptv_vod.py, iptv_sport.py, sport_pics.py, sport_teams.py, film_holes.py, lock.py   IPTV and its parental lock

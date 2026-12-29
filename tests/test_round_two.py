@@ -303,7 +303,7 @@ def test_two_devices_that_need_whisper_share_it(monkeypatch):
             self.stopped.set()
 
     def job(tr):
-        return type("J", (), {"transcriber": tr})()
+        return type("J", (), {"transcriber": tr, "sv_ear": None})()
     tv, phone, old = Tr(), Tr(), Tr()
     tv.running = phone.running = False  # (not begun yet)
     a, b, c = job(tv), job(phone), job(old)
@@ -586,6 +586,27 @@ def test_a_wish_that_cannot_be_made_is_left_for_an_hour(monkeypatch):
     assert made == ["vod-aaaaaaaa-m1", "vod-aaaaaaaa-m2", "vod-aaaaaaaa-m3"]  # one that fails doesn't stop the rest
     iptv_vod._shelf_round()
     assert made[3:] == ["vod-aaaaaaaa-m3"]  # the two that couldn't be made aren't tried again (the third gave way: it is)
+
+
+def test_a_next_episode_already_begun_is_made_ahead_in_one_place_only(monkeypatch):
+    from app import config, iptv_vod
+    shelf, made = {}, []
+    monkeypatch.setattr(config, "LIGHT", False)
+    monkeypatch.setattr(iptv_vod, "_wishes", [["vod-aaaaaaaa-e1-s1", -1], ["vod-aaaaaaaa-e2-s1", 5], ["vod-aaaaaaaa-e8-s2", -1]])
+    monkeypatch.setattr(iptv_vod, "_next_episode", lambda vid: {"vod-aaaaaaaa-e1-s1": "vod-aaaaaaaa-e2-s1", "vod-aaaaaaaa-e8-s2": "vod-aaaaaaaa-e9-s2"}[vid])
+    monkeypatch.setattr(iptv_vod, "_shelf_failed", {})
+    monkeypatch.setattr(iptv_vod, "_shelf_has", shelf.get)
+    monkeypatch.setattr(iptv_vod, "_idle", lambda: True)
+    monkeypatch.setattr(iptv_vod, "_nobody_on_account", lambda vid: True)
+    monkeypatch.setattr(iptv_vod, "_shelf_trim", lambda keep: None)
+
+    def make(vid, n):
+        made.append((vid, n))
+        shelf[vid] = (n, iptv_vod.SHELF_N)
+    monkeypatch.setattr(iptv_vod, "_make_ahead", make)
+    for _ in range(3):
+        iptv_vod._shelf_round()
+    assert made == [("vod-aaaaaaaa-e2-s1", 5), ("vod-aaaaaaaa-e9-s2", 0)]  # (once each, however many rounds)
 
 
 def test_a_youtube_film_is_looked_up_once(monkeypatch, tmp_path):

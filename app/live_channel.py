@@ -26,7 +26,8 @@ import numpy as np
 
 from . import config, loose, svt
 from .live_captions import Captions
-from .whisper_live import SR, LanguageGuess, _quietest_cut, detect, get_model, model_status, translate
+from .translate import available as translate_ready
+from .whisper_live import SR, LanguageGuess, _quietest_cut, detect, get_model, lines, model_status, translate
 
 log = logging.getLogger("live")
 
@@ -122,8 +123,10 @@ def decode(data: bytes) -> np.ndarray:
 
 
 class LiveChannel:
-    def __init__(self, channel: str, language: str | None = "sv") -> None:
+    def __init__(self, channel: str, language: str | None = "sv", to: str = "en") -> None:
         self.channel = channel
+        self.to = to  # the language of its lines (English and Swedish are two of these, and only the one that is watched runs)
+        self.key = channel if to == "en" else f"{channel}/{to}"
         self.cues: list[dict] = []
         self.version = 0
         self.covered: list[list[float]] = []  # one stretch per worker run, Unix seconds
@@ -139,7 +142,7 @@ class LiveChannel:
         self.last_seen = time.time()
         # SVT's own captions of the programme, translated (live_captions.py). Where a programme has them Whisper
         # isn't asked. (A list's channel has none in its stream.)
-        self.caps: Captions | None = Captions(channel) if channel.startswith("ch-") else None
+        self.caps: Captions | None = Captions(channel) if channel.startswith("ch-") and to == "en" else None
         self.captioned = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -221,7 +224,8 @@ class LiveChannel:
             self.language.add(probs)
             if self.language.current != lang:
                 log.info("%s: now speaking %s", self.channel, self.language.current)
-        return translate(chunk, start, self.language.current if self.language else None, quick=True)
+        lang = self.language.current if self.language else None
+        return translate(chunk, start, lang, quick=True) if self.to == "en" else lines(chunk, start, lang, self.to, quick=True)
 
     def _run(self, start: float, stop: threading.Event) -> None:
         try:
@@ -337,22 +341,23 @@ class LiveChannel:
                 "error": self.error,
                 "model": model_status,
                 "language": self.language.current if self.language else None,
-            }
+            } | ({"no_model": True} if self.to == "sv" and self.language and self.language.current != "sv" and not translate_ready("sv") else {})
 
 
 channels: dict[str, LiveChannel] = {}
 _channels_lock = threading.Lock()
 
 
-def get_channel(channel: str) -> LiveChannel:
+def get_channel(channel: str, to: str = "en") -> LiveChannel:
+    key = channel if to == "en" else f"{channel}/{to}"
     with _channels_lock:
-        ch = channels.get(channel)
+        ch = channels.get(key)
         if ch is None:
             language = "sv"
             if channel.startswith("iptv-"):
                 from . import iptv
                 language = (iptv.channels.get(channel) or {}).get("lang")
-            ch = channels[channel] = LiveChannel(channel, language)
+            ch = channels[key] = LiveChannel(channel, language) if to == "en" else LiveChannel(channel, language, to)
         return ch
 
 

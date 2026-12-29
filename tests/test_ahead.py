@@ -37,6 +37,41 @@ def test_prepared_job_searches_ahead_and_downloads_only_when_played(fake_job):
     assert calls == {"search": 1, "download": 1, "resolve": 1}  # the search and the details made ahead were used
 
 
+@pytest.mark.skipif(not translate.available(), reason="needs the opus-mt model (tools/setup_models.py opus)")
+def test_an_episode_opened_while_it_is_made_ready_has_its_first_lines_at_once(fake_job):
+    """The next episode began 8 s after its English was asked for, and none of it was shown until all was made (72 s)."""
+    import threading
+    from test_pipeline import _full_track
+    job, ref, started, mp = fake_job
+    _full_track(mp)
+    mp.setattr(main.opensubs, "search", lambda *a: [])
+    gate, begun, n = threading.Event(), threading.Event(), []
+
+    def slow(engine, cues, context=None):
+        n.append(len(cues))
+        if len(n) == 2:  # the first block is made; the computer is slow with the next
+            begun.set()
+            gate.wait(10)
+        return [{**c, "t": "[en] " + c["t"]} for c in cues]
+    mp.setattr(main.translators, "run", slow)
+    mp.setattr(main, "jobs", {job.id: job})
+    mp.setattr(main, "save_jobs", lambda: None)
+    job.svt_id = job.svt_id or "abc1234"
+    job.prepared, job.status = time.time(), "prepared"
+    t = threading.Thread(target=main.prepare, args=(job,))
+    t.start()
+    try:
+        assert begun.wait(10) and job.os_cues == []  # (nobody has opened it yet)
+        main.api_add(main.QueueIn(svt_id=job.svt_id, position=0.0))
+        assert job.status == "ready" and len(job.os_cues) == n[0] and job.os_cues[0]["t"].startswith("[en] ")
+        version = job.os_version
+        gate.set()
+        t.join(10)
+        assert len(job.os_cues) == len(ref) and job.os_version > version
+    finally:
+        gate.set()
+
+
 def test_search_by_hand_is_always_fresh(fake_job):
     job, ref, started, mp = fake_job
     n = []
@@ -88,7 +123,7 @@ def test_pieces_made_ahead_play_at_once(tmp_path, monkeypatch):
 
 
 def test_lines_from_where_the_player_starts_are_shown_first(fake_job):
-    """opus-mt translates the ~3 minutes the player starts at first and shows them, then the rest."""
+    """opus-mt translates the ~3 minutes the player starts at first and shows them, then the next, and what came before last."""
     from test_pipeline import _full_track
     job, ref, started, mp = fake_job
     _full_track(mp)
@@ -111,7 +146,8 @@ def test_lines_from_where_the_player_starts_are_shown_first(fake_job):
     first = [c for c in ref if c["e"] >= 1190][:48]
     starts = lambda cues: [c["s"] for c in cues]
     near = lambda a, b: pytest.approx(b, abs=0.01) == a  # (through SRT: to the millisecond)
-    assert calls[0][:2] == ("opus", 48) and near(calls[0][2], first[0]["s"]) and calls[1][1] == len(ref) - 48
+    assert calls[0][:2] == ("opus", 48) and near(calls[0][2], first[0]["s"]) and near(calls[1][2], [c for c in ref if c["e"] >= 1190][48]["s"])
+    assert max(c[1] for c in calls) == 48 and sum(c[1] for c in calls) == len(ref)
     assert seen[0][0] == "translated" and near(starts(seen[0][1]), starts(first))
     assert job.translated_by == "opus" and near(starts(job.os_cues), starts(ref)) and job.os_cues[0]["t"].startswith("[opus]")
 

@@ -102,11 +102,208 @@ def test_it_waits_for_english_and_gives_up_undecided(job, monkeypatch):
     assert job.swedish is None and not main._sv_file(job).exists()  # asked again another time
 
 
-def test_svts_own_swedish_is_left_to_the_player(job):
+def test_svts_own_swedish_comes_first_and_only_a_film_is_searched_for(job, monkeypatch):
+    monkeypatch.setattr(main.in_swedish, "available", lambda: False)
     job.sv_cues = script(1)[:30]
-    assert main.swedish_for(job)["state"] == "svt"
+    got = main.swedish_for(job)
+    assert got["state"] == "ready" and got["source"] == "svt" and got["final"] and len(got["cues"]) == 30
     job.sv_cues, job.svt_id = [], "yt-dQw4w9WgXcQ"  # and only an IPTV film or episode is searched for
-    assert main.swedish_for(job)["state"] == "nothing" and job.swedish is None
+    got = main.swedish_for(job)
+    assert got["state"] == "nothing" and got["final"] and not got["has"] and job.swedish is None
+
+
+def test_swedish_is_shown_at_once_beside_english_that_is_still_being_checked(job, monkeypatch):
+    """A film that began with music, on a weak computer: choosing "Svenska" did nothing for minutes, until Whisper had
+    heard enough to know that the English was right. The Swedish is as right as the English on the screen."""
+    said = script(1)
+    site = Site({8: swedish(move(said, 12))})
+    use(monkeypatch, site)
+    monkeypatch.setattr(main.translators, "run", lambda *a: pytest.fail("nothing has to be translated for this"))
+    job.source, job.os_cues, job.sync, job.selected_file = "opensubtitles", said, {"verified": False}, 5
+    shown = []
+
+    def nap(s):  # it is shown; then the English turns out to be right, and so does the Swedish
+        shown.append((dict(job.swedish), main._sv_file(job).exists()))
+        job.sync, job.settled = {"verified": True}, 5
+    monkeypatch.setattr(main.time, "sleep", nap)
+    st = look(job)
+    first, kept = shown[0]
+    assert first["state"] == "ready" and not first["final"] and not kept
+    assert max(abs(a["s"] - b["s"]) for a, b in zip(first["cues"], said)) < 0.5
+    assert st["final"] and main._sv_file(job).exists() and site.downloads == 1
+
+
+def test_swedish_that_went_with_the_wrong_english_is_taken_back(job, monkeypatch):
+    other, right = script(4), script(1)
+    use(monkeypatch, Site({8: swedish(move(other, 2))}))
+    job.source, job.os_cues, job.sync, job.selected_file = "opensubtitles", other, {}, 5
+    seen = []
+
+    def nap(s):
+        seen.append(job.swedish["state"])
+        job.os_cues, job.os_version, job.selected_file, job.settled, job.sync = right, job.os_version + 1, 6, 6, {"verified": True}
+    monkeypatch.setattr(main.time, "sleep", nap)
+    st = look(job)
+    assert seen[0] == "ready" and st["state"] == "nothing" and st["cues"] == [] and st["version"] >= 2
+
+
+def test_files_of_different_programmes_are_never_taken_for_the_same_by_their_times():
+    for a in range(1, 6):
+        said = script(a)
+        moved = subtitles.apply_alignment(said, 25 / 23.976, 7.0)
+        at = subtitles.same_times(said, moved)  # (the faster version of the same)
+        assert at and at["scale"] == pytest.approx(23.976 / 25) and abs(at["offset"] + 7 * 23.976 / 25) < 0.3
+        assert all(subtitles.same_times(said, script(b)) is None for b in range(6, 12))
+    assert subtitles.same_times(script(1)[:40], script(1)) is None  # (too little to tell)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """A stand-in for opus-mt-en-sv."""
+    asked = []
+
+    def sentences(texts, to="en"):
+        assert to == "sv"
+        asked.append(list(texts))
+        return ["sv " + t for t in texts]
+    monkeypatch.setattr(main.in_swedish, "available", lambda: True)
+    monkeypatch.setattr(main.in_swedish.translators, "_sentences", sentences)
+    return asked
+
+
+def wait_for(f, s=5.0):
+    end = time.time() + s
+    while time.time() < end:
+        got = f()
+        if got:
+            return got
+        time.sleep(0.01)
+    pytest.fail("it never came")
+
+
+def lines_of(n):
+    return [{"s": 10.0 * i, "e": 10.0 * i + 3, "t": f"This is line number {i}."} for i in range(n)]
+
+
+def test_swedish_is_made_from_the_english_when_there_is_none(job, model, monkeypatch):
+    """Where the viewer is comes first, and it is kept: nothing is translated twice."""
+    use(monkeypatch, Site({}))
+    job.svt_id = "yt-dQw4w9WgXcQ"
+    job.source, job.os_cues, job.sv_at = "opensubtitles", lines_of(90), time.time()
+    got = wait_for(lambda: (lambda d: d if d["has"] and d["final"] is False and d.get("cues") else None)(main.swedish_for(job, pos=600.0))
+                   or (lambda d: d if d["has"] else None)(main.swedish_for(job)))
+    assert got["made"] == "translated" and model[0][0] == "This is line number 60."
+    whole = wait_for(lambda: (lambda d: d if len(d.get("cues") or []) == 90 else None)(main.swedish_for(job, pos=600.0)))
+    assert whole["cues"][3] == {"s": 30.0, "e": 33.0, "t": "sv This is line number 3."}
+    assert "cues" not in main.swedish_for(job, have=whole["version"])  # (sent once)
+    wait_for(lambda: not job.made._busy)
+    n = len(model)
+    job.made = None  # another day
+    again = wait_for(lambda: main.swedish_for(job))
+    assert len(again["cues"]) == 90 and len(model) == n
+
+
+def test_swedish_speech_is_written_down_and_not_translated_twice(job, model, monkeypatch):
+    asked = []
+
+    class Ear:
+        def __init__(self, url, file, duration, language, to):
+            assert (language, to) == ("sv", "sv")
+            self.running, self.last_seen, self.foreign, self.cues = False, 0.0, False, []
+
+        def ensure(self, pos):
+            asked.append(pos)
+
+        def snapshot(self):
+            return {"cues": self.cues, "version": len(self.cues), "complete": False, "error": None}
+    monkeypatch.setattr(main.whisper_live, "LiveTranscriber", Ear)
+    job.svt_id = "Kabc123"  # a programme on SVT Play that has no text
+    job.info.update(audio_url="http://x/a.m3u8", language="sv")
+    job.source, job.os_cues, job.sv_at = "opensubtitles", lines_of(40), time.time()
+    got = main.swedish_for(job, pos=50.0)
+    assert not got["has"] and got["own"] and not got["final"] and asked == [50.0]
+    job.sv_ear.cues = [{"s": 51.0, "e": 53.0, "t": "Hej på dig"}]
+    got = main.swedish_for(job, pos=52.0)
+    assert got["has"] and got["made"] == "heard" and got["cues"][0]["t"] == "Hej på dig" and not model
+    job.sv_ear.foreign = True  # it was Danish after all: made from the English
+    assert wait_for(lambda: main.swedish_for(job, pos=52.0).get("cues"))[0]["t"].startswith("sv ")
+
+
+def test_a_films_own_text_is_used_unless_it_is_only_its_signs(job, monkeypatch):
+    monkeypatch.setattr(main.in_swedish, "available", lambda: False)
+    use(monkeypatch, Site({}))
+    own = {"cues": [{"s": 20.0 * i, "e": 20.0 * i + 2, "t": "Hej"} for i in range(30)], "version": 3, "spans": [[0.0, 600.0]]}
+    monkeypatch.setattr(main.iptv_vod, "own_text", lambda vid, pos=None: own)
+    monkeypatch.setattr(main.iptv_vod, "is_vod", lambda vid: True)
+    job.source, job.os_cues = "opensubtitles", lines_of(60)
+    got = main.swedish_for(job, pos=30.0)
+    assert got["source"] == "film" and got["own"] and len(got["cues"]) == 30 and job.swedish is None  # (no site is asked)
+    own["cues"] = own["cues"][:5]
+    assert main.swedish_for(job, pos=30.0).get("source") != "film"
+
+
+def test_text_goes_before_sound_when_both_wait():
+    """Whisper asked for its next piece at once and kept nearly every turn: an episode's English took five minutes."""
+    from app.whisper_live import _Turns
+    turns, order, holding = _Turns(), [], threading.Event()
+
+    def sound(name):
+        with turns:
+            order.append(name)
+            holding.set()
+            time.sleep(0.15)
+
+    def text():
+        with turns.text():
+            order.append("text")
+    threads = [threading.Thread(target=sound, args=("sound 1",))]
+    threads[0].start()
+    holding.wait(2)
+    for t in (threading.Thread(target=sound, args=("sound 2",)), threading.Thread(target=text)):
+        t.start()
+        threads.append(t)
+        time.sleep(0.03)
+    for t in threads:
+        t.join(3)
+    assert order == ["sound 1", "text", "sound 2"]
+
+
+def test_a_programme_opened_ends_the_listening_to_the_one_before(job, monkeypatch):
+    """Also when the new one has its lines already: Whisper went on hearing the film left for five minutes."""
+    class Tr:
+        running, last_seen, viewer = True, time.time(), "tv"
+        stopped = threading.Event()
+
+        def stop(self):
+            self.stopped.set()
+    left = main.Job("", svt_id="vod-1-m9")
+    left.transcriber = Tr()
+    job.source, job.os_cues = "translated", lines_of(5)
+    monkeypatch.setattr(main, "jobs", {left.id: left, job.id: job})
+    monkeypatch.setattr(main, "get_job", lambda i: job)
+    monkeypatch.setattr(main, "listen_along", lambda j: None)
+    monkeypatch.setattr(main.live_channel, "channels", {})
+    mark = main.lock.who.set("tv")
+    try:
+        main.api_cues(job.id, pos=10.0)
+        assert Tr.stopped.wait(2)
+    finally:
+        main.lock.who.reset(mark)
+
+
+def test_a_live_channel_in_swedish(monkeypatch):
+    from app import live_channel, whisper_live
+    tasks = []
+    monkeypatch.setattr(whisper_live, "translate", lambda chunk, offset, language, quick=False, task="translate": tasks.append((language, task)) or [{"s": offset, "e": offset + 1, "t": "x"}])
+    monkeypatch.setattr(live_channel, "channels", {})
+    monkeypatch.setattr(live_channel, "translate_ready", lambda to: False)
+    ch = live_channel.get_channel("ch-svt1", "sv")
+    assert ch is not live_channel.get_channel("ch-svt1") and ch.key == "ch-svt1/sv" and ch.caps is None
+    whisper_live.lines(None, 5.0, "sv", "sv")
+    assert tasks == [("sv", "transcribe")] and "no_model" not in ch.snapshot()
+    other = live_channel.LiveChannel("iptv-0123456789", "en", "sv")
+    monkeypatch.setattr(main.in_swedish, "available", lambda: False)
+    assert other.snapshot()["no_model"] and whisper_live.lines(None, 5.0, "en", "sv") == []
 
 
 def test_the_sites_are_asked_for_swedish_under_their_own_names(monkeypatch):

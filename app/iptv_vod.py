@@ -35,7 +35,7 @@ from . import net
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from . import catalog, config, disk, film_holes, iptv, kept, lock, loose, quick, trailers
+from . import catalog, config, disk, film_holes, iptv, kept, lock, loose, quick, subtitles, trailers
 from .tmdb import TmdbError, client as tmdb
 
 log = logging.getLogger("iptv.vod")
@@ -1251,6 +1251,17 @@ def _struck_out(vid: str) -> bool:
     return sum(n for t, n in _strikes.get(vid, []) if time.time() - t < 60) >= 6
 
 
+# "One screen at a time": 458 is what a list answers when its connection is in use, which can be somewhere this server
+# doesn't see (the same list in another home). ffmpeg only says that it was none of the usual refusals.
+_TAKEN_AWAY = re.compile(r"\b(?:429|456|458)\b|but not one of 40\{")
+_full: dict[str, float] = {}  # film -> when its list last said so, time after time
+FULL_FOR = 20
+
+
+def _is_full(vid: str) -> bool:
+    return _full.get(vid, 0) > time.time() - FULL_FOR
+
+
 _refused: dict[str, float] = {}  # film -> when its list last wouldn't give it (403 and the like)
 REFUSED_FOR = 15 * 60
 
@@ -1404,11 +1415,37 @@ def _place(loose: list[dict], numbered: dict[tuple, dict], runtimes: dict[int, d
     return fits[0] if len(fits) == 1 else None
 
 
+def _same_episode(a: dict, b: dict) -> bool:
+    """Two with the same number: one episode in two copies, unless each has a name of its own and their lengths differ too."""
+    names = [e["title"].casefold() for e in (a, b)]
+    if names[0] == names[1] or any(_generic(e["title"]) for e in (a, b)):
+        return True
+    x, y = a.get("exact"), b.get("exact")
+    return bool(x and y and abs(x - y) <= 0.05 * max(x, y))
+
+
+def _one_of_each(seasons: list[dict]) -> list[dict]:
+    """Some lists have every episode of a series twice: the first copy stays, the others are taken out and given back.
+    (Shown both, the episode "after" the first one was the first one again.)"""
+    also = []
+    for s in seasons:
+        shown_: list[dict] = []
+        for e in s["episodes"]:
+            first = None if e.get("loose") else next((x for x in shown_ if not x.get("loose") and (x["sn"], x["en"]) == (e["sn"], e["en"])
+                                                      and _same_episode(x, e)), None)
+            if first:
+                also.append(e | {"as": first["video"]})
+            else:
+                shown_.append(e)
+        s["episodes"] = shown_
+    return also
+
+
 def _sort_out(seasons: list[dict], tid: str, t: dict) -> tuple[list[dict], list[dict]]:
     """(the seasons with every episode where it belongs, the copies left out). An episode the list has no number
     for never gets a made-up one beside the season's real episodes: it moves to the season its length says, is
     left out where that season has it already, or else goes last, under its own name."""
-    also, rest = [], []
+    also, rest = _one_of_each(seasons), []
     numbered = {(e["sn"], e["en"]): e for s in seasons for e in s["episodes"] if not e.get("loose")}
     for s in seasons:
         loose = [e for e in s["episodes"] if e.get("loose")]
@@ -2249,8 +2286,143 @@ def job_info(vid: str) -> dict:
 
 # ---------------------------------------------------------------- playback: 6-second pieces made on the GPU
 
+# ---------------------------------------------------------------- the Swedish text in a film's own file
+# Three of four films opened so far had one (160 of 219, 27 Dec 2026): made by people, and timed for this very file, so
+# better than a subtitle site's or anything made here. The ffmpeg that makes the pieces writes it down as it goes along:
+# the text comes with the picture, and the film isn't read once more for it (a list has one connection).
+
+WORDS = {"subrip", "mov_text", "ass", "ssa", "webvtt", "text"}  # (hdmv_pgs and dvd_subtitle are pictures of words)
+_FORCED = re.compile(r"forced|tvingad|signs|skyltar", re.I)
+_FULL = re.compile(r"\bsdh\b|\[cc\]|hörsel|allt tal|hearing", re.I)
+_SAYS_SV = re.compile(r"^\s*(?:sv|swe|swedish|svenska?|sweden)\b", re.I)
+FAR = 4 << 20  # bytes between an MP4's text and its picture of the same moment: more, and ffmpeg would go back and forth
+
+
+def text_tracks(vid: str, pr: dict) -> list[int]:
+    """Which of a film's streams are its Swedish text: at most two (one can be only the signs, and seldom says so)."""
+    got = [t for t in pr.get("texts") or [] if t.get("codec") in WORDS and not _FORCED.search(t.get("title") or "")
+           and (t.get("lang") == "sv" or (not t.get("lang") and _SAYS_SV.search(t.get("title") or "")))]
+    got.sort(key=lambda t: bool(_FULL.search(t.get("title") or "")))
+    if any(t["codec"] == "mov_text" for t in got) and not _text_near(vid):
+        return []
+    return [t["index"] for t in got[:2]]
+
+
+def _text_near(vid: str) -> bool:
+    """Is an MP4's text beside its picture in the file? Known from its kept index; not known: no."""
+    parts = _idx_meta(vid).get("parts") or []
+    for a, _ in sorted(parts, key=lambda p: p[0] == 0):  # (the index is mostly at the end)
+        try:
+            far = film_holes.text_far(_idx_part(vid, a).read_bytes())
+        except OSError:
+            continue
+        if far is not None:
+            return far <= FAR
+    return False
+
+
+def spoken(vid: str) -> str | None:
+    """The language a film's file says is spoken in it."""
+    return (_probe_cache.get(vid) or {}).get("language")
+
+
+def _text_file(vid: str) -> Path:
+    return config.CACHE_DIR / vid / "own_text.json"
+
+
+def _join(spans: list[list[float]]) -> list[list[float]]:
+    out: list[list[float]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 0.5:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+class _Text:
+    """The Swedish text of one film, as far as its file has been read: from this viewing and those before."""
+
+    def __init__(self, vid: str) -> None:
+        kept = disk.read(_text_file(vid)) or {}
+        cues = loose.fit(kept.get("cues"), [{"s": float, "e": float, "t": str}])
+        spans = loose.fit(kept.get("spans"), [[float]])
+        ok = bool(cues) and bool(spans) and all(len(c) == 3 for c in cues) and all(len(x) == 2 for x in spans)
+        self.vid = vid
+        self.cues: list[dict] = cues if ok else []
+        self.spans: list[list[float]] = [list(x) for x in spans] if ok else []
+        self.version = 0
+        self.saved = len(self.cues)
+        self.bad = False  # not Swedish, or only the signs
+        self.lock = threading.Lock()
+
+    def take(self, files: list[Path], a: float, b: float) -> None:
+        """What ffmpeg has written of it, from a to b seconds of the film."""
+        found = []
+        for f in files:
+            try:
+                with _open_shared(f) as fh:
+                    found.append(subtitles.parse(fh.read().decode("utf-8", "replace")))
+            except OSError:
+                continue
+        most = max((len(x) for x in found), default=0)
+        best = next((x for x in found if len(x) >= most / 2), [])  # (the first that isn't only the signs: see text_tracks)
+        if b <= a:
+            return
+        with self.lock:
+            new = sorted([c for c in self.cues if not a - 0.05 <= c["s"] < b] + [{"s": round(c["s"], 2), "e": round(c["e"], 2), "t": c["t"]} for c in best if a - 0.05 <= c["s"] < b],
+                         key=lambda c: c["s"])
+            spans = _join(self.spans + [[a, b]])
+            if new != self.cues or spans != self.spans:
+                self.version += new != self.cues
+                self.cues, self.spans = new, spans
+            read = sum(y - x for x, y in spans)
+            self.bad = (len(new) >= 40 and not subtitles.looks_swedish(new)) or (read > 600 and len(new) < read / 90)
+
+    def keep(self) -> None:
+        with self.lock:
+            if self.cues and not self.bad and len(self.cues) != self.saved:
+                self.saved = len(self.cues)
+                f = _text_file(self.vid)
+                f.parent.mkdir(parents=True, exist_ok=True)
+                disk.keep(f, {"cues": self.cues, "spans": self.spans})
+
+
+_texts: dict[str, _Text] = {}
+_texts_lock = threading.Lock()
+
+
+def _text(vid: str) -> _Text:
+    with _texts_lock:
+        if vid not in _texts:
+            for old in list(_texts)[:-20]:
+                del _texts[old]
+            _texts[vid] = _Text(vid)
+        return _texts[vid]
+
+
+def own_text(vid: str, pos: float | None = None) -> dict | None:
+    """The film's own Swedish lines, {"cues", "version", "spans": what of the film was read for them}, when they are known
+    for where the player is, or on their way there. A film that was started before its tracks were known is read on with
+    its text from the piece after those made: someone wants it."""
+    r = _runs.get(vid)
+    if r is None and not _text_file(vid).exists():
+        return None
+    t = _text(vid)
+    if r is not None:
+        r.read_text()
+    if t.bad:
+        return None
+    if r is not None:
+        r.want_text(pos)
+    coming = r is not None and r.texts and r.running() and (pos or 0.0) >= r.first * SEG - 1
+    if not coming and not (t.cues and any(a - 1 <= (pos or 0.0) <= b + SEG for a, b in t.spans)):
+        return None  # (before where its reading began too: another source has those lines)
+    return {"cues": t.cues, "version": t.version, "spans": t.spans}
+
+
 def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str = "", seconds: float = 0,
-            turn: int = 0) -> list[str]:
+            turn: int = 0, texts: tuple | list = ()) -> list[str]:
     """ffmpeg making pieces n, n+1, … (named s%05d.ts in `out`) of a film, read through this PC
     (local_url: its index is kept). seconds: stop after that much.
     Without a playlist each piece is written as it is made (s00012.ts.3.tmp, for the film's third encoder), and named on stdout when it is whole:
@@ -2282,7 +2454,10 @@ def _ffmpeg(vid: str, n: int, pr: dict, encoder: str, out: Path, playlist: str =
              if not playlist else [
         "-f", "hls", "-hls_time", f"{SEG:g}", "-hls_list_size", "0", "-start_number", str(n),
         "-hls_flags", "independent_segments+temp_file", "-hls_segment_type", "mpegts",
-        "-hls_segment_filename", str(out / "s%05d.ts"), str(out / playlist)])
+        "-hls_segment_filename", str(out / "s%05d.ts"), str(out / playlist)]) + [x for i in texts for x in (
+        # (its text, written beside the pieces a line at a time)
+        ["-map", f"0:{i}", "-c:s", "webvtt"] + (["-t", f"{seconds:g}"] if seconds else [])
+        + ["-output_ts_offset", f"{at:.3f}", "-flush_packets", "1", "-f", "webvtt", str(out / f"text{i}.{turn}.vtt")])]
 
 
 def _open_shared(f: Path):
@@ -2333,6 +2508,12 @@ class _Run:
         self.sounds: dict = {}  # (piece, when made) -> from when to when it has sound
         self.quiet = threading.Lock()
         self.namer: threading.Thread | None = None  # gives each whole piece its name
+        self.texts: list[int] = []  # the text tracks the running ffmpeg writes down
+        self.no_text = False        # ffmpeg couldn't start with them
+        self.made_with = ""         # the encoder it was started with
+        self.text_from = 0.0        # when it was last started again for its text
+        self.text_seen: tuple = ()
+        self.text_lock = threading.Lock()
 
     def path(self, n: int) -> Path:
         return self.dir / f"s{n:05d}.ts"
@@ -2395,6 +2576,40 @@ class _Run:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def read_text(self) -> None:
+        """What the running ffmpeg has written of the film's text so far."""
+        with self.text_lock:
+            texts, first, turn = self.texts, self.first, self.turn
+            files = [self.dir / f"text{i}.{turn}.vtt" for i in texts]
+            edge = self.edge()
+            if not texts or edge < first:
+                return
+            try:
+                seen = (turn, edge, *(f.stat().st_size for f in files))
+            except OSError:
+                return
+            if seen != self.text_seen:
+                self.text_seen = seen
+                _text(self.vid).take(files, first * SEG, (edge + 1) * SEG)
+
+    def want_text(self, pos: float | None) -> None:
+        """Someone has chosen Swedish and the film has it, but it was begun before its tracks were known: go on from the
+        piece after the last one made, now with the text. (Only while the player has pieces to go on with meanwhile.)"""
+        if self.texts or self.no_text or not self.running() or pos is None or self.wrong or time.time() - self.text_from < 120:
+            return
+        pr, edge = _probe_cache.get(self.vid), self.edge()
+        if not pr or edge < self.first or (edge + 1) * SEG - pos < 4 * SEG or not text_tracks(self.vid, pr):
+            return
+        self.text_from = time.time()
+
+        def go() -> None:
+            with self.lock:
+                n = self.edge() + 1
+                if self.running() and not self.texts and n > self.first and not self.path(n).exists():
+                    log.info("%s: its Swedish text is wanted: read on with it from %d s", self.vid, n * SEG)
+                    self.start(n)
+        threading.Thread(target=go, daemon=True, name="vod-text").start()
+
     def halt(self) -> None:
         """Its encoder is stopped on purpose: the viewer left, went elsewhere in the film, or began something else."""
         self.halted = self.proc
@@ -2412,6 +2627,10 @@ class _Run:
         if self.running():
             self.halt()
             self.proc.wait(5)
+        elif self.texts and self.proc is not None and self.proc.returncode and self.halted is not self.proc and self.edge() < self.first \
+                and self.made_with == "libx264":  # (a graphics card that refuses is another matter)
+            self.no_text = True  # (nothing came: perhaps because of its text. The film matters more)
+        self.read_text()
         with self.flow_lock:
             self.turn += 1  # (half a piece of the one before isn't taken for this one's, and Windows may hold on to it for a moment yet)
             self.flows.clear()
@@ -2429,7 +2648,8 @@ class _Run:
         if guessed:  # not read yet: start on the usual case (first sound track, at most 1080p) while it is read
             pr = {"audio": 0, "height": 0}
         at = n * SEG
-        cmd = _ffmpeg(self.vid, n, pr, self.encoder, self.dir, turn=self.turn)
+        self.texts, self.made_with = [] if self.no_text else text_tracks(self.vid, pr), self.encoder
+        cmd = _ffmpeg(self.vid, n, pr, self.encoder, self.dir, turn=self.turn, texts=self.texts)
         self.wrong = False
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -2671,6 +2891,10 @@ def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | ip
             raise HTTPException(502, "Its list won't give this copy.")
     if _struck_out(vid):
         raise HTTPException(410, "Its list won't give the file.")  # (the player says so, and stops asking)
+    if _is_full(vid):
+        r = _runs.get(vid)
+        if not (r and (r.running() or r.path(n).exists())):
+            raise HTTPException(429, "Its list is in use elsewhere.")
     with _runs_lock:
         r = _runs.get(vid)
         if not wait and (iptv.busy(but=vid) or iptv.lost(vid) or (r and time.time() - r.asked < 15)):
@@ -2697,7 +2921,7 @@ def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | ip
             r.start(n)  # not made and not about to be: start ffmpeg there
     if not wait:
         return None
-    deadline = time.time() + 45
+    deadline, full = time.time() + 45, 0
     while time.time() < deadline:
         if f.exists():
             return f
@@ -2719,6 +2943,18 @@ def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | ip
                 if r.stolen:  # another film took the connection: that's no fault of the encoder
                     raise HTTPException(503, "Another film is playing.")
                 err = r.failed()
+                if _NOT_OPENED.search(err) and _TAKEN_AWAY.search(err):
+                    # (What this home played a moment ago can still be counted: three tries, in some five seconds.)
+                    full += 1
+                    if full > 2 or _is_full(vid):
+                        _full[vid] = time.time()
+                        log.warning("%s: its list is in use somewhere else", vid)
+                        raise HTTPException(429, "Its list is in use elsewhere.")
+                    time.sleep(2)
+                    if r.stolen:
+                        raise HTTPException(503, "Another film is playing.")
+                    r.start(n)
+                    continue
                 if _NOT_OPENED.search(err) and _WONT.search(err):
                     _strike(vid, err)
                     _refused[vid] = time.time()  # (the next ask for it gets another copy: api_play)
@@ -2795,6 +3031,9 @@ def _shelve(r: _Run) -> None:
     """A film is left: the pieces made around there are kept as if made ahead, so going on with it plays at once, also
     before the PC has been idle long enough to make them, and after the run's own folder is gone. (Opened anew in the
     middle, a film took 3-4 s: its list sends it from the key picture before, up to 10 s of film that isn't shown.)"""
+    r.read_text()
+    if r.vid in _texts:
+        _texts[r.vid].keep()
     if r.at is None:
         return
     a = b = next((k for k in range(r.at, max(-1, r.at - 8), -1) if r.path(k).exists()), None)
@@ -2914,15 +3153,18 @@ def _shelf_loop() -> None:
 
 
 def _shelf_round() -> None:
-    want = []
+    # One place in each film: where someone stopped goes before "the next one, from the start". Both asked for, they
+    # share a folder and each threw the other's pieces away: made anew every 35 s, all day, on the list's connection.
+    want, seen = [], {vid for vid, n in _wishes if n >= 0}
     for vid, n in list(_wishes):
         if n < 0:
             try:
                 vid, n = _next_episode(vid), 0
             except HTTPException:
                 continue
-            if not vid:
+            if not vid or vid in seen:
                 continue
+            seen.add(vid)
         want.append((vid, n))
     if config.LIGHT:  # (made on the graphics card only)
         return
@@ -2963,7 +3205,8 @@ def _make_ahead(vid: str, n: int) -> bool | None:
     with _shelf_lock:
         if not _idle():
             return None
-        p = _shelf["proc"] = subprocess.Popen(_ffmpeg(vid, n, pr, "h264_nvenc", tmp, "x.m3u8", SHELF_N * SEG),
+        texts = text_tracks(vid, pr)
+        p = _shelf["proc"] = subprocess.Popen(_ffmpeg(vid, n, pr, "h264_nvenc", tmp, "x.m3u8", SHELF_N * SEG, texts=texts),
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
@@ -2982,6 +3225,9 @@ def _make_ahead(vid: str, n: int) -> bool | None:
         shutil.rmtree(tmp, ignore_errors=True)
         log.info("%s: making its first pieces ahead stopped (%s)", vid, "it gave way" if gave_way else "it couldn't be made; not tried again for an hour")
         return None if gave_way else False
+    if texts:
+        _text(vid).take([tmp / f"text{i}.0.vtt" for i in texts], n * SEG, (n + count) * SEG)
+        _text(vid).keep()
     (tmp / "ready.json").write_text(json.dumps({"n": n, "count": count}), encoding="utf-8")
     shutil.rmtree(d, ignore_errors=True)
     os.replace(tmp, d)
@@ -3405,6 +3651,12 @@ def api_play(vid: str, at: float = -1, force: int = 0):
     if _struck_out(vid):
         raise HTTPException(502, "listans server lämnar inte ut filen")
     sid = iptv.list_of(vid)
+    if force:
+        _full.pop(vid, None)
+    elif _is_full(vid):  # its list is in use in another home: the other list's copy, or said as it is
+        free = lambda v: v and iptv.list_of(v) != sid and not iptv.in_use(iptv.list_of(v)) and not _is_full(v)
+        other = next((x["id"] for x in versions(vid, every=True) if free(x["id"]) and not x["down"] and not x["refused"]), None) or twin(vid)
+        return {"instead": other} if free(other) else {"full": True}
     if not force and iptv.in_use(sid, but={vid}):  # only this list has it: playing it here ends what plays there
         return {"busy": iptv.name_of(iptv.used_by(sid, but={vid})) or "något annat"}
     iptv.take(vid)  # this device's turn on the list from now (and stop_others, through its hook)

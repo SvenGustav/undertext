@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ["static/web/app.js", "static/lg/compat.js", "static/lg/remote.js", "static/lg/probe.js"]
+FILES = ["static/web/app.js", "static/web/link.js", "static/lg/compat.js", "static/lg/remote.js", "static/lg/probe.js"]
 BEFORE_A_REGEX = set("([{,;=:!&|?+-*%<>~^")
 WORDS_BEFORE_A_REGEX = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do"}
 NEWER = [(r"=>", "an arrow function"), (r"`", "a template string"), (r"\b(?:let|const)\s+[\w$\[{]", "let or const"),

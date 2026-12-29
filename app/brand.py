@@ -46,6 +46,7 @@ def page(html: str) -> str:
     if name() != "sven":
         return html
     html = html.replace("window.BRAND = 'undertext'", "window.BRAND = 'sven play'", 1).replace("<title>undertext<", "<title>sven play<", 1)
+    html = html.replace('app-title" content="undertext"', 'app-title" content="sven play"', 1)
     # (The address says which logo it is: the TV's page is another one the day the hat goes, and loads itself anew.)
     return re.sub(r'<img src="/brand/logo\.png[^>]*>',
                   f'<img src="/brand/logo.png?{"hat" if hat() else "sven"}" alt="sven play – Start" width="342" height="160">', html, count=1)
