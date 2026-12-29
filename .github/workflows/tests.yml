@@ -13,6 +13,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,9 +29,12 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Tests
         shell: bash
-        run: python -m pytest -q | tee tests.txt
+        # (a test that stands still for three minutes says where, and ends the run)
+        run: python -m pytest -v -o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true 2>&1 | tee tests.txt
       - name: What failed
         if: failure()
         shell: bash
         run: |
-          { grep -E '^(FAILED|ERROR)' tests.txt; grep -E '^E  ' tests.txt; } | cut -c1-900 | head -10 | sed 's/^/::error::/'
+          { grep -E '^(FAILED|ERROR)' tests.txt; grep -E '^E  ' tests.txt; } | cut -c1-900 | head -9 | sed 's/^/::error::/' || true
+          stuck=$(grep -A 400 'Timeout (' tests.txt | grep -E 'Timeout \(|hread 0x|(app|tests)[/\\]' | cut -c1-200 | tail -40) || true
+          if [ -n "$stuck" ]; then echo "::error::${stuck//$'\n'/%0A}"; fi
