@@ -1045,6 +1045,7 @@ def _mp4_follow(key: str, cid: str, e: dict, src: _Flow, get) -> None:
             try:
                 for chunk in src.read():
                     proc.stdin.write(chunk)
+                    proc.stdin.flush()  # (Python 3.14 holds back 128 KB otherwise: ffmpeg would wait for the next of it)
                 proc.stdin.close()
             except Exception as x:
                 fed["lost"] = src.error is not None or isinstance(x, (TimeoutError, RuntimeError))  # the download's fault
@@ -1301,6 +1302,7 @@ def _parts_run(cid: str, cmd: list[str], src: _Flow, frags: _Frags) -> bool:
             try:
                 for chunk in src.read():
                     proc.stdin.write(chunk)
+                    proc.stdin.flush()  # (Python 3.14 holds back 128 KB otherwise: ffmpeg would wait for the next of it)
                 proc.stdin.close()
             except Exception:
                 proc.kill()  # (the download broke off, or ffmpeg ended)
