@@ -575,3 +575,108 @@ def test_empty_event_channels_dont_make_their_list_count_as_down(monkeypatch):
         with pytest.raises(iptv.HTTPException):
             iptv._asked(i, refused)
     assert iptv._health["aaaa"]["until"] > 0
+
+
+# ---------------------------------------------------------------- a list in use somewhere else
+
+def _refuses(monkeypatch, asked, code=458):
+    def no(cid, c):
+        asked.append(cid)
+        raise iptv.HTTPException(502, f"The channel answered {code}.")
+    monkeypatch.setattr(iptv, "_playlist_now", no)
+    monkeypatch.setattr(iptv.time, "sleep", lambda s: None)
+
+
+def test_a_list_in_use_elsewhere_is_said_and_is_not_down(two_lists, monkeypatch):
+    i, asked = two_lists, []
+    from app import iptv_sport
+    monkeypatch.setattr(iptv_sport, "match_on", lambda cid: None)
+    _refuses(monkeypatch, asked)
+    for cid in (i(1), i(3), i(4)):
+        with pytest.raises(iptv.HTTPException) as e:
+            iptv.iptv_index(cid)
+        assert e.value.status_code == 429
+    assert asked == [i(1)]                                  # (one answer is enough: nothing here was using it)
+    assert iptv.full("aaaa") and iptv.away("aaaa") and not iptv.down("aaaa") and not iptv._health
+    c = iptv.api_channel(i(1))                              # another list has it: that one, and why
+    assert c["instead"] == i(11) and c["elsewhere"] and not c["taken"] and "full" not in c
+    c = iptv.api_channel(i(6) if i(6) not in iptv.families()[0] else i(4))
+    assert iptv.api_sources()[0]["full"] and "full" not in iptv.api_sources()[1]
+    monkeypatch.setattr(iptv, "sources", iptv.sources[:1])
+    monkeypatch.setattr(iptv, "channels", {k: c for k, c in iptv.channels.items() if c["source"] == "aaaa"})
+    iptv._changed()
+    c = iptv.api_channel(i(1), play=1)                      # only this list has it: said as it is, and not asked for
+    assert c["full"] and "instead" not in c and "busy" not in c and asked == [i(1)]
+
+
+def test_what_this_home_just_left_is_waited_out(two_lists, monkeypatch):
+    i, asked = two_lists, []
+    _refuses(monkeypatch, asked)
+    iptv._note(i(3), True)                                  # a channel of the list played here a moment ago
+    with pytest.raises(iptv.HTTPException):
+        iptv.iptv_index(i(1))
+    assert len(asked) == 3 and iptv.full("aaaa")
+    iptv.api_take(i(1))                                     # "Försök igen": the list is asked once more
+    assert not iptv.full("aaaa")
+    iptv.note_full("aaaa")
+    iptv._note(i(1), True)                                  # a stream came: it is free
+    assert not iptv.away("aaaa")
+
+
+def test_an_ordinary_refusal_still_counts_as_down(two_lists, monkeypatch):
+    i, asked = two_lists, []
+    _refuses(monkeypatch, asked, 500)
+    for cid in (i(1), i(3)):
+        with pytest.raises(iptv.HTTPException) as e:
+            iptv.iptv_index(cid)
+        assert e.value.status_code == 502
+    assert iptv.down("aaaa") and not iptv.full("aaaa") and "full" not in iptv.api_sources()[0]
+
+
+def test_nothing_is_read_ahead_from_a_list_in_use(two_lists, monkeypatch):
+    i, asked = two_lists, []
+
+    def no(url, headers):
+        asked.append(url)
+        raise iptv.HTTPException(502, "The channel answered 458.")
+    monkeypatch.setattr(iptv, "_fetch_playlist", no)
+    monkeypatch.setattr(iptv, "busy", lambda but="": False)
+    monkeypatch.setattr(iptv._warm_pool, "submit", lambda f: f())
+    for n in (1, 2, 3, 4):
+        iptv.api_warm_channel(i(n))
+    assert len(asked) == 1 and iptv.full("aaaa")
+    iptv._full.clear()
+    iptv._ours["aaaa"] = iptv.time.time()                   # it can be this server's own connection: no verdict
+    iptv.api_warm_channel(i(1))
+    assert len(asked) == 2 and not iptv.full("aaaa")
+
+
+def test_the_lists_own_count_of_connections(monkeypatch):
+    src = {"id": "aaaa", "name": "Första", "kind": "xtream", "server": "x.example", "username": "u", "password": "p"}
+    says = {"active_cons": "1", "max_connections": "1"}
+    asked = []
+
+    class R:
+        @property
+        def content(self): return iptv.json.dumps({"user_info": says}).encode()
+    monkeypatch.setattr(iptv, "_get", lambda *a, **k: asked.append(1) or R())
+    monkeypatch.setattr(iptv, "sources", [src, {"id": "bbbb", "name": "Fil", "kind": "file"}])
+    monkeypatch.setattr(iptv, "_health", {})
+    monkeypatch.setattr(iptv, "reading", [])
+    iptv.look(5)
+    assert iptv.all_away() == ("aaaa",) and not iptv.full("aaaa")  # (a count alone refuses nobody who presses)
+    iptv.look(5)
+    assert len(asked) == 1                                  # seldom
+    iptv.note_list("aaaa", "x", True)                       # it gave a stream all the same: its count isn't asked for a while
+    iptv.look(5)
+    assert not iptv.all_away() and len(asked) == 1
+    iptv._looked.clear()
+    iptv.look(5)
+    assert not iptv.all_away() and len(asked) == 2          # (the one counted is this server's own)
+    iptv._ours.clear(); iptv._looked.clear()
+    says["max_connections"] = "0"                           # (no limit told)
+    iptv.look(5)
+    assert not iptv.all_away()
+    says.clear(); iptv._looked.clear()
+    iptv.look(5)                                            # an answer without them: nothing is hidden
+    assert not iptv.all_away()

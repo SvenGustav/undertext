@@ -286,3 +286,19 @@ def test_the_row_says_so_when_none_of_yours_play(monkeypatch):
     monkeypatch.setitem(sport.iptv.prefs, "matches", True)
     assert sport.api_matches() == {"matches": [], "usual": [], "others": 1}
     assert seen == [sport.AHEAD, 24 * 3600]  # nothing soon: the next day's are looked for
+
+
+def test_a_match_only_on_a_list_that_is_away_is_not_suggested(monkeypatch):
+    now = sport.time.time()
+    monkeypatch.setattr(sport.iptv, "away", lambda sid: sid == "a")
+    monkeypatch.setattr(sport.iptv, "list_of", lambda cid: cid[0])
+    assert not sport._playable(now - 60, ["a1", "a2"], now) and not sport._playable(now + 600, ["a1"], now)
+    assert sport._playable(now - 60, ["a1", "b1"], now)        # another list has it
+    assert sport._playable(now + 3600, ["a1"], now)            # later on: the list can be free by then
+    monkeypatch.setattr(sport.iptv, "look", lambda: None)
+    monkeypatch.setattr(sport.iptv, "all_away", lambda: ("a",))
+    monkeypatch.setattr(sport, "_big", lambda now, ahead: [])
+    monkeypatch.setattr(sport, "usual", lambda: [])
+    monkeypatch.setattr(sport, "current", lambda: [{"start": now}])
+    monkeypatch.setitem(sport.iptv.prefs, "matches", True)
+    assert sport.api_matches() == {"matches": [], "usual": [], "others": 0, "away": ("a",)}  # ("yours don't play" isn't known)

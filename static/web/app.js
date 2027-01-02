@@ -1278,6 +1278,7 @@
       var going = h('div'), goingKey = '';
       if (!IS_TV) { rows.appendChild(going); }
       rows.appendChild(sport);
+      sport._onGone = function () { vodRows(vod); };
       if (IS_TV) { rows.appendChild(cont); }
       rows.appendChild(recs);
       if (!IS_TV) {
@@ -2336,6 +2337,9 @@
   /* Matches on now or soon, and programmes usually watched (app/iptv_sport.py finds both). */
   function sportRows(slot) {
     return api('/api/iptv/matches').then(function (d) {
+      var gone = (d.away || []).join();
+      if (slot._gone !== undefined && slot._gone !== gone && slot._onGone) { slot._onGone(); }  // (a list went away or came back: the film rows follow)
+      slot._gone = gone;
       var key = JSON.stringify([d, Math.floor(Date.now() / 300000)]);  // drawn again only when something changed (or for the progress bars)
       if (slot._key === key) { return; }
       var strip = slot.querySelector('.strip'), TP = window.TVPAGE, x = strip ? (TP ? TP.stripX(strip) : strip.scrollLeft) : 0;
@@ -2498,9 +2502,9 @@
     if (!d.versions || d.versions.length < 2) { return; }
     var vers = h('div', { class: 'vod-versions' }, [h('span', { text: 'Version' })]), hidden = [];
     d.versions.forEach(function (v, i) {
-      var bad = v.down || v.refused;
+      var bad = v.down || v.refused, why = v.full ? 'används någon annanstans' : 'svarar inte';
       var b = h('button', { class: 'vod-ver' + (v.id === id ? ' on' : '') + (bad ? ' off' : ''),
-        title: bad ? 'Listan lämnar inte ut den just nu' : '', text: v.label + (v.list ? ' · ' + v.list : '') + (bad ? ' (svarar inte)' : ''),
+        title: !bad ? '' : v.full ? 'Listan används någon annanstans just nu' : 'Listan lämnar inte ut den just nu', text: v.label + (v.list ? ' · ' + v.list : '') + (bad ? ' (' + why + ')' : ''),
         onclick: function () { if (v.id === id) { return; } if (base === '#/iptv/film/') { carryProgress(id, v.id); } location.replace(base + v.id); } });
       if (i >= 6 && v.id !== id && d.versions.length > 7) { b.classList.add('hidden'); hidden.push(b); }
       vers.appendChild(b);
@@ -2940,6 +2944,7 @@
               : s.has_guide ? 'Tablå för ' + (s.guide_count || 0) + ' kanaler · ' + (s.guide_refreshed ? 'läst ' + ago(s.guide_refreshed) : 'hämtas…') : 'Ingen tablå (lägg till en XMLTV-länk)' }),
             s.error ? h('div', { class: 'err', text: s.error }) : null,
             s.shared ? h('div', { class: 'dim', text: s.shared + ' kanaler finns även på en annan lista' }) : null,
+            s.full ? h('div', { class: 'err', text: 'Används någon annanstans just nu – listan tillåter inte fler skärmar samtidigt' }) : null,
             s.down ? h('div', { class: 'err', text: 'Svarar inte just nu – kanalerna spelas från en annan lista där det går' }) : null,
             h('div', { class: 'btns' }, [
               h('button', { class: 'iptv-btn', text: 'Läs om', onclick: function (e) { e.target.disabled = true; api('/api/iptv/sources/' + s.id + '/refresh', { method: 'POST' }).then(function () { toast('Läser om ' + s.name + '…', 2500); setTimeout(drawSources, 4000); }); } }),
@@ -3494,7 +3499,7 @@
     asked.then(function (c) {
       if (P.id !== id) { return; }
       titles(c);
-      if (early && (c.instead || c.drm || c.busy)) { early = false; letGo(); }  // (something came between since it rested there)
+      if (early && (c.instead || c.drm || c.busy || c.full)) { early = false; letGo(); }  // (something came between since it rested there)
       P.family = meta.family = c.family || id;
       P.copies = (c.copies || []).filter(function (x) { return !x.drm || x.id === id; });
       drawCopies();
@@ -3502,11 +3507,12 @@
         var other = P.copies.filter(function (x) { return x.id === c.instead; })[0];
         if (other) {
           meta.detour = true;
-          switchCopy(other, true, (c.same ? 'Spelas redan på en annan skärm – visar ' : c.taken ? 'Listan används på en annan skärm – visar ' : 'Spellistan svarar inte – visar ') + other.label);
+          switchCopy(other, true, insteadWhy(c) + other.label);
           return;
         }
       }
       if (c.drm) { if (!nextCopy(true)) { message('Kanalen är kopieringsskyddad och kan inte spelas här.'); } return; }
+      if (c.full && !meta.sure) { listFull(id); return; }
       if (c.busy && !meta.sure) {
         askBusy(c.busy, function () {
           meta.sure = true; wait('Startar…');
@@ -3667,6 +3673,36 @@
         if (/^vod-/.test(id)) { anew(true); return; }  // (asked for with "force": the server gives it the list)
         fetchIn('/api/iptv/take/' + encodeURIComponent(id), { method: 'POST' }, 4000).catch(function () {}).then(function () { if (P.id === id && P.open) { anew(true); } });
       });
+    });
+  }
+  function insteadWhy(c) {  // why another copy of the channel is shown than the one pressed
+    return c.same ? 'Spelas redan på en annan skärm – visar ' : c.taken ? 'Listan används på en annan skärm – visar '
+      : c.elsewhere ? 'Listan används någon annanstans – visar ' : 'Spellistan svarar inte – visar ';
+  }
+  /* A channel's list is in use where this server doesn't see it (429): the other list's copy when there is one, or it
+     is said as it is. (A film's: openVod.) */
+  function listFull(id) {
+    if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
+    clearTimeout(P.retryTimer);
+    message('Listan används redan någon annanstans, och den tillåter bara en skärm i taget. Kanalen går att se när den är ledig.<div class="btns"><button class="btn btn-play" id="msgRetry">Försök igen</button><button class="btn btn-ghost" id="msgBack">Tillbaka</button></div>');
+    $('msgRetry').onclick = function () {
+      $('pMsg').classList.add('hidden'); wait('Startar…');
+      fetchIn('/api/iptv/take/' + encodeURIComponent(id), { method: 'POST' }, 4000).catch(function () {}).then(function () {
+        if (P.id !== id || !P.open) { return; }
+        var meta = P.meta || {};
+        meta.tried = []; stopPlayback(true); P.open = false; metaStash[id] = meta;
+        openPlayer(id);
+      });
+    };
+    $('msgBack').onclick = function () { history.back(); };
+  }
+  function channelFull() {
+    var id = P.id, meta = P.meta || {};
+    if (P.hls) { try { P.hls.destroy(); } catch (e) {} P.hls = null; }
+    api('/api/iptv/channel/' + encodeURIComponent(id), { once: true }).catch(function () { return {}; }).then(function (c) {
+      if (P.id !== id || !P.open) { return; }
+      var other = c.instead && !meta.chosen && (meta.tried || []).indexOf(c.instead) < 0 && (c.copies || []).filter(function (x) { return x.id === c.instead; })[0];
+      if (other) { meta.detour = true; switchCopy(other, true, insteadWhy(c) + other.label); } else { listFull(id); }
     });
   }
   function askBusy(what, yes) {
@@ -3851,6 +3887,7 @@
           });
           return;
         }
+        if (P.hls === hls && P.iptv && d.type === 'networkError' && d.response && d.response.code === 429) { channelFull(); return; }
         // Its list is in use in another home: the server is asked for the other list's copy, or it is said (openVod).
         if (P.hls === hls && d.type === 'networkError' && d.response && d.response.code === 429 && /^vod-/.test(P.id || '')) {
           hls.destroy(); P.hls = null;

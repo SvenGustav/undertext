@@ -2012,6 +2012,98 @@ def _make_families() -> None:
     _fam.update(of=of, members=members, spread=spread, built=gen)
 
 
+# ---------------------------------------------------------------- a list in use somewhere else
+
+# "One screen at a time": 458 is what a list answers when its connection is in use. When nothing here is using it, that
+# is somewhere this server doesn't see (another app, another home). The list is there, so this isn't "down": the viewer
+# is told what it is, another list's copy is played where there is one, and nothing is read ahead from it meanwhile.
+_IN_USE = re.compile(r"answered (?:429|456|458)\b")
+FULL_FOR = 20.0      # s a refusal is believed: whoever presses after that is let through to try
+COUNT_EVERY = 45.0   # s between two looks at a list's own count of its connections
+COUNT_FOR = 120.0    # s that count is believed
+MISCOUNT_FOR = 600.0  # s it isn't asked, when the list gave a stream though its count said it wouldn't
+_full: dict[str, float] = {}     # list -> until when it is taken to be in use elsewhere, because it refused a stream
+_counted: dict[str, float] = {}  # list -> the same, by its own count (only what is suggested and which copy goes by this)
+_looked: dict[str, float] = {}   # list -> when its count was last asked for
+_ours: dict[str, float] = {}     # list -> when it last gave this server a stream
+reading: list = []               # called with a list's id: whether a film of it is being read here now
+
+
+def ours(sid: str, within: float = 30.0) -> bool:
+    """Whether the connection a list counts can be this server's own, in use or left a moment ago."""
+    if any(f(sid) for f in list(reading)):
+        _ours[sid] = time.time()
+    return time.time() - _ours.get(sid, 0.0) < within
+
+
+def note_full(sid: str) -> None:
+    if sid:
+        if not full(sid):
+            log.warning("playlist %s is in use somewhere else", next((s.get("name") for s in sources if s["id"] == sid), sid))
+        _full[sid] = time.time() + FULL_FOR
+
+
+def opened(sid: str) -> None:
+    """The list gave a stream: it is free, or this server has it."""
+    now = time.time()
+    _ours[sid] = now
+    _full.pop(sid, None)
+    if _counted.pop(sid, 0.0) > now:
+        _looked[sid] = now + MISCOUNT_FOR
+
+
+def _refused_ahead(cid: str, e: Exception) -> None:
+    """A read ahead failed: when the list said that it is in use, and not by this server, that is noted."""
+    sid = list_of(cid)
+    if _IN_USE.search(str(getattr(e, "detail", ""))) and not ours(sid):
+        note_full(sid)
+
+
+def full(sid: str) -> bool:
+    """It refused a stream just now because it is in use somewhere else."""
+    return _full.get(sid, 0.0) > time.time()
+
+
+def away(sid: str) -> bool:
+    """Nothing can be played from this list just now: it isn't answering, or it is in use somewhere else."""
+    return down(sid) or full(sid) or _counted.get(sid, 0.0) > time.time()
+
+
+def all_away() -> tuple:
+    return tuple(s["id"] for s in sources if away(s["id"]))
+
+
+def _count(src: dict) -> None:
+    sid = src["id"]
+    try:
+        r = _get(f"{_xtream_base(src)}/player_api.php", params={"username": src["username"], "password": src["password"]}, timeout=8)
+        u = loose.read(r.content)["user_info"]
+        used, most = int(u["active_cons"]), int(u["max_connections"])
+    except Exception as e:  # (said by its kind only: the address has the password in it)
+        log.info("playlist %s: its connections weren't told (%s)", src.get("name"), type(e).__name__)
+        return
+    if used >= most > 0 and not ours(sid, 60):
+        _counted[sid] = time.time() + COUNT_FOR
+    else:
+        _counted.pop(sid, None)
+
+
+def look(wait: float = 0.6) -> None:
+    """Ask the lists how many of their connections are in use, for what the start page suggests. Behind the answer,
+    but the first time in a while it is waited for a moment: otherwise what can't play is shown, and then taken away."""
+    now, begun, old = time.time(), [], False
+    for s in list(sources):
+        last = _looked.get(s["id"], 0.0)
+        if s.get("kind") != "xtream" or now - last < COUNT_EVERY:
+            continue
+        _looked[s["id"]], old = now, old or now - last > COUNT_FOR
+        t = threading.Thread(target=_count, args=(s,), daemon=True, name="iptv-count")
+        t.start()
+        begun.append(t)
+    for t in begun if old else []:
+        t.join(max(0.0, now + wait - time.time()))
+
+
 # ---------------------------------------------------------------- a list that isn't answering
 
 # What a player is told to skip while another list has the channel. A list counts as down when two of its
@@ -2032,6 +2124,7 @@ def note_list(sid: str, cid: str, ok: bool, hard: bool = False) -> None:
     now = time.time()
     h = _health.setdefault(sid, {"bad": {}, "hard": 0, "until": 0.0, "tripped": False})
     if ok:
+        opened(sid)
         if h["tripped"]:
             log.info("playlist %s answers again", next((s.get("name") for s in sources if s["id"] == sid), sid))
         if h["tripped"] or h["bad"] or h["hard"]:
@@ -2060,18 +2153,33 @@ def _for_event(c: dict) -> bool:
 
 
 def _asked(cid: str, fetch):
-    """Ask a channel's list for something, noting whether it answered."""
-    try:
-        out = fetch()
-    except NotSending:
-        raise  # (the list is there: it is the channel that is silent)
-    except (HTTPException, httpx.HTTPError) as e:
-        if "answered 407" in str(getattr(e, "detail", "")) and _for_event(channels.get(cid) or {}):
-            raise  # (no pictures from that match, which most of them never have: two such had the whole list left alone for five minutes)
-        _note(cid, False, hard=isinstance(e, httpx.TransportError))
-        raise
+    """Ask a channel's list for something, noting whether it answered. 429: the list is in use somewhere else."""
+    sid, tries = list_of(cid), 0
+    while True:
+        if full(sid):  # (the player's next asks cost the list nothing)
+            raise HTTPException(429, "Its list is in use elsewhere.")
+        try:
+            out = fetch()
+            break
+        except NotSending:
+            raise  # (the list is there: it is the channel that is silent)
+        except (HTTPException, httpx.HTTPError) as e:
+            if not _IN_USE.search(str(getattr(e, "detail", ""))):
+                _not_given(cid, e)
+                raise
+        tries += 1
+        if tries < 3 and ours(sid):  # (what this home played a moment ago can still be counted)
+            time.sleep(2)
+        else:
+            note_full(sid)
     _note(cid, True)
     return out
+
+
+def _not_given(cid: str, e: Exception) -> None:
+    if "answered 407" in str(getattr(e, "detail", "")) and _for_event(channels.get(cid) or {}):
+        return  # (no pictures from that match, which most of them never have: two such had the whole list left alone for five minutes)
+    _note(cid, False, hard=isinstance(e, httpx.TransportError))
 
 
 def family_of(cid: str) -> str:
@@ -2168,6 +2276,8 @@ def _public(src: dict) -> dict:
         out["where"] = "fil"
     out["busy"] = src["id"] in _busy
     out["has_guide"] = bool(src.get("epg_url") or src.get("guide_urls"))
+    if away(src["id"]) and not down(src["id"]):
+        out["full"] = True  # (in use somewhere else)
     if len(sources) > 1:
         families()
         out["shared"] = sum(1 for on in _fam["spread"].values() if src["id"] in on)  # channels another list has too
@@ -2618,14 +2728,17 @@ def api_channel(cid: str, play: int = 0, mp4: int = 0):
     fam = {x["id"] for x in out["copies"]} | {cid}
     lists = {channels[x]["source"] for x in fam if x in channels}
     taken = {s for s in lists if in_use(s, but=fam)}  # a film or another channel is playing from it on another screen
-    bad = {x["id"] for x in out["copies"] if x["id"] in channels and (down(channels[x["id"]]["source"]) or channels[x["id"]]["source"] in taken)}
+    bad = {x["id"] for x in out["copies"] if x["id"] in channels and (away(channels[x["id"]]["source"]) or channels[x["id"]]["source"] in taken)}
     if bad and len(bad) < len(out["copies"]):  # a list isn't answering or is taken, and another has the channel: its copies come last
         out["copies"] = [x for x in out["copies"] if x["id"] not in bad] + [x | {"down": True} for x in out["copies"] if x["id"] in bad]
         if cid in bad:
             out["instead"] = next((x["id"] for x in out["copies"] if not x["drm"] and x["id"] not in bad), None)
             out["taken"] = c["source"] in taken and not down(c["source"])
+            out["elsewhere"] = not out["taken"] and not down(c["source"])
     if c["source"] in taken and not out.get("instead"):  # no other list has it: playing it here ends that there
         out["busy"] = name_of(used_by(c["source"], but=fam)) or "något annat"
+    elif full(c["source"]) and not out.get("instead"):  # in use somewhere else, and no other list has it: said as it is
+        out["full"] = True
     # Another screen is on this very channel (or match), by another copy from the same list: this one joins it there.
     # A second copy would be a second connection, which the list doesn't give.
     now = time.time()
@@ -2633,7 +2746,7 @@ def api_channel(cid: str, play: int = 0, mp4: int = 0):
                  and now - _using.get(k, 0) < 15 and watched_by_others(k)), None)
     if same and not out.get("instead"):
         out["instead"], out["same"], out["busy"] = same, True, name_of(same)
-    if play and not c.get("drm") and not out.get("instead") and not out.get("busy") \
+    if play and not c.get("drm") and not out.get("instead") and not out.get("busy") and not out.get("full") \
             and time.time() - _not_hls.get(cid, 0) > NOT_HLS:
         _pressed[c["source"]] = cid
         claim(cid)  # (here, where it is known which device asks: a film it has just left stops at once, see film_yield)
@@ -2716,6 +2829,7 @@ def _play_ahead(cid: str, going: threading.Event, mp4: int = 0) -> None:
         if chosen():
             _segs_ahead(text, final, c["headers"], now, still=chosen, parts=cid if mp4 == 2 else "")
     except Exception as e:
+        _refused_ahead(cid, e)
         log.info("%s: not asked ahead (%s)", cid, type(e).__name__)  # (the player asks itself, and says what was wrong)
     finally:
         _ahead_end(cid, going)
@@ -2746,8 +2860,8 @@ def _fetch_flow(url: str, headers: dict, flow: _Flow) -> bytes:
 
 def warm_channel(cid: str, mp4: int = 0) -> None:
     c = channel(cid)
-    if c.get("drm") or busy(but=cid) or time.time() - _using.get(cid, 0) < 15:
-        return  # (reading ahead would cut off what is playing; and what is playing here needs none)
+    if c.get("drm") or busy(but=cid) or time.time() - _using.get(cid, 0) < 15 or away(c["source"]):
+        return  # (nothing to be had from its list now; reading ahead would cut off what is playing; and what is playing here needs none)
     _channel_ahead[0] = time.time()  # (a film read ahead gives way to it)
     claim(cid)
     with _ahead_lock:
@@ -2764,6 +2878,7 @@ def warm_channel(cid: str, mp4: int = 0) -> None:
         if text is None:
             _not_hls[cid] = time.time()
             return  # not HLS: it would need ffmpeg and a connection of its own, so it starts when asked
+        opened(c["source"])
         now = time.time()
         with _ahead_lock:
             _ahead_pl[cid] = (now, text, final)
@@ -2929,6 +3044,7 @@ def api_take(cid: str):
     """"Spela här": this device plays the channel, and what another screen plays from its list ends there."""
     c = channel(cid)
     _pressed[c["source"]] = cid
+    _full.pop(c["source"], None)  # (tried again, whatever the list said a moment ago)
     take(cid)
     return {"ok": True}
 
@@ -2942,6 +3058,7 @@ def api_warm_channel(cid: str, mp4: int = 0):
         try:
             warm_channel(cid, mp4)
         except Exception as e:
+            _refused_ahead(cid, e)
             log.info("%s: couldn't read ahead: %s", cid, str(e)[:120])
     _warm_pool.submit(go)
     try:
@@ -2949,7 +3066,7 @@ def api_warm_channel(cid: str, mp4: int = 0):
     except HTTPException:
         return {"ok": True}
     # go: nothing stands in the way of playing it, so the player begins at once when it is pressed (it asks all the same)
-    return {"ok": True, "go": not (c.get("drm") or c.get("busy") or c.get("instead")) and time.time() - _not_hls.get(cid, 0) > NOT_HLS}
+    return {"ok": True, "go": not (c.get("drm") or c.get("busy") or c.get("instead") or c.get("full")) and time.time() - _not_hls.get(cid, 0) > NOT_HLS}
 
 
 def _playlist_now(cid: str, c: dict) -> tuple[str | None, str]:
