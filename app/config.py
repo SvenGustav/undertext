@@ -74,6 +74,9 @@ if LIGHT:
         WHISPER_MODEL = "small"
 WHISPER_THREADS = max(1, (os.cpu_count() or 2) - 1) if LIGHT else 0  # (0: its own choice)
 
+# TinyASR writes down Swedish speech in Whisper's place (tiny_ear.py): 1 always, 0 never, auto with light settings.
+TINYASR = os.environ.get("TINYASR", "auto").strip().lower()
+
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 

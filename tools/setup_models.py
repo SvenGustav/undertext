@@ -1,7 +1,7 @@
 """Download the models undertext uses, on Windows, Linux and macOS. Run with the project's own Python:
 
-    .venv\\Scripts\\python tools\\setup_models.py [opus] [hymt] [whisper]      (Windows)
-    .venv/bin/python tools/setup_models.py [opus] [hymt] [whisper]            (Linux, macOS)
+    .venv\\Scripts\\python tools\\setup_models.py [opus] [hymt] [whisper] [tinyasr]      (Windows)
+    .venv/bin/python tools/setup_models.py [opus] [hymt] [whisper] [tinyasr]            (Linux, macOS)
 
 With no names it gets every model that fits this computer. Each is skipped if it is already there.
 
@@ -15,9 +15,13 @@ With no names it gets every model that fits this computer. Each is skipped if it
            llama.cpp yourself (llama-server on the PATH) and this fetches the model only.
   whisper  The Whisper model from .env (large-v3, ~3 GB; with light settings small, ~500 MB), which otherwise
            downloads the first time a programme needs it.
+  tinyasr  Telegram's TinyASR (Apache-2.0, 40 MB), which writes down Swedish speech in Whisper's place on a computer
+           without a graphics card. Its library is compiled here: git and Rust (https://rustup.rs) are needed.
 """
 from __future__ import annotations
 
+import gzip
+import hashlib
 import os
 import shutil
 import subprocess
@@ -130,7 +134,51 @@ def whisper() -> None:
     print(f"Whisper: ready ({path})")
 
 
-STEPS = {"opus": opus, "hymt": hymt, "whisper": whisper}
+TINY_SOURCE = ("https://github.com/dkaraush/tinyasr", "1aeee83863b9fd795a8b994965d379735dfdab67")
+TINY_FILES = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINY_SOURCE[1]}/models/"  # (the ones its library was made with)
+TINY_SUMS = {"nl-sv-no-da-is-af.tzf": "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234",  # (of the packed files)
+             "silero_vad.onnx": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+             "tinylid.bin": "3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79"}
+
+
+def tinyasr() -> None:
+    from app import tiny_ear
+
+    if all(f.exists() for f in (tiny_ear.LIB, tiny_ear.MODEL, tiny_ear.VAD, tiny_ear.LID)):
+        print(f"TinyASR: already there ({tiny_ear.DIR})")
+        return
+    if not tiny_ear.LIB.exists() and not (shutil.which("cargo") and shutil.which("git")):
+        print("TinyASR: skipped, its library is compiled here and that needs git and Rust (https://rustup.rs). Whisper listens without it.")
+        return
+    tiny_ear.DIR.mkdir(parents=True, exist_ok=True)
+    with scratch("tinyasr-") as tmp:
+        for name, want in TINY_SUMS.items():
+            if (tiny_ear.DIR / name).exists():
+                continue
+            packed = Path(tmp) / (name + ".gz")
+            download(TINY_FILES + packed.name, packed)
+            data = packed.read_bytes()
+            if hashlib.sha256(data).hexdigest() != want:
+                raise RuntimeError(f"{packed.name} isn't the file that was expected")
+            part = tiny_ear.DIR / (name + ".part")
+            part.write_bytes(gzip.decompress(data))
+            part.replace(tiny_ear.DIR / name)
+        if not tiny_ear.LIB.exists():
+            print("TinyASR: compiling its library (a minute or two)...")
+            src = Path(tmp) / "src"
+            git = ["git", "-C", str(src)]
+            subprocess.run(["git", "init", "-q", str(src)], check=True)
+            subprocess.run(git + ["sparse-checkout", "set", "--no-cone", "/src/", "/include/", "/Cargo.toml"], check=True)
+            subprocess.run(git + ["fetch", "-q", "--depth", "1", "--filter=blob:none", *TINY_SOURCE], check=True)  # (not its 1 GB of models)
+            subprocess.run(git + ["-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"], check=True)
+            subprocess.run(["cargo", "rustc", "-q", "--release", "--lib", "--features", "c-api", "--crate-type", "cdylib"], cwd=src, check=True)
+            part = tiny_ear.LIB.with_name(tiny_ear.LIB.name + ".part")
+            shutil.copyfile(src / "target" / "release" / tiny_ear.LIB.name, part)
+            part.replace(tiny_ear.LIB)
+    print(f"TinyASR: ready ({tiny_ear.DIR})")
+
+
+STEPS = {"opus": opus, "hymt": hymt, "whisper": whisper, "tinyasr": tinyasr}
 
 
 def main(argv: list[str]) -> int:

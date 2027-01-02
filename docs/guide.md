@@ -136,7 +136,10 @@ without reinstalling. To build one with the address built in:
 - **A weak computer:** without an NVIDIA card, undertext uses light settings: a small Whisper model on the
   processor (its English is rougher), loaded only when needed, and films from a list converted at 720p. `LIGHT=1`
   or `LIGHT=0` in `.env` decides it by hand; restart the server after.
-- **Models** can be fetched later: `python tools/setup_models.py [opus] [hymt] [whisper]` with undertext's
+- **Better English on a weak computer:** `python tools/setup_models.py tinyasr` adds Telegram's TinyASR, which writes
+  down Swedish speech for opus-mt to translate. Whisper still takes other languages and what TinyASR leaves out. It
+  compiles a small library, so git and [Rust](https://rustup.rs) are needed. `TINYASR=0` in `.env` turns it off.
+- **Models** can be fetched later: `python tools/setup_models.py [opus] [hymt] [whisper] [tinyasr]` with undertext's
   own Python (`python\python.exe` in the setup's folder).
 
 ## For developers
@@ -145,6 +148,7 @@ without reinstalling. To build one with the address built in:
 app/main.py         the server (FastAPI): pages, player API, subtitle jobs
 app/svt.py          SVT Play: streams and subtitles; app/browse.py: the catalogue
 app/opensubs.py, subdl.py, subsource.py, match.py, subtitles.py   subtitle sites, matching and syncing
+app/tiny_ear.py                                                  TinyASR, for Swedish speech on a weak computer
 app/translate.py, hymt.py, translators.py                         opus-mt and Hy-MT3
 app/in_swedish.py                                                 Swedish made from the English
 app/whisper_live.py, live_channel.py, live_subs.py                Whisper and live channels
