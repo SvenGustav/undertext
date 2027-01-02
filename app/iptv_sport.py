@@ -605,12 +605,20 @@ def big(now: float | None = None) -> list[dict]:
     return _big(now, AHEAD) or _big(now, 24 * 3600)
 
 
+SOON = 20 * 60  # s before its start that the app opens a match or programme
+
+
+def _playable(start: float, cids, now: float) -> bool:
+    """Not for what is on now (or so soon that it can be opened) when every list that has it is away."""
+    return start > now + SOON or any(not iptv.away(iptv.list_of(x)) for x in cids)
+
+
 def _big(now: float, ahead: float) -> list[dict]:
     """The matches for the start page: your teams, those on now with the biggest first, then the coming ones by time."""
     leagues, teams, seen = set(chosen_leagues()), iptv.prefs.get("teams") or [], learned()
     scored = []
     for m in current():
-        if m["start"] > now + ahead:
+        if m["start"] > now + ahead or not _playable(m["start"], [x for x, _ in m["copies"]], now):
             continue
         mine = _is_mine(m, teams)
         if not mine and m["league"] not in leagues:
@@ -650,7 +658,7 @@ def usual(now: float | None = None) -> list[dict]:
     shows = learned()["shows"]
     if not shows:
         return []
-    want, of = iptv.chosen_groups(), iptv.families()[0]
+    want, (of, members) = iptv.chosen_groups(), iptv.families()
     best: dict[str, tuple] = {}
     for cid, progs in list(iptv.guide.items()):
         c = iptv.channels.get(cid)
@@ -661,6 +669,8 @@ def usual(now: float | None = None) -> list[dict]:
             key = title.strip().lower()
             e = shows.get(key)
             if not e or b < now + 300 or a > now + 3 * 3600 or ((c.get("group") or "Övrigt") not in want and e.get("cid") != fam):
+                continue
+            if not _playable(a, [cid] + [x for x, _ in members.get(fam, [])], now):
                 continue
             rank = (a > now, e.get("cid") != fam, a)  # on now, then on the channel it was watched on
             if key not in best or rank < best[key][0]:
@@ -674,12 +684,16 @@ def usual(now: float | None = None) -> list[dict]:
 
 @router.get("/api/iptv/matches")
 def api_matches():
+    iptv.look()
+    gone = iptv.all_away()
+    more = {"away": gone} if gone else {}  # (the page asks for its film rows again when this changes)
     if iptv.prefs.get("matches") is False:
-        return {"matches": [], "usual": []}
+        return {"matches": [], "usual": []} | more
     found, now = big(), time.time()
     # none of yours: say so, rather than let the row vanish
-    others = 0 if found else sum(m["start"] < now + AHEAD for m in current())
-    return {"matches": found, "usual": usual(), "others": others}
+    # (not while a list is away: yours may be playing, and only not be there to see)
+    others = 0 if found or gone else sum(m["start"] < now + AHEAD for m in current())
+    return {"matches": found, "usual": usual(), "others": others} | more
 
 
 @router.post("/api/iptv/watched/{cid}")

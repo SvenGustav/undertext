@@ -659,3 +659,20 @@ def test_a_list_in_use_in_another_home_is_said_and_not_asked_over_and_over(monke
     monkeypatch.setattr(iptv_vod, "twin", lambda v: "vod-0b0b0b0b-m9")
     assert iptv_vod.api_play(vid) == {"instead": "vod-0b0b0b0b-m9"}
     assert not iptv_vod._TAKEN_AWAY.search("Server returned 403 Forbidden") and not iptv_vod._TAKEN_AWAY.search("Server returned 404 Not Found")
+
+
+def test_the_start_page_shows_only_films_that_can_be_played_now(monkeypatch):
+    a, b = "0a0a0a0a", "0b0b0b0b"
+    items = [{"id": f"vod-{a}-m1"}, {"id": f"vod-{a}-m2"}, {"id": f"vod-{b}-m3"}, {"id": f"ser-{a}-4"}]
+    monkeypatch.setattr(iptv_vod, "chosen_cats", lambda shown=False: ["m:x", "m:y"])
+    monkeypatch.setattr(iptv_vod, "cats", {"m:x": {"label": "X"}, "m:y": {"label": "Y"}})
+    monkeypatch.setattr(iptv_vod, "_items", lambda k: items if k == "m:x" else items[:1])
+    monkeypatch.setattr(iptv_vod, "twin", lambda k: f"vod-{b}-m2" if k == f"vod-{a}-m2" else None)
+    monkeypatch.setattr(iptv_vod, "featured", lambda: items)
+    monkeypatch.setattr(iptv_vod.iptv, "look", lambda: None)
+    monkeypatch.setattr(iptv_vod.iptv, "_health", {})
+    ids = lambda xs: [x["id"][-2:] for x in xs]
+    assert [ids(r["items"]) for r in iptv_vod.api_rows()] == [["m1", "m2", "m3", "-4"], ["m1"]]
+    iptv_vod.iptv._counted[a] = 9e12  # in use elsewhere: what the other list has too stays, and a row of nothing goes
+    assert [ids(r["items"]) for r in iptv_vod.api_rows()] == [["m2", "m3"]] and ids(iptv_vod.api_featured()) == ["m2", "m3"]
+    assert ids(iptv_vod.api_rows(1)[0]["items"]) == ["m2"]

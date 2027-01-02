@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+import itertools
 import json
 import logging
 import math
@@ -499,7 +500,7 @@ def _ready_ahead() -> None:
     try:
         _chosen_first(_name_index()[0], frozenset(k.split(":", 1)[1] for k in chosen_cats(shown=True)))
         _copies_make()
-        quick.prime(("rows", 30, False), _ver(), lambda: api_rows(30))
+        quick.prime(("rows", 30, False, iptv.all_away()), _ver(), lambda: api_rows(30))
         quick.prime(("ao", False), _ver(), api_ao)
     except Exception:
         log.exception("could not make the lists ready ahead")
@@ -1057,7 +1058,7 @@ def twin(key: str) -> str | None:
     if not v:
         return None
     hits = [(k, d[k]) for k in _copies(kind, v) if k in d and d[k]["src"] != v["src"]]
-    hits = [(k, o) for k, o in hits if not iptv.down(o["src"])]
+    hits = [(k, o) for k, o in hits if not iptv.away(o["src"])]
     return max(hits, key=lambda ko: ko[1]["a"])[0] if hits else None  # (the newest copy, as in the rows)
 
 
@@ -1111,7 +1112,7 @@ def copy_of(kind: str, tid) -> dict | None:
     except (TypeError, ValueError):
         return None
     _copies_fresh()
-    keys = [k for k in (_same.get("tm") or {}).get(("m", tid), []) if k in movies and not iptv.down(movies[k]["src"])]
+    keys = [k for k in (_same.get("tm") or {}).get(("m", tid), []) if k in movies and not iptv.away(movies[k]["src"])]
     if not keys:
         return None
     k = best_copy(max(keys, key=lambda k: movies[k]["a"]))
@@ -1208,7 +1209,8 @@ def versions(vid: str, every: bool = False) -> list[dict]:
         v = d[k]
         lab, near = _version_label(kind, v, m["n"])
         rows.append(((near, v["c"] not in chosen, -(v["a"] or 0)), {"id": k, "label": lab, "list": names.get(v["src"], ""),
-                     "down": iptv.down(v["src"]), "refused": _refused.get(k, 0) > now - REFUSED_FOR}))
+                     "down": iptv.away(v["src"]), "refused": _refused.get(k, 0) > now - REFUSED_FOR,
+                     "full": iptv.away(v["src"]) and not iptv.down(v["src"])}))  # (full: in use somewhere else)
     rows.sort(key=lambda r: r[0])
     out = [r[1] for r in rows]
     if every:
@@ -1298,9 +1300,9 @@ def _other_version(vid: str) -> str | None:
 
 
 def _instead(key: str) -> str | None:
-    """The copy to use in place of `key` while its list is down."""
+    """The copy to use in place of `key` while its list is down, or in use somewhere else."""
     m = VID_RE.match(key) or SER_RE.match(key)
-    return twin(key) if m and iptv.down(m.group(1)) else None
+    return twin(key) if m and iptv.away(m.group(1)) else None
 
 
 def _src(sid: str) -> dict:
@@ -1817,6 +1819,8 @@ def vod_raw(vid: str, request: Request):
             iptv.note_list(src["id"], vid, True)
         elif r.status_code >= 500:
             iptv.note_list(src["id"], vid, False)
+        elif r.status_code in (429, 456, 458) and not iptv.ours(src["id"]):
+            iptv.note_full(src["id"])
         return c, r
 
     def passed(c, r, size, head: bool, tail: bool):
@@ -2948,6 +2952,7 @@ def piece(vid: str, n: int, wait: bool = True, soon: bool = False) -> "Path | ip
                     full += 1
                     if full > 2 or _is_full(vid):
                         _full[vid] = time.time()
+                        iptv.note_full(iptv.list_of(vid))
                         log.warning("%s: its list is in use somewhere else", vid)
                         raise HTTPException(429, "Its list is in use elsewhere.")
                     time.sleep(2)
@@ -3258,6 +3263,7 @@ def _shelf_start() -> None:
     _wishes[:] = [w for w in disk.read(SHELF_FILE, list) or [] if isinstance(w, list) and len(w) == 2 and isinstance(w[0], str) and isinstance(w[1], int)]
     for x in SHELF_DIR.glob("*.part"):  # left by a server that was stopped meanwhile
         shutil.rmtree(x, ignore_errors=True)
+    iptv.reading.append(lambda sid: any(r.running() and iptv.list_of(r.vid) == sid for r in list(_runs.values())))
     iptv.claims.append(shelf_yield)
     iptv.claims.append(film_yield)
     iptv.taken_hooks.append(stop_others)  # a screen took the list over: no film of it goes on being read
@@ -3451,11 +3457,17 @@ router.add_api_route("/iptv/raw/{vid}", vod_raw, methods=["GET"])
 
 @router.get("/api/iptv/vod/rows")
 def _rows(request: Request, per: int = 30):
-    return quick.answer(request, ("rows", per, lock.is_open()), _ver(), lambda: api_rows(per), keep=6 * 3600)
+    iptv.look()
+    return quick.answer(request, ("rows", per, lock.is_open(), iptv.all_away()), _ver(), lambda: api_rows(per), keep=6 * 3600)
+
+
+def playable(key: str) -> bool:
+    """Whether a film or series can be played now: from its own list, or from another that has it."""
+    return not iptv.away(iptv.list_of(key)) or bool(twin(key))
 
 
 def api_rows(per: int = 30):
-    """The chosen categories as start-page rows, newest first."""
+    """The chosen categories as start-page rows, newest first: only what can be played now."""
     out = []
     for k in chosen_cats(shown=True):
         c = cats.get(k)
@@ -3463,7 +3475,10 @@ def api_rows(per: int = 30):
             continue
         items = _items(k)
         if items:
-            out.append({"key": k, "title": c["label"], "style": "portrait", "items": items[:per], "count": len(items), "badge": "IPTV"})
+            now = list(itertools.islice((x for x in items if playable(x["id"])), per))
+            if not now:
+                continue
+            out.append({"key": k, "title": c["label"], "style": "portrait", "items": now, "count": len(items), "badge": "IPTV"})
     return out
 
 
@@ -3636,7 +3651,8 @@ def api_series(serid: str, brief: int = 0):
 
 @router.get("/api/iptv/vod/featured")
 def api_featured():
-    return featured()
+    iptv.look()
+    return [f for f in featured() if playable(f["id"])]
 
 
 @router.get("/api/iptv/vod/{vid}")
@@ -3653,8 +3669,9 @@ def api_play(vid: str, at: float = -1, force: int = 0):
     sid = iptv.list_of(vid)
     if force:
         _full.pop(vid, None)
-    elif _is_full(vid):  # its list is in use in another home: the other list's copy, or said as it is
-        free = lambda v: v and iptv.list_of(v) != sid and not iptv.in_use(iptv.list_of(v)) and not _is_full(v)
+        iptv._full.pop(sid, None)
+    elif _is_full(vid) or iptv.full(sid):  # its list is in use in another home: the other list's copy, or said as it is
+        free = lambda v: v and iptv.list_of(v) != sid and not iptv.in_use(iptv.list_of(v)) and not _is_full(v) and not iptv.away(iptv.list_of(v))
         other = next((x["id"] for x in versions(vid, every=True) if free(x["id"]) and not x["down"] and not x["refused"]), None) or twin(vid)
         return {"instead": other} if free(other) else {"full": True}
     if not force and iptv.in_use(sid, but={vid}):  # only this list has it: playing it here ends what plays there

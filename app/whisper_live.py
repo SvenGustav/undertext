@@ -208,7 +208,64 @@ class LanguageGuess:
         return lang if lang == self.default or self.avg[lang] >= self.switch else self.default
 
 
+def _not_heard(speech: list[tuple], heard: list[dict], pad: float = 0.6, least: float = 1.2) -> list[tuple]:
+    """Where there is speech and no line, in s."""
+    out = []
+    for a, b in speech:
+        for c in heard:
+            if c["e"] + pad <= a or c["s"] - pad >= b:
+                continue
+            if c["s"] - pad - a >= least:
+                out.append((a, c["s"] - pad))
+            a = max(a, c["e"] + pad)
+        if b - a >= least:
+            out.append((a, b))
+    return out
+
+
+def _by_tiny(chunk: np.ndarray, offset: float, quick: bool, task: str) -> list[dict] | None:
+    """Swedish speech by TinyASR, and opus-mt for its English (tiny_ear.py). Whisper is given the stretches where
+    something was said and TinyASR wrote nothing, and those in another language. None: Whisper is to do it all."""
+    from . import tiny_ear, translators
+    if not tiny_ear.on() or (task == "translate" and not translators.available()):
+        return None
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    speech = [(t["start"] / SR, t["end"] / SR) for t in get_speech_timestamps(chunk, VadOptions(min_silence_duration_ms=300))]
+    if not speech:
+        return []
+    heard = tiny_ear.hear(chunk)
+    if heard is None:
+        return None
+    turns: list[list[float]] = []  # some 8 s at a time: an interview changes language with every answer
+    for a, b in speech:
+        if turns and b - turns[-1][0] <= 8 and a - turns[-1][1] < 1.5:
+            turns[-1][1] = b
+        else:
+            turns.append([a, b])
+    other = [(a, b) for a, b in turns if b - a >= MIN_SPEECH_FOR_LANGUAGE and tiny_ear.foreign(chunk[int(a * SR):int(b * SR)])]
+    heard = [c for c in heard if not any(a <= (c["s"] + c["e"]) / 2 <= b for a, b in other)]
+    left: list[list[float]] = []
+    for a, b in sorted(other + _not_heard([x for x in speech if not any(a <= x[0] and x[1] <= b for a, b in other)], heard)):
+        if left and a - left[-1][1] < 1.0:
+            left[-1][1] = max(b, left[-1][1])
+        else:
+            left.append([a, b])
+    new = [{"s": offset + c["s"], "e": offset + c["e"], "t": c["t"]} for c in heard]
+    if new and task == "translate":
+        new = translators.run("opus", new)
+    for a, b in left:
+        a, b = max(0.0, a - 0.2), min(len(chunk) / SR, b + 0.2)
+        new += _by_whisper(chunk[int(a * SR):int(b * SR)], offset + a, "sv", quick, task)
+    return sorted((c for c in new if c["t"].strip()), key=lambda c: c["s"])
+
+
 def translate(chunk: np.ndarray, offset: float, language: str | None = "sv", quick: bool = False, task: str = "translate") -> list[dict]:
+    """Speech in `chunk` as cues timed from `offset`: in English, or (task "transcribe") in the words that are said."""
+    got = _by_tiny(chunk, offset, quick, task) if language == "sv" else None
+    return _by_whisper(chunk, offset, language, quick, task) if got is None else got
+
+
+def _by_whisper(chunk: np.ndarray, offset: float, language: str | None = "sv", quick: bool = False, task: str = "translate") -> list[dict]:
     """Speech in `chunk` (Swedish unless told otherwise) -> English cues, timed from `offset`.
     task "transcribe": the words as they are said, in their own language.
     quick: for a live channel, where the lines have to be there before the picture is. Whisper reads a stretch it
